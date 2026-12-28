@@ -1,7 +1,7 @@
 //! 48px unified custom frameless Fluent titlebar & toolbar faithfully matching the reference screenshot.
 
 use gpui::prelude::*;
-use gpui::{Context, MouseButton, WindowControlArea, div, px};
+use gpui::{Context, MouseButton, MouseDownEvent, WindowControlArea, div, px};
 
 use crate::app::{ActiveMenu, LumaViewApp};
 use crate::components::button::{icon_button, pill_button, svg_icon};
@@ -14,8 +14,8 @@ impl LumaViewApp {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let has_photo = self.state.current_entry().is_some();
-        let entry = self.state.current_entry().cloned();
+        let has_photo = self.active_entry().is_some();
+        let entry = self.active_entry().cloned();
         let title_text = entry
             .as_ref()
             .map(|e| e.display_name().to_owned())
@@ -82,17 +82,26 @@ impl LumaViewApp {
                     }),
                 ),
             )
-            // Quick Drag-Out Copy Handle (drag straight to Explorer folder or click to copy!)
+            // Quick Drag-Out Copy Handle (armed with >=8px drag threshold; click shows helpful hint)
             .child(
                 icon_button("btn-drag-copy", icons::ICON_DRAG_COPY, false, palette)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(entry) = this.state.current_entry().cloned() {
-                                this.trigger_drag_out_for_entry(&entry, cx);
+                        cx.listener(|this, ev: &MouseDownEvent, _window, _cx| {
+                            if let Some(entry) = this.active_entry().cloned() {
+                                this.pending_drag_out = Some((
+                                    entry,
+                                    (f32::from(ev.position.x), f32::from(ev.position.y)),
+                                ));
                             }
                         }),
-                    ),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pending_drag_out = None;
+                        if this.active_entry().is_some() {
+                            this.show_toast("按住此图标或文件名并拖向任意文件夹即可复制文件", None, cx);
+                        }
+                    })),
             )
             // Overflow ••• Menu (with animated secondary submenus)
             .child(
@@ -107,7 +116,7 @@ impl LumaViewApp {
                 })),
             );
 
-        // Center draggable filename pill inside window drag zone
+        // Center draggable filename pill OUTSIDE WindowControlArea::Drag (armed with >=8px threshold)
         let mut center_pill = div()
             .id("title-filename-drag")
             .px(px(10.0))
@@ -123,9 +132,12 @@ impl LumaViewApp {
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if let Some(entry) = this.state.current_entry().cloned() {
-                        this.trigger_drag_out_for_entry(&entry, cx);
+                cx.listener(|this, ev: &MouseDownEvent, _window, _cx| {
+                    if let Some(entry) = this.active_entry().cloned() {
+                        this.pending_drag_out = Some((
+                            entry,
+                            (f32::from(ev.position.x), f32::from(ev.position.y)),
+                        ));
                     }
                 }),
             );
@@ -251,11 +263,12 @@ impl LumaViewApp {
                 div()
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(center_pill),
+                    .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+                    .child(center_pill)
+                    .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag)),
             )
             .child(right_cluster)
     }

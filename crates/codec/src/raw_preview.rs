@@ -6,6 +6,8 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use memmap2::Mmap;
 
@@ -14,9 +16,12 @@ use crate::CodecError;
 const MAX_IFD_DEPTH: usize = 16;
 const MAX_IFD_ENTRIES: usize = 512;
 const MAX_IFD_CHAIN: usize = 64;
+const MAX_TOTAL_IFDS: usize = 512;
 const MAX_BOX_COUNT: usize = 512;
 const MAX_JPEG_SEGMENTS: usize = 256;
 const MIN_SHORT_SIDE: u32 = 1000;
+
+static EXPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ContainerOrientation {
@@ -143,6 +148,7 @@ fn parse_cr3(data: &[u8]) -> Result<RawPreviewExtraction, CodecError> {
     let mut candidates = Vec::new();
     let mut orientation = ContainerOrientation::Normal;
     let mut box_count = 0usize;
+    let mut cmt_blocks = Vec::new();
 
     walk_isobmff_boxes(
         data,
@@ -152,6 +158,7 @@ fn parse_cr3(data: &[u8]) -> Result<RawPreviewExtraction, CodecError> {
         &mut box_count,
         &mut candidates,
         &mut orientation,
+        &mut cmt_blocks,
     )?;
 
     let best = pick_best_candidate(&candidates).ok_or(CodecError::NoEmbeddedPreview)?;
@@ -163,6 +170,41 @@ fn parse_cr3(data: &[u8]) -> Result<RawPreviewExtraction, CodecError> {
     })
 }
 
+/// Extract Canon CR3 `CMT1` (IFD0) and `CMT2` (ExifIFD) raw TIFF blocks from a CR3 container.
+pub fn extract_cr3_cmt_blocks(path: &Path) -> Vec<Vec<u8>> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if meta.len() < 16 {
+        return Vec::new();
+    }
+    let Ok(mmap) = (unsafe { Mmap::map(&file) }) else {
+        return Vec::new();
+    };
+    let data: &[u8] = &mmap;
+    if !(data.len() >= 12 && &data[4..8] == b"ftyp" && &data[8..11] == b"crx") {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let mut orientation = ContainerOrientation::Normal;
+    let mut box_count = 0usize;
+    let mut cmt_blocks = Vec::new();
+    let _ = walk_isobmff_boxes(
+        data,
+        0,
+        data.len(),
+        0,
+        &mut box_count,
+        &mut candidates,
+        &mut orientation,
+        &mut cmt_blocks,
+    );
+    cmt_blocks
+}
+
 const CANON_PRVW_UUID: [u8; 16] = [
     0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16,
 ];
@@ -170,6 +212,7 @@ const CANON_META_UUID: [u8; 16] = [
     0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48,
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn walk_isobmff_boxes(
     data: &[u8],
     start: usize,
@@ -178,6 +221,7 @@ fn walk_isobmff_boxes(
     box_count: &mut usize,
     candidates: &mut Vec<JpegCandidate>,
     orientation: &mut ContainerOrientation,
+    cmt_blocks: &mut Vec<Vec<u8>>,
 ) -> Result<(), CodecError> {
     if depth > MAX_IFD_DEPTH {
         return Ok(());
@@ -222,6 +266,7 @@ fn walk_isobmff_boxes(
                     box_count,
                     candidates,
                     orientation,
+                    cmt_blocks,
                 )?;
             }
             b"uuid" if payload_start + 16 <= box_end => {
@@ -237,6 +282,7 @@ fn walk_isobmff_boxes(
                             box_count,
                             candidates,
                             orientation,
+                            cmt_blocks,
                         )?;
                     }
                 } else if uuid == CANON_META_UUID {
@@ -248,6 +294,7 @@ fn walk_isobmff_boxes(
                         box_count,
                         candidates,
                         orientation,
+                        cmt_blocks,
                     )?;
                 }
             }
@@ -267,9 +314,18 @@ fn walk_isobmff_boxes(
                 }
             }
             b"CMT1" => {
-                // Canon TIFF IFD0 block storing outer Orientation
-                if let Some(ori) = parse_tiff_orientation_only(&data[payload_start..box_end]) {
+                let slice = &data[payload_start..box_end];
+                if let Some(ori) = parse_tiff_orientation_only(slice) {
                     *orientation = ori;
+                }
+                if slice.len() <= 256 * 1024 {
+                    cmt_blocks.push(slice.to_vec());
+                }
+            }
+            b"CMT2" => {
+                let slice = &data[payload_start..box_end];
+                if slice.len() <= 256 * 1024 {
+                    cmt_blocks.push(slice.to_vec());
                 }
             }
             _ => {}
@@ -353,16 +409,19 @@ fn parse_tiff_container(data: &[u8]) -> Result<RawPreviewExtraction, CodecError>
         .ok_or_else(|| CodecError::MalformedContainer("无法识别 TIFF/RAW 文件头".into()))?;
 
     let mut visited = HashSet::new();
+    let mut total_visits = 0usize;
     let mut candidates = Vec::new();
     let mut orientation = ContainerOrientation::Normal;
     let mut found_orientation = false;
 
     walk_ifd_chain(
         data,
+        0,
         endian,
         first_ifd,
         0,
         &mut visited,
+        &mut total_visits,
         &mut candidates,
         &mut orientation,
         &mut found_orientation,
@@ -381,10 +440,12 @@ fn parse_tiff_container(data: &[u8]) -> Result<RawPreviewExtraction, CodecError>
 #[allow(clippy::too_many_arguments)]
 fn walk_ifd_chain(
     data: &[u8],
+    base_offset: usize,
     endian: Endian,
     start_offset: usize,
     depth: usize,
     visited: &mut HashSet<usize>,
+    total_visits: &mut usize,
     candidates: &mut Vec<JpegCandidate>,
     orientation: &mut ContainerOrientation,
     found_orientation: &mut bool,
@@ -396,11 +457,16 @@ fn walk_ifd_chain(
     let mut chain_steps = 0usize;
 
     while current >= 8 && current + 2 <= data.len() {
+        *total_visits += 1;
+        if *total_visits > MAX_TOTAL_IFDS {
+            return Err(CodecError::MalformedContainer("TIFF IFD 访问总数超出安全限制".into()));
+        }
         chain_steps += 1;
         if chain_steps > MAX_IFD_CHAIN {
             return Err(CodecError::MalformedContainer("TIFF IFD 链过长".into()));
         }
-        if !visited.insert(current) {
+        let global_off = base_offset.saturating_add(current);
+        if !visited.insert(global_off) {
             return Err(CodecError::MalformedContainer("检测到循环 TIFF IFD 偏移".into()));
         }
 
@@ -464,21 +530,23 @@ fn walk_ifd_chain(
                     let mn = &data[val_off..val_off + count];
                     if mn.starts_with(b"Nikon\0") && mn.len() > 18 {
                         let inner = &mn[10..];
+                        let inner_base = base_offset.saturating_add(val_off).saturating_add(10);
                         if let Some((n_endian, n_ifd)) = parse_tiff_header(inner) {
-                            let mut n_visited = HashSet::new();
                             let mut n_candidates = Vec::new();
                             let mut dummy_ori = ContainerOrientation::Normal;
                             let mut dummy_found = true;
-                            let _ = walk_ifd_chain(
+                            walk_ifd_chain(
                                 inner,
+                                inner_base,
                                 n_endian,
                                 n_ifd,
                                 depth + 1,
-                                &mut n_visited,
+                                visited,
+                                total_visits,
                                 &mut n_candidates,
                                 &mut dummy_ori,
                                 &mut dummy_found,
-                            );
+                            )?;
                             for c in n_candidates {
                                 candidates.push(JpegCandidate {
                                     offset: val_off + 10 + c.offset,
@@ -506,17 +574,24 @@ fn walk_ifd_chain(
         }
 
         for sub in sub_ifds {
-            if sub >= 8 && sub < data.len() && !visited.contains(&sub) {
-                let _ = walk_ifd_chain(
+            let global_sub = base_offset.saturating_add(sub);
+            if sub >= 8 && sub < data.len() && !visited.contains(&global_sub) {
+                match walk_ifd_chain(
                     data,
+                    base_offset,
                     endian,
                     sub,
                     depth + 1,
                     visited,
+                    total_visits,
                     candidates,
                     orientation,
                     found_orientation,
-                );
+                ) {
+                    Ok(()) => {}
+                    Err(e) if *total_visits > MAX_TOTAL_IFDS => return Err(e),
+                    Err(_) => {}
+                }
             }
         }
 
@@ -620,23 +695,33 @@ fn pick_best_candidate(candidates: &[JpegCandidate]) -> Option<JpegCandidate> {
         .copied()
 }
 
-/// Extract embedded high-res JPEG from a standalone RAW file into `temp_dir/<stem>.jpg`
-/// with proper orientation applied, ready for Windows `CF_HDROP` drag-out copy.
+/// Extract embedded high-res JPEG from a standalone RAW file into a unique per-export
+/// subdirectory `<temp_dir>/exp_<pid>_<nanos>_<seq>/<stem>.jpg` using atomic write+rename,
+/// preventing same-stem collisions while Explorer performs asynchronous `CF_HDROP` copies.
 pub fn export_embedded_jpg_to_temp(raw_path: &Path, temp_dir: &Path) -> Result<PathBuf, CodecError> {
-    fs::create_dir_all(temp_dir)?;
+    let seq = EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unique_dir = temp_dir.join(format!("exp_{}_{}_{}", std::process::id(), nanos, seq));
+    fs::create_dir_all(&unique_dir)?;
+
     let extracted = extract_embedded_preview(raw_path)?;
     let stem = raw_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("preview");
-    let dest = temp_dir.join(format!("{stem}.jpg"));
+    let dest = unique_dir.join(format!("{stem}.jpg"));
+    let part = unique_dir.join(format!("{stem}.jpg.part"));
 
     if extracted.orientation == ContainerOrientation::Normal {
-        fs::write(&dest, &extracted.jpeg_bytes)?;
+        fs::write(&part, &extracted.jpeg_bytes)?;
+        fs::rename(&part, &dest)?;
         return Ok(dest);
     }
 
-    // Apply outer RAW container orientation and re-encode high-quality JPEG (q=95)
+    // Apply outer RAW container orientation and re-encode high-quality JPEG (q=95) atomically
     let dyn_img = image::load_from_memory_with_format(&extracted.jpeg_bytes, image::ImageFormat::Jpeg)
         .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
     let oriented = match extracted.orientation {
@@ -650,15 +735,21 @@ pub fn export_embedded_jpg_to_temp(raw_path: &Path, temp_dir: &Path) -> Result<P
         ContainerOrientation::Rotate270 => dyn_img.rotate270(),
     };
     let rgb = oriented.to_rgb8();
-    let mut out = File::create(&dest)?;
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
-    encoder
-        .encode(
-            rgb.as_raw(),
-            rgb.width(),
-            rgb.height(),
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+    {
+        let mut out = File::create(&part)?;
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+        encoder
+            .encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| {
+                let _ = fs::remove_file(&part);
+                CodecError::DecodeFailed(e.to_string())
+            })?;
+    }
+    fs::rename(&part, &dest)?;
     Ok(dest)
 }

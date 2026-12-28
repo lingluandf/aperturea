@@ -49,11 +49,16 @@ pub fn move_to_recycle_bin(paths: &[PathBuf]) -> Result<(), PlatformError> {
     trash::delete_all(paths).map_err(|e| PlatformError::Win32(e.to_string()))
 }
 
+pub fn format_explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
 pub fn reveal_in_explorer(path: &Path) -> Result<(), PlatformError> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
+            .raw_arg(format_explorer_select_arg(path))
             .spawn()?;
     }
     #[cfg(not(windows))]

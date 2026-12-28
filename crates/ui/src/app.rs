@@ -1,15 +1,17 @@
 //! Root GPUI application entity orchestrating core state, 4-tier cache, 120Hz animations,
 //! native Windows drag-out copy, file associations, and all UI views.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    Context, ExternalPaths, FocusHandle, Focusable, KeyDownEvent, Render, RenderImage, Window, div,
-    px,
+    Bounds, Context, EntityInputHandler, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage, UTF16Selection,
+    Window, div, px,
 };
 use image::{Frame, RgbaImage};
 use lumaview_cache::vram::VramWindow;
@@ -19,10 +21,11 @@ use lumaview_codec::analyze::{
 };
 use lumaview_codec::metadata::PhotoMetadata;
 use lumaview_codec::raw_preview::export_embedded_jpg_to_temp;
-use lumaview_codec::transform::{apply_transform_bgra, save_visible_image};
+use lumaview_codec::transform::{apply_transform_bgra, crop_roi_bgra, save_visible_image};
 use lumaview_codec::{DecodeSource, DecodedFrame};
 use lumaview_core::config::{
-    AppConfig, ThemeMode, disk_cache_db_path, save_config, temp_drag_export_dir,
+    AppConfig, StandaloneRawDragPolicy, ThemeMode, disk_cache_db_path, save_config,
+    temp_drag_export_dir,
 };
 use lumaview_core::formats::{
     CameraBrandHint, all_supported_extensions, common_image_extensions,
@@ -31,9 +34,9 @@ use lumaview_core::scanner::{
     ActiveLayer, PhotoEntry, find_entry_index, scan_directory,
 };
 use lumaview_core::state::{
-    CompareModeState, ResolvedDragTarget, TransformState, ViewerState,
-    resolve_delete_targets, resolve_drag_targets, resolve_open_with_target, resolve_rename_targets,
-    validate_windows_stem,
+    CompareModeState, ComparePane, CompareRemovalOutcome, ResolvedDragTarget, TransformState,
+    ViewerState, resolve_delete_targets, resolve_drag_targets, resolve_open_with_target,
+    resolve_rename_targets, validate_windows_stem,
 };
 use lumaview_platform_win::associations::{
     AssociationScope, ExtensionAssocStatus, open_windows_default_apps_page,
@@ -42,15 +45,21 @@ use lumaview_platform_win::associations::{
 use lumaview_platform_win::display::{
     atomic_rename_batch, move_to_recycle_bin, read_primary_monitor_icc,
 };
-use lumaview_platform_win::drag::start_copy_drag;
+use lumaview_platform_win::drag::{DragOutcome, start_copy_drag};
 use lumaview_platform_win::editors::{
     ExternalEditor, discover_installed_editors, launch_editor, open_windows_open_with_dialog,
 };
 use lumaview_platform_win::single_instance::SingleInstanceServer;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use crate::components::toast::ToastState;
-use crate::motion::{AdaptiveFlipTimer, PresenceAnim, SpringConfig, SpringState};
+use crate::interaction::{
+    BoundedThumbAtlas, RenameTextBuffer, TextureRetirementQueue, clamp_pan_offset,
+    compute_cursor_zoom_pan, exceeds_drag_threshold, should_block_canvas_shortcut,
+    slider_x_to_zoom,
+};
+use crate::motion::{AdaptiveFlipTimer, PresenceAnim, SafeTriangle, SpringConfig, SpringState};
 use crate::theme::{ThemePalette, brand_accent, palette_for};
 
 #[derive(Clone, Debug)]
@@ -106,8 +115,11 @@ pub struct LumaViewApp {
     pub current_dir: Option<PathBuf>,
     pub cache: Arc<CacheEngine>,
     pub vram: VramWindow<Arc<RenderImage>>,
-    pub thumb_images: HashMap<PathBuf, Arc<RenderImage>>,
+    pub retired_images: TextureRetirementQueue<RenderImage>,
+    pub thumb_images: BoundedThumbAtlas<RenderImage>,
     pub current_photo: Option<RenderedPhoto>,
+    pub full_res_frame: Option<(PathBuf, Arc<DecodedFrame>)>,
+    pub full_res_requested_for: Option<PathBuf>,
     pub prev_photo_fade: Option<(Arc<RenderImage>, f32)>,
     pub compare_left_photo: Option<RenderedPhoto>,
     pub current_metadata: Option<(PhotoMetadata, HistogramData, f32)>,
@@ -116,6 +128,17 @@ pub struct LumaViewApp {
     pub last_decode_error: Option<(String, bool)>,
     pub pending_nav_since: Option<Instant>,
     pub ipc_server: Option<SingleInstanceServer>,
+
+    // Async overlay, clipboard & standalone-RAW drag export channels
+    pub overlay_seq: u64,
+    pub overlay_tx: mpsc::Sender<(u64, bool, Arc<RenderImage>)>,
+    pub overlay_rx: mpsc::Receiver<(u64, bool, Arc<RenderImage>)>,
+    pub clipboard_tx: mpsc::Sender<Result<(), String>>,
+    pub clipboard_rx: mpsc::Receiver<Result<(), String>>,
+    pub drag_export_cache: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
+    pub drag_export_in_flight: Arc<Mutex<HashSet<PathBuf>>>,
+    pub drag_export_tx: mpsc::Sender<(PathBuf, Result<PathBuf, String>)>,
+    pub drag_export_rx: mpsc::Receiver<(PathBuf, Result<PathBuf, String>)>,
 
     // Smart inspection toggles
     pub focus_peaking: bool,
@@ -129,12 +152,14 @@ pub struct LumaViewApp {
     pub pan_x: SpringState,
     pub pan_y: SpringState,
     pub pan_velocity: (f32, f32),
+    pub last_pan_move_at: Instant,
     pub canvas_dragging: bool,
     pub drag_origin: Option<(f32, f32)>,
     pub drag_pan_start: (f32, f32),
     pub drag_out_dispatched: bool,
-    pub pending_thumb_drag: Option<(PathBuf, usize, (f32, f32))>,
+    pub pending_drag_out: Option<(PhotoEntry, (f32, f32))>,
     pub slider_dragging: bool,
+    pub slider_track_bounds: Arc<Mutex<(f32, f32)>>,
     pub canvas_size: (f32, f32),
     pub pointer_pos: (f32, f32),
 
@@ -154,6 +179,7 @@ pub struct LumaViewApp {
     pub menu_presence: PresenceAnim,
     pub active_submenu: ActiveSubmenu,
     pub submenu_presence: PresenceAnim,
+    pub submenu_safe_triangle: Option<SafeTriangle>,
     pub context_menu_pos: (f32, f32),
     pub filmstrip_presence: PresenceAnim,
     pub inspector_presence: PresenceAnim,
@@ -166,7 +192,7 @@ pub struct LumaViewApp {
     pub first_run_preset: AssocPreset,
     pub editors: Vec<ExternalEditor>,
     pub assoc_statuses: Vec<ExtensionAssocStatus>,
-    pub rename_input: String,
+    pub rename_buffer: RenameTextBuffer,
     pub rename_error: Option<String>,
     pub settings_tab: usize,
 
@@ -219,6 +245,9 @@ impl LumaViewApp {
         }
 
         let editors = discover_installed_editors(config.custom_external_editor.as_deref());
+        let (overlay_tx, overlay_rx) = mpsc::channel();
+        let (clipboard_tx, clipboard_rx) = mpsc::channel();
+        let (drag_export_tx, drag_export_rx) = mpsc::channel();
 
         let mut app = Self {
             focus_handle,
@@ -227,8 +256,11 @@ impl LumaViewApp {
             current_dir: None,
             cache,
             vram: VramWindow::new(6),
-            thumb_images: HashMap::new(),
+            retired_images: TextureRetirementQueue::new(),
+            thumb_images: BoundedThumbAtlas::new(256),
             current_photo: None,
+            full_res_frame: None,
+            full_res_requested_for: None,
             prev_photo_fade: None,
             compare_left_photo: None,
             current_metadata: None,
@@ -237,6 +269,15 @@ impl LumaViewApp {
             last_decode_error: None,
             pending_nav_since: None,
             ipc_server,
+            overlay_seq: 0,
+            overlay_tx,
+            overlay_rx,
+            clipboard_tx,
+            clipboard_rx,
+            drag_export_cache: Arc::new(Mutex::new(HashMap::new())),
+            drag_export_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            drag_export_tx,
+            drag_export_rx,
             focus_peaking: false,
             clipping_warning: false,
             slideshow_running: false,
@@ -246,12 +287,14 @@ impl LumaViewApp {
             pan_x: SpringState::new(0.0),
             pan_y: SpringState::new(0.0),
             pan_velocity: (0.0, 0.0),
+            last_pan_move_at: Instant::now(),
             canvas_dragging: false,
             drag_origin: None,
             drag_pan_start: (0.0, 0.0),
             drag_out_dispatched: false,
-            pending_thumb_drag: None,
+            pending_drag_out: None,
             slider_dragging: false,
+            slider_track_bounds: Arc::new(Mutex::new((1078.0, 112.0))),
             canvas_size: (1280.0, 680.0),
             pointer_pos: (640.0, 340.0),
             flip_timer: AdaptiveFlipTimer::new(),
@@ -267,6 +310,7 @@ impl LumaViewApp {
             menu_presence: PresenceAnim::closed(),
             active_submenu: ActiveSubmenu::None,
             submenu_presence: PresenceAnim::closed(),
+            submenu_safe_triangle: None,
             context_menu_pos: (0.0, 0.0),
             filmstrip_presence,
             inspector_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
@@ -277,7 +321,7 @@ impl LumaViewApp {
             first_run_preset: AssocPreset::AllWithRaw,
             editors,
             assoc_statuses: Vec::new(),
-            rename_input: String::new(),
+            rename_buffer: RenameTextBuffer::default(),
             rename_error: None,
             settings_tab: 0,
             last_frame_time: Instant::now(),
@@ -314,6 +358,62 @@ impl LumaViewApp {
         palette_for(self.config.theme)
     }
 
+    pub fn active_entry(&self) -> Option<&PhotoEntry> {
+        let idx = self
+            .state
+            .compare
+            .map(|c| c.active_index())
+            .unwrap_or(self.state.current_index);
+        self.state.entries.get(idx)
+    }
+
+    pub fn retire_image(&mut self, img: Arc<RenderImage>) {
+        self.retired_images.retire(img);
+    }
+
+    pub fn retire_photo(&mut self, photo: Option<RenderedPhoto>) {
+        if let Some(p) = photo {
+            self.retired_images.retire(p.render_image);
+            self.retired_images.retire_opt(p.overlay_image);
+        }
+    }
+
+    pub fn clear_thumb_atlas(&mut self) {
+        for h in self.thumb_images.clear() {
+            self.retired_images.retire(h);
+        }
+    }
+
+    pub fn prewarm_standalone_raw_drag_export(&self, entry: &PhotoEntry) {
+        if self.config.standalone_raw_drag_policy != StandaloneRawDragPolicy::ExtractEmbeddedJpg {
+            return;
+        }
+        if entry.is_paired() {
+            return;
+        }
+        let Some(raw_path) = entry.raw_path.clone() else {
+            return;
+        };
+        if self.drag_export_cache.lock().contains_key(&raw_path) {
+            return;
+        }
+        if !self.drag_export_in_flight.lock().insert(raw_path.clone()) {
+            return;
+        }
+        let cache = Arc::clone(&self.drag_export_cache);
+        let in_flight = Arc::clone(&self.drag_export_in_flight);
+        let tx = self.drag_export_tx.clone();
+        std::thread::spawn(move || {
+            let res = export_embedded_jpg_to_temp(&raw_path, &temp_drag_export_dir())
+                .map_err(|e| e.to_string());
+            if let Ok(ref out) = res {
+                cache.lock().insert(raw_path.clone(), out.clone());
+            }
+            in_flight.lock().remove(&raw_path);
+            let _ = tx.send((raw_path, res));
+        });
+    }
+
     pub fn persist_config(&self) {
         let _ = save_config(&self.config);
     }
@@ -340,11 +440,19 @@ impl LumaViewApp {
             (self.config.sort_key, self.config.sort_order),
         ) {
             Ok(entries) => {
+                let dir_changed = self.current_dir.as_ref() != Some(&dir);
+                if dir_changed {
+                    self.clear_thumb_atlas();
+                    self.vram.clear();
+                }
                 self.current_dir = Some(dir);
                 self.state.entries = entries;
                 self.state.compare = None;
-                self.compare_left_photo = None;
+                let old_left = self.compare_left_photo.take();
+                self.retire_photo(old_left);
                 self.compare_left_metadata = None;
+                self.full_res_frame = None;
+                self.full_res_requested_for = None;
                 let idx = target_file
                     .as_deref()
                     .and_then(|t| find_entry_index(&self.state.entries, t))
@@ -352,7 +460,8 @@ impl LumaViewApp {
                 if !self.state.entries.is_empty() {
                     self.navigate_to(idx, false, cx);
                 } else {
-                    self.current_photo = None;
+                    let old_cur = self.current_photo.take();
+                    self.retire_photo(old_cur);
                     self.show_toast("当前目录中没有支持的图片或相机 RAW 文件", None, cx);
                 }
             }
@@ -399,17 +508,21 @@ impl LumaViewApp {
         let dir = if index >= prev_idx { 1isize } else { -1isize };
         self.trigger_page_transition(dir, animate_slide);
         self.reset_zoom_pan_instant();
+        self.full_res_frame = None;
+        self.full_res_requested_for = None;
         self.last_decode_error = None;
         self.pending_nav_since = Some(Instant::now());
 
         let true_raw = self.state.active_layer == ActiveLayer::RawTrueSensor;
-        let active_path = self
-            .state
-            .current_entry()
-            .map(|e| e.path_for_layer(self.state.active_layer).to_path_buf());
-        if let Some(p) = &active_path {
-            self.state.transform = self.per_photo_transforms.get(p).copied().unwrap_or_default();
-            self.current_metadata = self.cache.get_metadata(p);
+        if let Some(entry) = self.state.current_entry().cloned() {
+            self.prewarm_standalone_raw_drag_export(&entry);
+            let active_path = entry.path_for_layer(self.state.active_layer).to_path_buf();
+            self.state.transform = self
+                .per_photo_transforms
+                .get(&active_path)
+                .copied()
+                .unwrap_or_default();
+            self.current_metadata = self.cache.get_metadata(&active_path);
         }
 
         // Scroll filmstrip spring toward new index
@@ -436,6 +549,22 @@ impl LumaViewApp {
             let gen_id = self.state.generation + 1;
             self.state.generation = gen_id;
             self.state.current_index = right_idx;
+            let true_raw = self.config.sticky_true_raw
+                && self
+                    .state
+                    .entries
+                    .get(right_idx)
+                    .is_some_and(|e| e.has_raw());
+            if let Some(entry) = self.state.entries.get(right_idx) {
+                self.state.active_layer = if true_raw {
+                    ActiveLayer::RawTrueSensor
+                } else {
+                    entry.default_layer()
+                };
+                self.current_metadata = self
+                    .cache
+                    .get_metadata(&entry.path_for_layer(self.state.active_layer).to_path_buf());
+            }
             self.trigger_page_transition(delta, true);
             self.filmstrip_scroll_x.set_target(right_idx as f32 * 98.0);
             self.cache.update_navigation(
@@ -444,7 +573,7 @@ impl LumaViewApp {
                 &self.state.entries,
                 gen_id,
                 self.display_max_edge(),
-                false,
+                true_raw,
             );
             cx.notify();
             return;
@@ -467,7 +596,12 @@ impl LumaViewApp {
             self.page_fade = 1.0;
         } else {
             if let Some(cur) = &self.current_photo {
-                self.prev_photo_fade = Some((Arc::clone(&cur.render_image), 0.75));
+                if let Some((old_prev, _)) = self
+                    .prev_photo_fade
+                    .replace((Arc::clone(&cur.render_image), 0.75))
+                {
+                    self.retired_images.retire(old_prev);
+                }
             }
             let shift = if direction >= 0 { 16.0 } else { -16.0 };
             self.page_slide_spring.snap_to(shift);
@@ -518,13 +652,35 @@ impl LumaViewApp {
         kind: &str,
         cx: &mut Context<Self>,
     ) {
-        let Some(entry) = self.state.current_entry() else {
+        let editing_left = self
+            .state
+            .compare
+            .is_some_and(|c| c.focused == ComparePane::Left);
+        let Some(entry) = self.active_entry().cloned() else {
             return;
         };
-        let key_path = entry.path_for_layer(self.state.active_layer).to_path_buf();
-        op(&mut self.state.transform);
-        self.per_photo_transforms
-            .insert(key_path, self.state.transform);
+        let key_path = if editing_left {
+            self.compare_left_photo
+                .as_ref()
+                .map(|p| p.path.clone())
+                .unwrap_or_else(|| entry.primary_path().to_path_buf())
+        } else {
+            entry.path_for_layer(self.state.active_layer).to_path_buf()
+        };
+
+        let mut next_tr = if editing_left {
+            self.compare_left_photo
+                .as_ref()
+                .map(|p| p.transform)
+                .unwrap_or_default()
+        } else {
+            self.state.transform
+        };
+        op(&mut next_tr);
+        self.per_photo_transforms.insert(key_path, next_tr);
+        if !editing_left {
+            self.state.transform = next_tr;
+        }
 
         if !self.config.reduced_motion {
             match kind {
@@ -543,7 +699,11 @@ impl LumaViewApp {
                 _ => {}
             }
         }
-        self.rebuild_current_rendered_image();
+        if editing_left {
+            self.rebuild_compare_left_rendered_image(next_tr);
+        } else {
+            self.rebuild_current_rendered_image();
+        }
         let label = match kind {
             "flip_h" => "已水平镜像",
             "flip_v" => "已垂直翻转",
@@ -589,7 +749,8 @@ impl LumaViewApp {
         }
         if self.state.compare.is_some() {
             self.state.compare = None;
-            self.compare_left_photo = None;
+            let old_left = self.compare_left_photo.take();
+            self.retire_photo(old_left);
             self.compare_left_metadata = None;
             self.show_toast("已退出 2-Up 双图对比", None, cx);
         } else {
@@ -644,7 +805,95 @@ impl LumaViewApp {
         } else {
             self.zoom_spring.set_target(clamped);
         }
+        self.clamp_current_pan();
+        self.maybe_request_full_res_roi(clamped);
         cx.notify();
+    }
+
+    /// Zooms smoothly anchored to the mouse cursor position inside the viewport.
+    pub fn set_zoom_at_cursor(
+        &mut self,
+        factor: f32,
+        cursor_in_viewport: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        let old_zoom = self.effective_zoom();
+        let new_zoom = factor.clamp(0.05, 8.0);
+        let canvas_center_x = self.canvas_size.0 * 0.5;
+        let canvas_center_y = 48.0 + self.canvas_size.1 * 0.5;
+        let rel = (
+            cursor_in_viewport.0 - canvas_center_x,
+            cursor_in_viewport.1 - canvas_center_y,
+        );
+        let (nx, ny) =
+            compute_cursor_zoom_pan((self.pan_x.target(), self.pan_y.target()), rel, old_zoom, new_zoom);
+        self.zoom_fit_mode = false;
+        if self.config.reduced_motion {
+            self.zoom_spring.snap_to(new_zoom);
+            self.pan_x.snap_to(nx);
+            self.pan_y.snap_to(ny);
+        } else {
+            self.zoom_spring.set_target(new_zoom);
+            self.pan_x.set_target(nx);
+            self.pan_y.set_target(ny);
+        }
+        self.clamp_current_pan();
+        self.maybe_request_full_res_roi(new_zoom);
+        cx.notify();
+    }
+
+    pub fn clamp_current_pan(&mut self) {
+        let Some(photo) = &self.current_photo else {
+            return;
+        };
+        let z = if self.zoom_fit_mode {
+            self.compute_fit_zoom()
+        } else {
+            self.zoom_spring.target().clamp(0.05, 8.0)
+        };
+        let disp = (
+            photo.display_frame.width as f32 * z,
+            photo.display_frame.height as f32 * z,
+        );
+        let (cx, cy) = clamp_pan_offset((self.pan_x.target(), self.pan_y.target()), disp, self.canvas_size);
+        if self.config.reduced_motion {
+            self.pan_x.snap_to(cx);
+            self.pan_y.snap_to(cy);
+        } else {
+            self.pan_x.set_target(cx);
+            self.pan_y.set_target(cy);
+        }
+    }
+
+    fn maybe_request_full_res_roi(&mut self, target_zoom: f32) {
+        if target_zoom < 0.95 || self.state.compare.is_some() {
+            return;
+        }
+        let Some(photo) = &self.current_photo else {
+            return;
+        };
+        let orig_max = photo.display_frame.orig_width.max(photo.display_frame.orig_height);
+        let disp_max = photo.display_frame.width.max(photo.display_frame.height);
+        if orig_max <= disp_max {
+            return;
+        }
+        if self.full_res_requested_for.as_ref() == Some(&photo.path) {
+            return;
+        }
+        let Some(entry) = self.state.current_entry() else {
+            return;
+        };
+        self.full_res_requested_for = Some(photo.path.clone());
+        let true_raw = self.state.active_layer == ActiveLayer::RawTrueSensor;
+        self.cache.request_layer(
+            self.state.current_index,
+            self.state.generation,
+            photo.path.clone(),
+            entry.mtime_secs,
+            entry.size_bytes,
+            0,
+            true_raw,
+        );
     }
 
     pub fn zoom_to_fit(&mut self, cx: &mut Context<Self>) {
@@ -670,6 +919,8 @@ impl LumaViewApp {
         } else {
             self.zoom_spring.set_target(1.0);
         }
+        self.clamp_current_pan();
+        self.maybe_request_full_res_roi(1.0);
         cx.notify();
     }
 
@@ -706,37 +957,54 @@ impl LumaViewApp {
     }
 
     pub fn trigger_drag_out_for_entry(&mut self, entry: &PhotoEntry, cx: &mut Context<Self>) {
-        let layer = if self.state.current_entry().is_some_and(|e| e == entry) {
+        let layer = if self.active_entry().is_some_and(|e| e == entry) {
             self.state.active_layer
         } else {
             entry.default_layer()
         };
         let target = resolve_drag_targets(entry, layer, &self.config);
         let label = target.label();
-        self.show_toast(
-            format!("拖拽复制：{label}"),
-            Some(self.palette().accent),
-            cx,
-        );
 
-        let files_res: Result<Vec<PathBuf>, String> = match target {
-            ResolvedDragTarget::PhysicalFiles(paths) => Ok(paths),
+        let paths: Vec<PathBuf> = match target {
+            ResolvedDragTarget::PhysicalFiles(paths) => paths,
             ResolvedDragTarget::ExtractEmbeddedJpgFromRaw(raw_path) => {
-                export_embedded_jpg_to_temp(&raw_path, &temp_drag_export_dir())
-                    .map(|p| vec![p])
-                    .map_err(|e| e.to_string())
+                // Non-blocking: serve already pre-warmed atomic temp export; if not ready yet,
+                // trigger background export without freezing the GPUI UI thread!
+                let cached = self
+                    .drag_export_cache
+                    .lock()
+                    .get(&raw_path)
+                    .cloned()
+                    .filter(|p| p.exists());
+                if let Some(p) = cached {
+                    vec![p]
+                } else {
+                    self.prewarm_standalone_raw_drag_export(entry);
+                    self.show_toast(
+                        format!("正在后台导出内嵌高清 JPG ({label})，稍候再拖即可秒复制"),
+                        Some(self.palette().accent),
+                        cx,
+                    );
+                    return;
+                }
             }
         };
 
-        match files_res {
-            Ok(paths) => {
-                // Launch native Windows OLE DoDragDrop(DROPEFFECT_COPY) on a background STA thread
-                std::thread::spawn(move || {
-                    let _ = start_copy_drag(paths);
-                });
+        // Run native Windows OLE DoDragDrop(DROPEFFECT_COPY) on the owning STA UI thread
+        // and report accurate DragOutcome feedback.
+        match start_copy_drag(paths) {
+            Ok(DragOutcome::Copied) => {
+                self.show_toast(
+                    format!("已复制至目标文件夹：{label}"),
+                    Some(self.palette().accent),
+                    cx,
+                );
+            }
+            Ok(DragOutcome::Cancelled) => {
+                self.show_toast("已取消拖拽复制", None, cx);
             }
             Err(e) => {
-                self.show_toast(format!("拖出准备失败: {e}"), None, cx);
+                self.show_toast(format!("拖拽复制失败: {e}"), None, cx);
             }
         }
     }
@@ -765,9 +1033,60 @@ impl LumaViewApp {
                 );
                 self.state.entries.remove(target_idx);
                 if self.state.entries.is_empty() {
-                    self.current_photo = None;
+                    let old_cur = self.current_photo.take();
+                    self.retire_photo(old_cur);
+                    let old_left = self.compare_left_photo.take();
+                    self.retire_photo(old_left);
                     self.state.compare = None;
+                    self.compare_left_metadata = None;
                     cx.notify();
+                } else if let Some(mut cmp) = self.state.compare {
+                    match cmp.on_entry_removed(target_idx, self.state.entries.len()) {
+                        CompareRemovalOutcome::ExitCompare { remaining_index } => {
+                            self.state.compare = None;
+                            let old_left = self.compare_left_photo.take();
+                            self.retire_photo(old_left);
+                            self.compare_left_metadata = None;
+                            self.navigate_to(remaining_index, false, cx);
+                        }
+                        CompareRemovalOutcome::KeepBoth {
+                            reload_left,
+                            reload_right,
+                        } => {
+                            self.state.compare = Some(cmp);
+                            self.state.current_index = cmp.right_index;
+                            if reload_left {
+                                let old_left = self.compare_left_photo.take();
+                                self.retire_photo(old_left);
+                                if let Some(left_entry) = self.state.entries.get(cmp.left_index) {
+                                    let lp = left_entry.primary_path().to_path_buf();
+                                    self.compare_left_metadata = self.cache.get_metadata(&lp);
+                                    self.state.generation += 1;
+                                    self.cache.request_layer(
+                                        cmp.left_index,
+                                        self.state.generation,
+                                        lp,
+                                        left_entry.mtime_secs,
+                                        left_entry.size_bytes,
+                                        self.display_max_edge(),
+                                        false,
+                                    );
+                                }
+                            }
+                            if reload_right {
+                                self.state.generation += 1;
+                                self.cache.update_navigation(
+                                    cmp.right_index,
+                                    1,
+                                    &self.state.entries,
+                                    self.state.generation,
+                                    self.display_max_edge(),
+                                    self.config.sticky_true_raw,
+                                );
+                            }
+                            cx.notify();
+                        }
+                    }
                 } else {
                     let next_idx = target_idx.min(self.state.entries.len() - 1);
                     self.navigate_to(next_idx, false, cx);
@@ -780,24 +1099,38 @@ impl LumaViewApp {
     }
 
     pub fn copy_image_to_clipboard(&mut self, cx: &mut Context<Self>) {
-        let Some(photo) = &self.current_photo else {
+        let photo_opt = if self
+            .state
+            .compare
+            .is_some_and(|c| c.focused == ComparePane::Left)
+        {
+            self.compare_left_photo.as_ref()
+        } else {
+            self.current_photo.as_ref()
+        };
+        let Some(photo) = photo_opt else {
             return;
         };
-        let frame = &photo.display_frame;
-        let mut rgba = frame.bgra_pixels.as_ref().clone();
-        for px in rgba.chunks_exact_mut(4) {
-            px.swap(0, 2);
-        }
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            let img_data = arboard::ImageData {
-                width: frame.width as usize,
-                height: frame.height as usize,
-                bytes: std::borrow::Cow::Owned(rgba),
-            };
-            if cb.set_image(img_data).is_ok() {
-                self.show_toast("已复制当前图像到剪贴板", Some(self.palette().accent), cx);
+        let frame = Arc::clone(&photo.display_frame);
+        let tx = self.clipboard_tx.clone();
+        self.show_toast("正在复制到剪贴板...", None, cx);
+        std::thread::spawn(move || {
+            let mut rgba = frame.bgra_pixels.as_ref().clone();
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
             }
-        }
+            let res = arboard::Clipboard::new()
+                .map_err(|e| e.to_string())
+                .and_then(|mut cb| {
+                    cb.set_image(arboard::ImageData {
+                        width: frame.width as usize,
+                        height: frame.height as usize,
+                        bytes: std::borrow::Cow::Owned(rgba),
+                    })
+                    .map_err(|e| e.to_string())
+                });
+            let _ = tx.send(res);
+        });
     }
 
     pub fn open_file_picker(&mut self, cx: &mut Context<Self>) {
@@ -863,12 +1196,34 @@ impl LumaViewApp {
         self.active_submenu = sub;
         self.submenu_presence.snap(false);
         self.submenu_presence.open();
+        let (px, py) = self.pointer_pos;
+        self.submenu_safe_triangle = Some(SafeTriangle::new(
+            (px, py),
+            (px + 250.0, (py - 180.0).max(0.0)),
+            (px + 250.0, py + 260.0),
+        ));
+        cx.notify();
+    }
+
+    pub fn maybe_close_submenu_on_non_sub_hover(&mut self, cx: &mut Context<Self>) {
+        if !self.submenu_presence.is_open() {
+            return;
+        }
+        if self
+            .submenu_safe_triangle
+            .is_some_and(|tri| tri.contains(self.pointer_pos))
+        {
+            return;
+        }
+        self.submenu_presence.close();
+        self.submenu_safe_triangle = None;
         cx.notify();
     }
 
     pub fn close_menus(&mut self, cx: &mut Context<Self>) {
         self.menu_presence.close();
         self.submenu_presence.close();
+        self.submenu_safe_triangle = None;
         cx.notify();
     }
 
@@ -880,26 +1235,27 @@ impl LumaViewApp {
     }
 
     pub fn open_rename_modal(&mut self, cx: &mut Context<Self>) {
-        let Some(stem) = self.state.current_entry().map(|e| e.stem.clone()) else {
+        let Some(stem) = self.active_entry().map(|e| e.stem.clone()) else {
             return;
         };
         self.close_menus(cx);
-        self.rename_input = stem;
+        self.rename_buffer.set_text(stem);
         self.rename_error = None;
         self.rename_presence.open();
         cx.notify();
     }
 
     pub fn confirm_rename(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.state.current_entry().cloned() else {
+        let Some(entry) = self.active_entry().cloned() else {
             return;
         };
-        match resolve_rename_targets(&entry, &self.rename_input) {
+        let target_stem = self.rename_buffer.text().to_owned();
+        match resolve_rename_targets(&entry, &target_stem) {
             Ok(pairs) => match atomic_rename_batch(&pairs) {
                 Ok(()) => {
                     self.rename_presence.close();
                     self.show_toast(
-                        format!("已重命名为：{}", self.rename_input),
+                        format!("已重命名为：{target_stem}"),
                         Some(self.palette().accent),
                         cx,
                     );
@@ -945,7 +1301,7 @@ impl LumaViewApp {
     }
 
     pub fn launch_external_editor(&mut self, editor: &ExternalEditor, cx: &mut Context<Self>) {
-        let Some(entry) = self.state.current_entry() else {
+        let Some(entry) = self.active_entry() else {
             return;
         };
         let target =
@@ -958,7 +1314,7 @@ impl LumaViewApp {
     }
 
     pub fn open_system_open_with(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.state.current_entry() else {
+        let Some(entry) = self.active_entry() else {
             return;
         };
         let target = entry.path_for_layer(self.state.active_layer).to_path_buf();
@@ -980,6 +1336,33 @@ impl LumaViewApp {
         }
     }
 
+    fn schedule_overlay_build(&mut self, frame: Arc<DecodedFrame>, is_compare_left: bool) {
+        self.overlay_seq += 1;
+        let seq = self.overlay_seq;
+        let peaking = self.focus_peaking;
+        let clipping = self.clipping_warning;
+        if !peaking && !clipping {
+            if is_compare_left {
+                if let Some(p) = &mut self.compare_left_photo
+                    && let Some(old_ov) = p.overlay_image.take()
+                {
+                    self.retired_images.retire(old_ov);
+                }
+            } else if let Some(p) = &mut self.current_photo
+                && let Some(old_ov) = p.overlay_image.take()
+            {
+                self.retired_images.retire(old_ov);
+            }
+            return;
+        }
+        let tx = self.overlay_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(ov) = build_active_overlay(&frame, peaking, clipping) {
+                let _ = tx.send((seq, is_compare_left, ov));
+            }
+        });
+    }
+
     fn rebuild_current_rendered_image(&mut self) {
         let Some(photo) = &mut self.current_photo else {
             return;
@@ -990,13 +1373,36 @@ impl LumaViewApp {
             Arc::new(apply_transform_bgra(&photo.raw_frame, self.state.transform))
         };
         let render_image = frame_to_render_image(&transformed);
-        let overlay_image = build_active_overlay(&transformed, self.focus_peaking, self.clipping_warning);
-        photo.display_frame = transformed;
-        photo.render_image = render_image;
-        photo.overlay_image = overlay_image;
+        let old_render = std::mem::replace(&mut photo.render_image, render_image);
+        let old_ov = photo.overlay_image.take();
+        photo.display_frame = Arc::clone(&transformed);
         photo.transform = self.state.transform;
         photo.peaking = self.focus_peaking;
         photo.clipping = self.clipping_warning;
+        self.retired_images.retire(old_render);
+        self.retired_images.retire_opt(old_ov);
+        self.schedule_overlay_build(transformed, false);
+    }
+
+    fn rebuild_compare_left_rendered_image(&mut self, tr: TransformState) {
+        let Some(photo) = &mut self.compare_left_photo else {
+            return;
+        };
+        let transformed = if tr.is_identity() {
+            Arc::clone(&photo.raw_frame)
+        } else {
+            Arc::new(apply_transform_bgra(&photo.raw_frame, tr))
+        };
+        let render_image = frame_to_render_image(&transformed);
+        let old_render = std::mem::replace(&mut photo.render_image, render_image);
+        let old_ov = photo.overlay_image.take();
+        photo.display_frame = Arc::clone(&transformed);
+        photo.transform = tr;
+        photo.peaking = self.focus_peaking;
+        photo.clipping = self.clipping_warning;
+        self.retired_images.retire(old_render);
+        self.retired_images.retire_opt(old_ov);
+        self.schedule_overlay_build(transformed, true);
     }
 
     fn poll_background_work(&mut self, cx: &mut Context<Self>) {
@@ -1035,6 +1441,38 @@ impl LumaViewApp {
             dirty = true;
         }
 
+        // 3b. Drain async Focus Peaking / Clipping overlays, clipboard results, and drag export warmups
+        while let Ok((seq, is_left, ov)) = self.overlay_rx.try_recv() {
+            if seq == self.overlay_seq {
+                let target = if is_left {
+                    &mut self.compare_left_photo
+                } else {
+                    &mut self.current_photo
+                };
+                if let Some(p) = target {
+                    let old_ov = p.overlay_image.replace(ov);
+                    self.retired_images.retire_opt(old_ov);
+                    dirty = true;
+                } else {
+                    self.retired_images.retire(ov);
+                }
+            } else {
+                self.retired_images.retire(ov);
+            }
+        }
+        while let Ok(res) = self.clipboard_rx.try_recv() {
+            match res {
+                Ok(()) => self.show_toast("已复制当前图像到剪贴板", Some(self.palette().accent), cx),
+                Err(e) => self.show_toast(format!("剪贴板复制失败: {e}"), None, cx),
+            }
+            dirty = true;
+        }
+        while let Ok((_raw, res)) = self.drag_export_rx.try_recv() {
+            if let Err(e) = res {
+                log::warn!("background embedded JPG export failed: {e}");
+            }
+        }
+
         // 4. Drain decoded cache events
         for ev in self.cache.poll_ready_events() {
             match ev {
@@ -1045,6 +1483,71 @@ impl LumaViewApp {
                     frame,
                     ..
                 } => {
+                    // Check if this is an on-demand FullRes frame for 1:1 ROI zoom on >4K photos
+                    let is_full_res_upgrade = self
+                        .current_photo
+                        .as_ref()
+                        .is_some_and(|cur| {
+                            cur.path == path
+                                && frame.width.max(frame.height)
+                                    > cur.display_frame.width.max(cur.display_frame.height)
+                        });
+                    if is_full_res_upgrade {
+                        let tr = self.per_photo_transforms.get(&path).copied().unwrap_or_default();
+                        let oriented = if tr.is_identity() {
+                            Arc::clone(&frame)
+                        } else {
+                            Arc::new(apply_transform_bgra(&frame, tr))
+                        };
+                        self.full_res_frame = Some((path.clone(), Arc::clone(&oriented)));
+                        // Upgrade displayed texture cleanly using ROI crop if > 4096px
+                        let roi = if oriented.width.max(oriented.height) > 4096 {
+                            let cw = (oriented.width / 2).max(1024).min(oriented.width);
+                            let ch = (oriented.height / 2).max(1024).min(oriented.height);
+                            let sx = (oriented.width - cw) / 2;
+                            let sy = (oriented.height - ch) / 2;
+                            Arc::new(crop_roi_bgra(&oriented, sx, sy, cw, ch, cw.min(3840), ch.min(3840)))
+                        } else {
+                            Arc::clone(&oriented)
+                        };
+                        if let Some(cur) = &mut self.current_photo {
+                            let new_img = frame_to_render_image(&roi);
+                            let old_img = std::mem::replace(&mut cur.render_image, new_img);
+                            self.retired_images.retire(old_img);
+                            cur.display_frame = roi;
+                        }
+                        dirty = true;
+                        continue;
+                    }
+
+                    // Handle reload of Left pane in 2-Up Compare mode (e.g. after deleting left entry)
+                    if let Some(cmp) = self.state.compare
+                        && index == cmp.left_index
+                        && self.compare_left_photo.is_none()
+                    {
+                        let tr = self.per_photo_transforms.get(&path).copied().unwrap_or_default();
+                        let display_frame = if tr.is_identity() {
+                            Arc::clone(&frame)
+                        } else {
+                            Arc::new(apply_transform_bgra(&frame, tr))
+                        };
+                        let render_image = frame_to_render_image(&display_frame);
+                        let old_left = self.compare_left_photo.replace(RenderedPhoto {
+                            path,
+                            raw_frame: frame,
+                            display_frame: Arc::clone(&display_frame),
+                            render_image,
+                            overlay_image: None,
+                            transform: tr,
+                            peaking: self.focus_peaking,
+                            clipping: self.clipping_warning,
+                        });
+                        self.retire_photo(old_left);
+                        self.schedule_overlay_build(display_frame, true);
+                        dirty = true;
+                        continue;
+                    }
+
                     if generation == self.state.generation && index == self.state.current_index {
                         let tr = self.per_photo_transforms.get(&path).copied().unwrap_or_default();
                         self.state.transform = tr;
@@ -1055,21 +1558,18 @@ impl LumaViewApp {
                         };
                         let render_image = frame_to_render_image(&display_frame);
                         self.vram.insert(index, Arc::clone(&render_image));
-                        let overlay = build_active_overlay(
-                            &display_frame,
-                            self.focus_peaking,
-                            self.clipping_warning,
-                        );
-                        self.current_photo = Some(RenderedPhoto {
+                        let old_photo = self.current_photo.replace(RenderedPhoto {
                             path,
                             raw_frame: frame,
-                            display_frame,
+                            display_frame: Arc::clone(&display_frame),
                             render_image,
-                            overlay_image: overlay,
+                            overlay_image: None,
                             transform: tr,
                             peaking: self.focus_peaking,
                             clipping: self.clipping_warning,
                         });
+                        self.retire_photo(old_photo);
+                        self.schedule_overlay_build(display_frame, false);
                         self.pending_nav_since = None;
                         self.last_decode_error = None;
                         if self.zoom_fit_mode {
@@ -1087,7 +1587,8 @@ impl LumaViewApp {
                     }
                 }
                 CacheEvent::ThumbnailReady { path, frame } => {
-                    self.thumb_images.insert(path, frame_to_render_image(&frame));
+                    let evicted = self.thumb_images.insert(path, frame_to_render_image(&frame));
+                    self.retired_images.retire_opt(evicted);
                     dirty = true;
                 }
                 CacheEvent::MetadataReady {
@@ -1127,9 +1628,12 @@ impl LumaViewApp {
 
     /// Advances all 120Hz springs and presence lifecycles; requests next VSync frame while active.
     pub fn tick_animations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Safely drop evicted VRAM textures on the UI render thread
+        // Retire evicted VRAM handles into safe refcount-checked queue, then drop only unshared handles
         for evicted in self.vram.drain_evicted() {
-            let _ = window.drop_image(evicted);
+            self.retired_images.retire(evicted);
+        }
+        for ready_to_drop in self.retired_images.drain_ready_to_drop() {
+            let _ = window.drop_image(ready_to_drop);
         }
 
         let now = Instant::now();
@@ -1139,16 +1643,17 @@ impl LumaViewApp {
             .clamp(0.001, 0.033);
         self.last_frame_time = now;
 
+        let rm = self.config.reduced_motion;
         let mut animating = false;
-        animating |= self.menu_presence.tick(dt);
-        animating |= self.submenu_presence.tick(dt);
-        animating |= self.filmstrip_presence.tick(dt);
-        animating |= self.inspector_presence.tick(dt);
-        animating |= self.settings_presence.tick(dt);
-        animating |= self.first_run_presence.tick(dt);
-        animating |= self.rename_presence.tick(dt);
-        animating |= self.left_arrow_hover.tick(dt);
-        animating |= self.right_arrow_hover.tick(dt);
+        animating |= self.menu_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.submenu_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.filmstrip_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.inspector_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.settings_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.first_run_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.rename_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.left_arrow_hover.tick_with_reduced_motion(dt, rm);
+        animating |= self.right_arrow_hover.tick_with_reduced_motion(dt, rm);
         animating |= self.toast.tick(dt);
 
         animating |= self.zoom_spring.step(dt, SpringConfig::zoom());
@@ -1160,7 +1665,7 @@ impl LumaViewApp {
         animating |= self.rotate_pulse.step(dt, SpringConfig::transform());
         animating |= self.filmstrip_scroll_x.step(dt, SpringConfig::gentle());
 
-        // Inertial pan glide after mouse release
+        // Frame-rate independent inertial pan glide after mouse release with soft bounds clamping
         if !self.canvas_dragging
             && (self.pan_velocity.0.abs() > 0.5 || self.pan_velocity.1.abs() > 0.5)
         {
@@ -1168,8 +1673,10 @@ impl LumaViewApp {
             let ny = self.pan_y.target() + self.pan_velocity.1 * dt;
             self.pan_x.set_target(nx);
             self.pan_y.set_target(ny);
-            self.pan_velocity.0 *= 0.86;
-            self.pan_velocity.1 *= 0.86;
+            self.clamp_current_pan();
+            let decay = 0.86_f32.powf(dt * 60.0);
+            self.pan_velocity.0 *= decay;
+            self.pan_velocity.1 *= decay;
             animating = true;
         }
 
@@ -1177,13 +1684,19 @@ impl LumaViewApp {
             self.page_fade = (self.page_fade + dt * 9.5).min(1.0);
             animating = true;
         }
+        let mut clear_prev = false;
         if let Some((_, alpha)) = &mut self.prev_photo_fade {
             *alpha -= dt * 10.0;
             if *alpha <= 0.01 {
-                self.prev_photo_fade = None;
+                clear_prev = true;
             } else {
                 animating = true;
             }
+        }
+        if clear_prev
+            && let Some((old_prev, _)) = self.prev_photo_fade.take()
+        {
+            self.retired_images.retire(old_prev);
         }
 
         // Clear inactive menu enum once exit animation finishes
@@ -1205,7 +1718,7 @@ impl LumaViewApp {
         let ctrl = ev.keystroke.modifiers.control;
         let shift = ev.keystroke.modifiers.shift;
 
-        // If Rename modal is open, route typing cleanly to filename input
+        // If Rename modal is open, route editing keys cleanly (IME composition flows through EntityInputHandler)
         if self.rename_presence.is_open() {
             match key {
                 "escape" => {
@@ -1214,25 +1727,57 @@ impl LumaViewApp {
                 }
                 "enter" => self.confirm_rename(cx),
                 "backspace" => {
-                    self.rename_input.pop();
-                    self.rename_error = validate_windows_stem(&self.rename_input)
+                    self.rename_buffer.backspace();
+                    self.rename_error = validate_windows_stem(self.rename_buffer.text())
                         .err()
                         .map(|e| e.to_string());
                     cx.notify();
                 }
-                _ => {
-                    if let Some(ch) = &ev.keystroke.key_char
-                        && !ctrl
-                        && ch.chars().all(|c| !c.is_control())
+                "delete" => {
+                    self.rename_buffer.delete_forward();
+                    self.rename_error = validate_windows_stem(self.rename_buffer.text())
+                        .err()
+                        .map(|e| e.to_string());
+                    cx.notify();
+                }
+                "left" => {
+                    self.rename_buffer.move_left();
+                    cx.notify();
+                }
+                "right" => {
+                    self.rename_buffer.move_right();
+                    cx.notify();
+                }
+                "home" => {
+                    self.rename_buffer.move_home();
+                    cx.notify();
+                }
+                "end" => {
+                    self.rename_buffer.move_end();
+                    cx.notify();
+                }
+                "v" if ctrl => {
+                    if let Ok(mut cb) = arboard::Clipboard::new()
+                        && let Ok(text) = cb.get_text()
                     {
-                        self.rename_input.push_str(ch);
-                        self.rename_error = validate_windows_stem(&self.rename_input)
+                        self.rename_buffer.insert_str(&text);
+                        self.rename_error = validate_windows_stem(self.rename_buffer.text())
                             .err()
                             .map(|e| e.to_string());
                         cx.notify();
                     }
                 }
+                _ => {}
             }
+            return;
+        }
+
+        // Prevent canvas shortcuts (Delete, Arrows, Rotate, Space, etc.) from leaking behind Settings/First-Run modals!
+        if should_block_canvas_shortcut(
+            self.settings_presence.is_open(),
+            self.first_run_presence.is_open(),
+            key,
+        ) {
             return;
         }
 
@@ -1362,6 +1907,118 @@ impl Focusable for LumaViewApp {
     }
 }
 
+impl EntityInputHandler for LumaViewApp {
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.rename_presence.is_open()
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (text, adj) = self.rename_buffer.text_for_utf16_range(range);
+        *adjusted_range = Some(adj);
+        Some(text)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.rename_buffer.selected_utf16_range(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.rename_buffer.marked_utf16_range()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.rename_buffer.unmark();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.rename_presence.is_open() {
+            return;
+        }
+        self.rename_buffer.replace_text_utf16(range, text);
+        self.rename_error = validate_windows_stem(self.rename_buffer.text())
+            .err()
+            .map(|e| e.to_string());
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.rename_presence.is_open() {
+            return;
+        }
+        self.rename_buffer
+            .replace_and_mark_utf16(range, new_text, new_selected_range);
+        self.rename_error = validate_windows_stem(self.rename_buffer.text())
+            .err()
+            .map(|e| e.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.rename_buffer.utf16_len())
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_buffer.set_selected_utf16_range(range_utf16);
+        cx.notify();
+    }
+
+    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        Some(self.rename_buffer.utf16_len())
+    }
+}
+
 impl Render for LumaViewApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tick_animations(window, cx);
@@ -1385,6 +2042,36 @@ impl Render for LumaViewApp {
             .bg(palette.canvas_bg)
             .text_color(palette.text_primary)
             .on_key_down(cx.listener(Self::handle_key_down))
+            // Global mouse-move & mouse-up capture so filmstrip/titlebar drag-out (>=8px)
+            // and zoom slider dragging work reliably even when pointer leaves child bounds
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                let x = f32::from(ev.position.x);
+                let y = f32::from(ev.position.y);
+                this.pointer_pos = (x, y);
+
+                if this.slider_dragging {
+                    let (left, width) = *this.slider_track_bounds.lock();
+                    let target = slider_x_to_zoom(x, left, width);
+                    this.set_zoom_target(target, cx);
+                    return;
+                }
+
+                if let Some((entry, origin)) = this.pending_drag_out.clone()
+                    && exceeds_drag_threshold(origin, (x, y))
+                {
+                    this.pending_drag_out = None;
+                    this.trigger_drag_out_for_entry(&entry, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, _cx| {
+                    this.canvas_dragging = false;
+                    this.drag_origin = None;
+                    this.pending_drag_out = None;
+                    this.slider_dragging = false;
+                }),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 if let Some(first) = paths.paths().first() {
                     this.open_path(first, cx);

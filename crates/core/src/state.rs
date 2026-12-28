@@ -50,6 +50,17 @@ pub enum ComparePane {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareRemovalOutcome {
+    KeepBoth {
+        reload_left: bool,
+        reload_right: bool,
+    },
+    ExitCompare {
+        remaining_index: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompareModeState {
     pub left_index: usize,
     pub right_index: usize,
@@ -90,6 +101,44 @@ impl CompareModeState {
         match self.focused {
             ComparePane::Left => self.left_index,
             ComparePane::Right => self.right_index,
+        }
+    }
+
+    /// Reconciles `left_index` and `right_index` after `entries.remove(removed_idx)` yields `new_len`.
+    pub fn on_entry_removed(
+        &mut self,
+        removed_idx: usize,
+        new_len: usize,
+    ) -> CompareRemovalOutcome {
+        if new_len < 2 {
+            return CompareRemovalOutcome::ExitCompare { remaining_index: 0 };
+        }
+        let removed_left = removed_idx == self.left_index;
+        let removed_right = removed_idx == self.right_index;
+
+        if self.left_index > removed_idx {
+            self.left_index -= 1;
+        }
+        if self.right_index > removed_idx {
+            self.right_index -= 1;
+        }
+
+        if removed_left {
+            self.left_index = removed_idx.min(new_len - 1);
+            if self.left_index == self.right_index {
+                self.left_index = (self.right_index + new_len - 1) % new_len;
+            }
+        }
+        if removed_right {
+            self.right_index = removed_idx.min(new_len - 1);
+            if self.right_index == self.left_index {
+                self.right_index = (self.left_index + 1) % new_len;
+            }
+        }
+
+        CompareRemovalOutcome::KeepBoth {
+            reload_left: removed_left,
+            reload_right: removed_right,
         }
     }
 }

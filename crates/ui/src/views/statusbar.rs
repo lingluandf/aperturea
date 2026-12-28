@@ -2,12 +2,15 @@
 //! filmstrip/slideshow toggles, format/dimensions/size/EXIF telemetry, Info & Smart Inspector,
 //! Fit/1:1, animated zoom dropdown, interactive glowing blue zoom slider, and fullscreen toggle.
 
+use std::sync::Arc;
+
 use gpui::prelude::*;
-use gpui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, div, px};
+use gpui::{Context, MouseButton, MouseDownEvent, canvas, div, px};
 
 use crate::app::{ActiveMenu, LumaViewApp, format_file_size};
 use crate::components::button::{icon_button, pill_button, svg_icon};
 use crate::icons;
+use crate::interaction::{slider_x_to_zoom, zoom_to_slider_t};
 use crate::theme::ThemePalette;
 
 impl LumaViewApp {
@@ -16,7 +19,7 @@ impl LumaViewApp {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let entry = self.state.current_entry();
+        let entry = self.active_entry();
         let format_label = entry
             .map(|e| e.primary_ext_label.clone())
             .unwrap_or_else(|| "—".into());
@@ -36,11 +39,10 @@ impl LumaViewApp {
 
         let zoom_pct = (self.effective_zoom() * 100.0).round() as u32;
         // Map zoom 5%..400% onto 0.0..1.0 logarithmic slider track
-        let slider_t = ((self.effective_zoom().ln() - 0.05f32.ln())
-            / (4.0f32.ln() - 0.05f32.ln()))
-        .clamp(0.0, 1.0);
+        let slider_t = zoom_to_slider_t(self.effective_zoom());
         let track_w = 112.0f32;
         let thumb_x = slider_t * (track_w - 14.0);
+        let bounds_sink = Arc::clone(&self.slider_track_bounds);
 
         // Left telemetry group
         let left_group = div()
@@ -193,7 +195,7 @@ impl LumaViewApp {
                     }),
                 ),
             )
-            // Custom interactive glowing-blue Fluent zoom slider
+            // Custom interactive glowing-blue Fluent zoom slider with dynamically painted bounds
             .child(
                 div()
                     .id("zoom-slider-track")
@@ -207,22 +209,25 @@ impl LumaViewApp {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                             this.slider_dragging = true;
-                            let local = (f32::from(ev.position.x) - (this.canvas_size.0 - 186.0))
-                                .clamp(0.0, track_w)
-                                / track_w;
-                            let target = (0.05f32.ln() + local * (4.0f32.ln() - 0.05f32.ln())).exp();
+                            let (left, width) = *this.slider_track_bounds.lock();
+                            let target = slider_x_to_zoom(f32::from(ev.position.x), left, width);
                             this.set_zoom_target(target, cx);
                         }),
                     )
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
-                        if this.slider_dragging {
-                            let local = (f32::from(ev.position.x) - (this.canvas_size.0 - 186.0))
-                                .clamp(0.0, track_w)
-                                / track_w;
-                            let target = (0.05f32.ln() + local * (4.0f32.ln() - 0.05f32.ln())).exp();
-                            this.set_zoom_target(target, cx);
-                        }
-                    }))
+                    // Dynamic painted bounds probe so click/drag math is pixel-accurate at any DPI/width
+                    .child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                *bounds_sink.lock() = (
+                                    f32::from(bounds.origin.x),
+                                    f32::from(bounds.size.width).max(1.0),
+                                );
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     // Base track
                     .child(
                         div()

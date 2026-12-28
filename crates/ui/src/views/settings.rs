@@ -2,7 +2,7 @@
 //! First-Run Default App Welcome Dialog, and Rename (F2) Modal.
 
 use gpui::prelude::*;
-use gpui::{Context, MouseButton, div, px};
+use gpui::{Context, ElementInputHandler, MouseButton, canvas, div, px};
 use lumaview_core::config::{
     PairedDeletePolicy, PairedDragPolicy, StandaloneRawDragPolicy, ThemeMode,
 };
@@ -298,7 +298,7 @@ impl LumaViewApp {
                                 pill_button("btn-clear-disk-cache", "清空本地磁盘缓存", None, None, false, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let _ = this.cache.clear_disk_cache();
-                                        this.thumb_images.clear();
+                                        this.clear_thumb_atlas();
                                         this.show_toast("已清空本地磁盘缓存", None, cx);
                                     })),
                             ),
@@ -629,7 +629,9 @@ impl LumaViewApp {
     ) -> impl IntoElement {
         let p = self.rename_presence.progress();
         let slide_y = (1.0 - p) * 12.0;
-        let is_paired = self.state.current_entry().is_some_and(|e| e.is_paired());
+        let is_paired = self.active_entry().is_some_and(|e| e.is_paired());
+        let focus_handle = self.focus_handle.clone();
+        let view_entity = cx.entity();
 
         div()
             .id("rename-backdrop")
@@ -674,6 +676,7 @@ impl LumaViewApp {
                     )
                     .child(
                         div()
+                            .relative()
                             .w_full()
                             .h(px(36.0))
                             .px(px(10.0))
@@ -689,7 +692,22 @@ impl LumaViewApp {
                             .items_center()
                             .text_size(px(13.0))
                             .text_color(palette.text_primary)
-                            .child(format!("{}|", self.rename_input)),
+                            // Bind native Windows IME / EntityInputHandler onto the rename input field
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, cx| {
+                                        window.handle_input(
+                                            &focus_handle,
+                                            ElementInputHandler::new(bounds, view_entity),
+                                            cx,
+                                        );
+                                    },
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child(self.rename_buffer.display_with_caret()),
                     )
                     .when_some(self.rename_error.clone(), |el, err| {
                         el.child(

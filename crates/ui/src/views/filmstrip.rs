@@ -62,7 +62,7 @@ impl LumaViewApp {
                 palette.border_subtle
             };
 
-            let path_for_drag = primary.clone();
+            let entry_for_drag = entry.clone();
             let mut tile = div()
                 .id(("filmstrip-item", idx))
                 .relative()
@@ -86,15 +86,14 @@ impl LumaViewApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _window, _cx| {
-                        this.pending_thumb_drag = Some((
-                            path_for_drag.clone(),
-                            idx,
+                        this.pending_drag_out = Some((
+                            entry_for_drag.clone(),
                             (f32::from(ev.position.x), f32::from(ev.position.y)),
                         ));
                     }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pending_thumb_drag = None;
+                    this.pending_drag_out = None;
                     if idx != this.state.current_index {
                         this.navigate_to(idx, true, cx);
                     }

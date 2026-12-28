@@ -72,6 +72,13 @@ fn main() {
     };
 
     gpui_platform::application().run(move |cx| {
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -90,8 +97,18 @@ fn main() {
         };
 
         let launch_clone = launch.clone();
-        let _ = cx.open_window(options, move |window, cx| {
+        // GPUI 0.3: open_window returns a Task<Result<WindowHandle<V>>>; dropping it cancels window creation!
+        let open_task = cx.open_window(options, move |window, cx| {
+            log::info!("Opening LumaView GPUI window...");
             cx.new(|cx| LumaViewApp::new(launch_clone, cfg, ipc_server, window, cx))
         });
+        cx.spawn(async move |cx| {
+            if let Err(err) = open_task.await {
+                eprintln!("LUMAVIEW_WINDOW_OPEN_ERROR: {err:#}");
+                log::error!("Failed to open LumaView window: {err:#}");
+                let _ = cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
 }

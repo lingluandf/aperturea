@@ -76,3 +76,123 @@ fn test_presence_anim_completes_exit_before_unmount() {
     }
     assert!(!p.should_render(), "must unmount cleanly once exit animation reaches 0");
 }
+
+#[test]
+fn test_presence_anim_reduced_motion_snaps_immediately() {
+    let mut p = PresenceAnim::closed();
+    p.open();
+    let still_running = p.tick_with_reduced_motion(1.0 / 120.0, true);
+    assert!(!still_running);
+    assert_eq!(p.progress(), 1.0);
+    p.close();
+    let still_running2 = p.tick_with_reduced_motion(1.0 / 120.0, true);
+    assert!(!still_running2);
+    assert!(!p.should_render());
+}
+
+#[test]
+fn test_texture_retirement_queue_respects_active_arc_refs_and_bounds_thumbs() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use lumaview_ui::interaction::{BoundedThumbAtlas, TextureRetirementQueue};
+
+    let mut q: TextureRetirementQueue<u32> = TextureRetirementQueue::new();
+    let shared = Arc::new(42u32);
+    let pinned_in_compare = Arc::clone(&shared);
+
+    // Retire from VRAM while compare pane still holds a clone -> MUST NOT drop yet!
+    q.retire(shared);
+    assert!(q.drain_ready_to_drop().is_empty(), "must not drop texture while another pane holds Arc");
+
+    // Once compare pane drops its clone (and retires it), strong_count becomes 1 -> safe to drop!
+    q.retire(pinned_in_compare);
+    let dropped = q.drain_ready_to_drop();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(*dropped[0], 42);
+
+    // Bounded thumb atlas retires oldest textures past capacity
+    let mut atlas: BoundedThumbAtlas<u32> = BoundedThumbAtlas::new(2);
+    let mut retired = Vec::new();
+    for i in 0..4u32 {
+        if let Some(evicted) = atlas.insert(PathBuf::from(format!("p{i}.jpg")), Arc::new(i)) {
+            retired.push(*evicted);
+        }
+    }
+    assert_eq!(atlas.len(), 2);
+    assert_eq!(retired, vec![0, 1]);
+}
+
+#[test]
+fn test_drag_out_threshold_8px_and_slider_bounds_math() {
+    use lumaview_ui::interaction::{
+        exceeds_drag_threshold, slider_x_to_zoom, zoom_to_slider_t,
+    };
+
+    assert!(!exceeds_drag_threshold((100.0, 100.0), (105.0, 105.0))); // dist = 7.07 < 8
+    assert!(exceeds_drag_threshold((100.0, 100.0), (108.0, 100.0))); // dist = 8.0 >= 8
+
+    // Dynamic track bounds: left=800, width=112
+    let z_left = slider_x_to_zoom(800.0, 800.0, 112.0);
+    let z_right = slider_x_to_zoom(912.0, 800.0, 112.0);
+    assert!((z_left - 0.05).abs() < 0.001);
+    assert!((z_right - 4.0).abs() < 0.001);
+    let t_mid = zoom_to_slider_t(1.0);
+    let z_roundtrip = slider_x_to_zoom(800.0 + t_mid * 112.0, 800.0, 112.0);
+    assert!((z_roundtrip - 1.0).abs() < 0.01);
+}
+
+#[test]
+fn test_rename_text_buffer_cjk_ime_utf16_and_cursor_editing() {
+    use lumaview_ui::interaction::RenameTextBuffer;
+
+    let mut buf = RenameTextBuffer::new("北京_001");
+    assert_eq!(buf.text(), "北京_001");
+    // Cursor starts at end (UTF-8 len = 10, UTF-16 len = 6)
+    assert_eq!(buf.selected_utf16_range(), 6..6);
+
+    // Move left 4 chars (before "_001") and insert Chinese via IME composition
+    for _ in 0..4 {
+        buf.move_left();
+    }
+    buf.replace_and_mark_utf16(None, "夜景", None);
+    assert_eq!(buf.text(), "北京夜景_001");
+    assert!(buf.marked_utf16_range().is_some());
+
+    // Commit IME text replacing marked range
+    buf.replace_text_utf16(None, "故宫夜景");
+    assert_eq!(buf.text(), "北京故宫夜景_001");
+    assert!(buf.marked_utf16_range().is_none());
+
+    // Backspace deletes whole CJK char cleanly without panicking on UTF-8 boundary
+    buf.backspace();
+    assert_eq!(buf.text(), "北京故宫夜_001");
+}
+
+#[test]
+fn test_modal_shortcut_guard_cursor_zoom_and_submenu_flip_left() {
+    use lumaview_ui::interaction::{
+        clamp_pan_offset, compute_cursor_zoom_pan, compute_submenu_layout,
+        should_block_canvas_shortcut,
+    };
+
+    // Modal blocks Delete/Arrows behind Settings/FirstRun, only allows Escape
+    assert!(should_block_canvas_shortcut(true, false, "delete"));
+    assert!(should_block_canvas_shortcut(false, true, "right"));
+    assert!(!should_block_canvas_shortcut(true, false, "escape"));
+    assert!(!should_block_canvas_shortcut(false, false, "delete"));
+
+    // Cursor zoom keeps focal point fixed: cursor 100px right of center, 2x zoom shifts pan_x by -100px
+    let (nx, ny) = compute_cursor_zoom_pan((0.0, 0.0), (100.0, -50.0), 1.0, 2.0);
+    assert!((nx - (-100.0)).abs() < 0.01);
+    assert!((ny - 50.0).abs() < 0.01);
+
+    // Pan clamp keeps zoomed image within viewport
+    let (cx, cy) = clamp_pan_offset((5000.0, -5000.0), (2000.0, 1000.0), (1000.0, 800.0));
+    assert!((cx - 500.0).abs() < 0.01);
+    assert!((cy - (-100.0)).abs() < 0.01);
+
+    // Narrow 680px window: primary menu at x=230 (w=236 -> right=466), submenu w=236 would reach 708 > 680 -> flip left!
+    let (primary_x, flip_left) = compute_submenu_layout(230.0, 236.0, 236.0, 680.0);
+    assert!(flip_left, "submenu must flip to left side when exceeding 680px narrow viewport");
+    assert!(primary_x >= 8.0);
+}

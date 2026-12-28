@@ -121,6 +121,9 @@ pub fn crop_roi_bgra(
     out_w: u32,
     out_h: u32,
 ) -> DecodedFrame {
+    if frame.width == 0 || frame.height == 0 || frame.bgra_pixels.is_empty() {
+        return frame.clone();
+    }
     let sx = x.min(frame.width.saturating_sub(1));
     let sy = y.min(frame.height.saturating_sub(1));
     let cw = crop_w.clamp(1, frame.width - sx);

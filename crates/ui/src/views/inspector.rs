@@ -2,6 +2,7 @@
 
 use gpui::prelude::*;
 use gpui::{Context, div, px, rgb};
+use lumaview_core::state::ComparePane;
 
 use crate::app::{LumaViewApp, format_file_size};
 use crate::theme::{ThemePalette, with_alpha};
@@ -16,8 +17,21 @@ impl LumaViewApp {
         let width = 304.0 * p;
         let slide_x = (1.0 - p) * 28.0;
 
-        let entry = self.state.current_entry();
-        let meta_tuple = self.current_metadata.as_ref();
+        let viewing_left = self
+            .state
+            .compare
+            .is_some_and(|c| c.focused == ComparePane::Left);
+        let entry = self.active_entry();
+        let meta_tuple = if viewing_left {
+            self.compare_left_metadata.as_ref()
+        } else {
+            self.current_metadata.as_ref()
+        };
+        let active_photo = if viewing_left {
+            self.compare_left_photo.as_ref()
+        } else {
+            self.current_photo.as_ref()
+        };
 
         let mut content = div()
             .w(px(304.0))
@@ -46,6 +60,71 @@ impl LumaViewApp {
                     el.child(div().size(px(8.0)).rounded_full().bg(dot))
                 }),
         );
+
+        // 2-Up Side-by-Side Sharpness & EXIF Diff summary when compare mode is active
+        if let Some(cmp) = self.state.compare {
+            let left_name = self
+                .state
+                .entries
+                .get(cmp.left_index)
+                .map(|e| e.display_name().to_owned())
+                .unwrap_or_else(|| "左图".into());
+            let right_name = self
+                .state
+                .entries
+                .get(cmp.right_index)
+                .map(|e| e.display_name().to_owned())
+                .unwrap_or_else(|| "右图".into());
+            let ls = self.compare_left_metadata.as_ref().map(|m| m.2).unwrap_or(0.0);
+            let rs = self.current_metadata.as_ref().map(|m| m.2).unwrap_or(0.0);
+            let diff = rs - ls;
+            let winner = if (diff).abs() < 0.5 {
+                "锐度接近".to_owned()
+            } else if diff > 0.0 {
+                format!("右图更锐 (+{diff:.1})")
+            } else {
+                format!("左图更锐 (+{:.1})", -diff)
+            };
+            content = content.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(palette.canvas_bg)
+                    .border_1()
+                    .border_color(palette.accent)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.5))
+                            .text_color(palette.accent)
+                            .child("2-Up 锐度对比")
+                            .child(winner),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_secondary)
+                            .child(format!("左: {left_name}"))
+                            .child(format!("{ls:.1}")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_secondary)
+                            .child(format!("右: {right_name}"))
+                            .child(format!("{rs:.1}")),
+                    ),
+            );
+        }
 
         // Live RGB + Luma Histogram card (64 downsampled bars)
         if let Some((_, hist, sharpness)) = meta_tuple {
@@ -163,7 +242,7 @@ impl LumaViewApp {
                 .child(info_row("格式", e.badge_label()))
                 .child(info_row("体积", format_file_size(e.size_bytes)));
         }
-        if let Some(p) = &self.current_photo {
+        if let Some(p) = active_photo {
             rows = rows.child(info_row(
                 "分辨率",
                 format!("{} × {}", p.display_frame.orig_width, p.display_frame.orig_height),

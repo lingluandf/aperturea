@@ -244,3 +244,39 @@ fn test_config_roundtrip_toml() {
     let _ = Path::new("ok");
     let _ = PathBuf::from("ok");
 }
+
+#[test]
+fn test_compare_mode_entry_removal_updates_indices_and_exits_when_under_two() {
+    use lumaview_core::state::{ComparePane, CompareRemovalOutcome};
+
+    // 4 entries: left=1, right=2, focused=Right; remove right (2) -> new_len=3
+    let mut cmp = CompareModeState {
+        left_index: 1,
+        right_index: 2,
+        focused: ComparePane::Right,
+    };
+    let out = cmp.on_entry_removed(2, 3);
+    assert_eq!(out, CompareRemovalOutcome::KeepBoth { reload_left: false, reload_right: true });
+    assert_eq!(cmp.left_index, 1);
+    assert_eq!(cmp.right_index, 2); // shifted into next slot (old 3 -> new 2), still != left
+
+    // Remove left (1) when left=1, right=2 -> left shifts to 0, right shifts to 1 (old 2 -> 1)
+    let mut cmp2 = CompareModeState {
+        left_index: 1,
+        right_index: 2,
+        focused: ComparePane::Left,
+    };
+    let out2 = cmp2.on_entry_removed(1, 2);
+    assert_eq!(out2, CompareRemovalOutcome::KeepBoth { reload_left: true, reload_right: false });
+    assert_ne!(cmp2.left_index, cmp2.right_index);
+    assert!(cmp2.left_index < 2 && cmp2.right_index < 2);
+
+    // Removing when only 1 entry remains -> must exit compare mode cleanly!
+    let mut cmp3 = CompareModeState {
+        left_index: 0,
+        right_index: 1,
+        focused: ComparePane::Right,
+    };
+    let out3 = cmp3.on_entry_removed(1, 1);
+    assert_eq!(out3, CompareRemovalOutcome::ExitCompare { remaining_index: 0 });
+}

@@ -181,6 +181,14 @@ impl PresenceAnim {
         self.spring.step(dt, self.config)
     }
 
+    pub fn tick_with_reduced_motion(&mut self, dt: f32, reduced_motion: bool) -> bool {
+        if reduced_motion {
+            self.spring.snap_to(if self.open { 1.0 } else { 0.0 });
+            return false;
+        }
+        self.spring.step(dt, self.config)
+    }
+
     pub fn snap(&mut self, open: bool) {
         self.open = open;
         self.spring.snap_to(if open { 1.0 } else { 0.0 });

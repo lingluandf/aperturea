@@ -8,7 +8,7 @@ use exif::{In, Tag, Value};
 use lumaview_core::formats::{CameraBrandHint, brand_from_make, classify_path};
 use serde::{Deserialize, Serialize};
 
-use crate::raw_preview::extract_embedded_preview;
+use crate::raw_preview::{extract_cr3_cmt_blocks, extract_embedded_preview};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColorRecipe {
@@ -64,23 +64,49 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
         .unwrap_or(CameraBrandHint::Generic);
 
     // Try reading container EXIF directly first (covers JPG, TIFF, NEF, ARW, CR2, DNG, ORF, RW2, PEF)
-    let exif_res = File::open(path).ok().and_then(|f| {
+    // Tuple is (Exif, allow_tiff_ctx_fallback_for_cr3_cmt2)
+    let mut exif_blocks: Vec<(exif::Exif, bool)> = Vec::new();
+    if let Some(e) = File::open(path).ok().and_then(|f| {
         let mut reader = BufReader::new(f);
         exif::Reader::new().read_from_container(&mut reader).ok()
-    });
+    }) {
+        exif_blocks.push((e, false));
+    }
 
-    // For RAF or CR3 where EXIF sits inside embedded preview JPEG, extract from preview bytes
-    let exif_data = exif_res.or_else(|| {
-        let extracted = extract_embedded_preview(path).ok()?;
+    // For Canon CR3, EXIF metadata lives in CMT1 (IFD0) and CMT2 (standalone ExifIFD TIFF)
+    if exif_blocks.is_empty() {
+        for raw_tiff in extract_cr3_cmt_blocks(path) {
+            if let Ok(e) = exif::Reader::new().read_raw(raw_tiff) {
+                exif_blocks.push((e, true));
+            }
+        }
+    }
+
+    // For Fujifilm RAF (or fallback), EXIF sits inside the embedded preview JPEG
+    if exif_blocks.is_empty()
+        && let Ok(extracted) = extract_embedded_preview(path)
+    {
         let mut cursor = Cursor::new(extracted.jpeg_bytes);
-        exif::Reader::new().read_from_container(&mut cursor).ok()
-    });
+        if let Ok(e) = exif::Reader::new().read_from_container(&mut cursor) {
+            exif_blocks.push((e, false));
+        }
+    }
 
     let mut brand = hint_brand;
 
-    if let Some(e) = exif_data {
+    for (e, allow_tag_num_fallback) in exif_blocks {
+        let get_field = |tag: Tag| -> Option<&exif::Field> {
+            e.get_field(tag, In::PRIMARY).or_else(|| {
+                if allow_tag_num_fallback {
+                    e.fields()
+                        .find(|f| f.ifd_num == In::PRIMARY && f.tag.number() == tag.number())
+                } else {
+                    None
+                }
+            })
+        };
         let get_str = |tag: Tag| -> Option<String> {
-            let f = e.get_field(tag, In::PRIMARY)?;
+            let f = get_field(tag)?;
             let s = f.display_value().to_string();
             let trimmed = s.trim().trim_matches('"').trim();
             if trimmed.is_empty() {
@@ -90,10 +116,18 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
             }
         };
 
-        meta.camera_make = get_str(Tag::Make);
-        meta.camera_model = get_str(Tag::Model);
-        meta.lens_model = get_str(Tag::LensModel);
-        meta.date_taken = get_str(Tag::DateTimeOriginal).or_else(|| get_str(Tag::DateTime));
+        if meta.camera_make.is_none() {
+            meta.camera_make = get_str(Tag::Make);
+        }
+        if meta.camera_model.is_none() {
+            meta.camera_model = get_str(Tag::Model);
+        }
+        if meta.lens_model.is_none() {
+            meta.lens_model = get_str(Tag::LensModel);
+        }
+        if meta.date_taken.is_none() {
+            meta.date_taken = get_str(Tag::DateTimeOriginal).or_else(|| get_str(Tag::DateTime));
+        }
 
         if let Some(make) = &meta.camera_make {
             let detected = brand_from_make(make);
@@ -102,7 +136,9 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
             }
         }
 
-        if let Some(f) = e.get_field(Tag::FocalLength, In::PRIMARY) {
+        if meta.focal_length_mm.is_none()
+            && let Some(f) = get_field(Tag::FocalLength)
+        {
             if let Value::Rational(v) = &f.value && let Some(r) = v.first() && r.denom > 0 {
                 let mm = r.num as f64 / r.denom as f64;
                 meta.focal_length_mm = Some(if (mm - mm.round()).abs() < 0.05 {
@@ -113,18 +149,23 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
             }
         }
 
-        meta.focal_length_35mm = e
-            .get_field(Tag::FocalLengthIn35mmFilm, In::PRIMARY)
-            .and_then(|f| f.value.get_uint(0));
+        if meta.focal_length_35mm.is_none() {
+            meta.focal_length_35mm = get_field(Tag::FocalLengthIn35mmFilm)
+                .and_then(|f| f.value.get_uint(0));
+        }
 
-        if let Some(f) = e.get_field(Tag::FNumber, In::PRIMARY) {
+        if meta.aperture.is_none()
+            && let Some(f) = get_field(Tag::FNumber)
+        {
             if let Value::Rational(v) = &f.value && let Some(r) = v.first() && r.denom > 0 {
                 let fn_val = r.num as f64 / r.denom as f64;
                 meta.aperture = Some(format!("f/{fn_val:.1}").replace(".0", ""));
             }
         }
 
-        if let Some(f) = e.get_field(Tag::ExposureTime, In::PRIMARY) {
+        if meta.shutter_speed.is_none()
+            && let Some(f) = get_field(Tag::ExposureTime)
+        {
             if let Value::Rational(v) = &f.value && let Some(r) = v.first() && r.denom > 0 && r.num > 0 {
                 let secs = r.num as f64 / r.denom as f64;
                 meta.shutter_speed = Some(if secs >= 0.5 {
@@ -135,11 +176,14 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
             }
         }
 
-        meta.iso = e
-            .get_field(Tag::PhotographicSensitivity, In::PRIMARY)
-            .and_then(|f| f.value.get_uint(0));
+        if meta.iso.is_none() {
+            meta.iso = get_field(Tag::PhotographicSensitivity)
+                .and_then(|f| f.value.get_uint(0));
+        }
 
-        if let Some(f) = e.get_field(Tag::ExposureBiasValue, In::PRIMARY) {
+        if meta.exposure_bias.is_none()
+            && let Some(f) = get_field(Tag::ExposureBiasValue)
+        {
             if let Value::SRational(v) = &f.value && let Some(r) = v.first() && r.denom != 0 {
                 let ev = r.num as f64 / r.denom as f64;
                 meta.exposure_bias = Some(if ev.abs() < 0.01 {
@@ -150,14 +194,19 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
             }
         }
 
-        meta.metering_mode = get_str(Tag::MeteringMode);
-        meta.color_space = get_str(Tag::ColorSpace);
+        if meta.metering_mode.is_none() {
+            meta.metering_mode = get_str(Tag::MeteringMode);
+        }
+        if meta.color_space.is_none() {
+            meta.color_space = get_str(Tag::ColorSpace);
+        }
 
         // Best-effort pure-Rust MakerNote parsing for vendor color recipes
-        if let Some(mn_field) = e.get_field(Tag::MakerNote, In::PRIMARY) {
-            if let Value::Undefined(bytes, _) = &mn_field.value {
-                meta.color_recipe = parse_maker_note_recipe(brand, bytes);
-            }
+        if meta.color_recipe.is_none()
+            && let Some(mn_field) = get_field(Tag::MakerNote)
+            && let Value::Undefined(bytes, _) = &mn_field.value
+        {
+            meta.color_recipe = parse_maker_note_recipe(brand, bytes);
         }
     }
 

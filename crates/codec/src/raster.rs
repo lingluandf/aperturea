@@ -126,28 +126,50 @@ pub fn decode_jpeg_bytes_bgra(
     source: DecodeSource,
 ) -> Result<DecodedFrame, CodecError> {
     let orig_dims = parse_jpeg_dimensions(bytes);
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
 
-    let (pixels, w, h, icc_opt) = match decoder.decode() {
-        Ok(px) => {
-            let info = decoder
-                .info()
-                .ok_or_else(|| CodecError::DecodeFailed("JPEG 缺少头信息".into()))?;
-            let icc = decoder.icc_profile();
-            (px, info.width as u32, info.height as u32, icc)
-        }
-        Err(_) => {
-            // Fallback to jpeg-decoder for unusual progressive/CMYK JPEGs
-            let mut jd = jpeg_decoder::Decoder::new(Cursor::new(bytes));
-            let raw = jd
-                .decode()
-                .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
-            let info = jd
-                .info()
-                .ok_or_else(|| CodecError::DecodeFailed("jpeg-decoder 缺少头信息".into()))?;
-            let bgra = convert_jpeg_decoder_to_bgra(&raw, info.pixel_format);
-            (bgra, info.width as u32, info.height as u32, jd.icc_profile())
+    // Reduced-IDCT path for ultra-high-res (>50MP) JPEGs when decoding a display proxy:
+    // avoids allocating a 200-400MB full-resolution buffer before downscaling.
+    let use_reduced_idct = max_edge > 0
+        && orig_dims.is_some_and(|(ow, oh)| {
+            (ow as u64) * (oh as u64) > 50_000_000 && ow.max(oh) >= max_edge.saturating_mul(2)
+        });
+
+    let (pixels, w, h, icc_opt) = if use_reduced_idct {
+        let mut jd = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+        let target = max_edge.min(u16::MAX as u32) as u16;
+        let _ = jd.scale(target, target);
+        let raw = jd
+            .decode()
+            .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+        let info = jd
+            .info()
+            .ok_or_else(|| CodecError::DecodeFailed("jpeg-decoder 缺少头信息".into()))?;
+        let bgra = convert_jpeg_decoder_to_bgra(&raw, info.pixel_format);
+        (bgra, info.width as u32, info.height as u32, jd.icc_profile())
+    } else {
+        let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+
+        match decoder.decode() {
+            Ok(px) => {
+                let info = decoder
+                    .info()
+                    .ok_or_else(|| CodecError::DecodeFailed("JPEG 缺少头信息".into()))?;
+                let icc = decoder.icc_profile();
+                (px, info.width as u32, info.height as u32, icc)
+            }
+            Err(_) => {
+                // Fallback to jpeg-decoder for unusual progressive/CMYK JPEGs
+                let mut jd = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+                let raw = jd
+                    .decode()
+                    .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+                let info = jd
+                    .info()
+                    .ok_or_else(|| CodecError::DecodeFailed("jpeg-decoder 缺少头信息".into()))?;
+                let bgra = convert_jpeg_decoder_to_bgra(&raw, info.pixel_format);
+                (bgra, info.width as u32, info.height as u32, jd.icc_profile())
+            }
         }
     };
 
@@ -283,6 +305,9 @@ fn decode_jxl(path: &Path, max_edge: u32) -> Result<DecodedFrame, CodecError> {
     let w = fb.width() as u32;
     let h = fb.height() as u32;
     let ch = fb.channels();
+    if ch == 0 || w == 0 || h == 0 {
+        return Err(CodecError::DecodeFailed("JXL 图像通道或尺寸无效".into()));
+    }
     let buf = fb.buf();
     let mut bgra = Vec::with_capacity((w * h * 4) as usize);
     for px in buf.chunks_exact(ch) {
@@ -346,6 +371,7 @@ fn decode_svg(path: &Path, max_edge: u32) -> Result<DecodedFrame, CodecError> {
 }
 
 fn decode_generic_raster(path: &Path, max_edge: u32) -> Result<DecodedFrame, CodecError> {
+    let ori = read_file_exif_orientation(path);
     let dyn_img = image::open(path).map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -362,7 +388,23 @@ fn decode_generic_raster(path: &Path, max_edge: u32) -> Result<DecodedFrame, Cod
         source: DecodeSource::Raster,
         color_space: ColorSpaceInfo::Srgb,
     };
-    resize_bgra_frame(frame, max_edge)
+    let oriented = apply_orientation_to_frame(frame, ori);
+    resize_bgra_frame(oriented, max_edge)
+}
+
+fn read_file_exif_orientation(path: &Path) -> ContainerOrientation {
+    let Ok(file) = fs::File::open(path) else {
+        return ContainerOrientation::Normal;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) else {
+        return ContainerOrientation::Normal;
+    };
+    exif_data
+        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .map(|v| ContainerOrientation::from_exif(v as u16))
+        .unwrap_or(ContainerOrientation::Normal)
 }
 
 pub fn read_jpeg_exif_orientation(bytes: &[u8]) -> ContainerOrientation {

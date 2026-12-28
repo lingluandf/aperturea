@@ -9,6 +9,7 @@ use lumaview_platform_win::display::reveal_in_explorer;
 
 use crate::app::{ActiveMenu, ActiveSubmenu, LumaViewApp};
 use crate::components::button::{menu_divider, menu_item_row};
+use crate::interaction::compute_submenu_layout;
 use crate::theme::{ThemePalette, with_alpha};
 
 impl LumaViewApp {
@@ -20,18 +21,25 @@ impl LumaViewApp {
         let p = self.menu_presence.progress();
         let offset_y = (1.0 - p) * -6.0;
 
-        let (anchor_x, anchor_y) = match self.active_menu {
+        let (raw_x, anchor_y) = match self.active_menu {
             ActiveMenu::EditPopover => (10.0, 50.0),
             ActiveMenu::MoreMenu => (230.0, 50.0),
-            ActiveMenu::OpenWithMenu => ((self.canvas_size.0 - 340.0).max(16.0), 50.0),
-            ActiveMenu::SmartToolsPopover => ((self.canvas_size.0 * 0.5 - 115.0).max(16.0), (self.canvas_size.1 - 210.0).max(56.0)),
-            ActiveMenu::ZoomMenu => ((self.canvas_size.0 - 310.0).max(16.0), (self.canvas_size.1 - 210.0).max(56.0)),
+            ActiveMenu::OpenWithMenu => ((self.canvas_size.0 - 250.0).max(16.0), 50.0),
+            ActiveMenu::SmartToolsPopover => (
+                (self.canvas_size.0 * 0.5 - 118.0).max(16.0),
+                (self.canvas_size.1 - 210.0).max(56.0),
+            ),
+            ActiveMenu::ZoomMenu => (
+                (self.canvas_size.0 - 310.0).max(16.0),
+                (self.canvas_size.1 - 210.0).max(56.0),
+            ),
             ActiveMenu::ContextMenu => (
-                self.context_menu_pos.0.min((self.canvas_size.0 - 240.0).max(12.0)),
+                self.context_menu_pos.0,
                 self.context_menu_pos.1.min((self.canvas_size.1 - 240.0).max(52.0)),
             ),
             ActiveMenu::None => (0.0, 0.0),
         };
+        let (anchor_x, flip_left) = compute_submenu_layout(raw_x, 236.0, 236.0, self.canvas_size.0);
 
         let mut primary = div()
             .id("active-menu-panel")
@@ -94,6 +102,11 @@ impl LumaViewApp {
                 primary = primary
                     .child(
                         menu_item_row("more-open", "打开图片或 RAW 文件...", Some("Ctrl+O"), false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_menus(cx);
                                 this.open_file_picker(cx);
@@ -136,12 +149,22 @@ impl LumaViewApp {
                     .child(menu_divider(palette))
                     .child(
                         menu_item_row("more-rename", "重命名文件", Some("F2"), false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
                     )
                     .child(
                         menu_item_row("more-reveal", "在资源管理器中显示", None, false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(entry) = this.state.current_entry() {
+                                if let Some(entry) = this.active_entry() {
                                     let _ = reveal_in_explorer(
                                         entry.path_for_layer(this.state.active_layer),
                                     );
@@ -161,6 +184,11 @@ impl LumaViewApp {
                             false,
                             palette,
                         )
+                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                            if *hovered {
+                                this.maybe_close_submenu_on_non_sub_hover(cx);
+                            }
+                        }))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.config.theme = match this.config.theme {
                                 ThemeMode::Dark => ThemeMode::Light,
@@ -173,6 +201,11 @@ impl LumaViewApp {
                     .child(menu_divider(palette))
                     .child(
                         menu_item_row("more-settings", "偏好设置 & 默认打开方式...", Some("Ctrl+,"), false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| this.open_settings_modal(cx))),
                     );
             }
@@ -303,6 +336,11 @@ impl LumaViewApp {
                     .child(menu_divider(palette))
                     .child(
                         menu_item_row("ctx-copy-img", "复制当前图像到剪贴板", Some("Ctrl+C"), false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_image_to_clipboard(cx);
                                 this.close_menus(cx);
@@ -310,6 +348,11 @@ impl LumaViewApp {
                     )
                     .child(
                         menu_item_row("ctx-save-vis", "另存当前视图...", None, false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_menus(cx);
                                 this.save_visible_dialog(cx);
@@ -317,12 +360,22 @@ impl LumaViewApp {
                     )
                     .child(
                         menu_item_row("ctx-rename", "重命名", Some("F2"), false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
                     )
                     .child(
                         menu_item_row("ctx-reveal", "在资源管理器中显示", None, false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(entry) = this.state.current_entry() {
+                                if let Some(entry) = this.active_entry() {
                                     let _ = reveal_in_explorer(
                                         entry.path_for_layer(this.state.active_layer),
                                     );
@@ -333,6 +386,11 @@ impl LumaViewApp {
                     .child(menu_divider(palette))
                     .child(
                         menu_item_row("ctx-delete", "移入回收站", Some("Del"), false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_menus(cx);
                                 this.delete_current_to_trash(cx);
@@ -342,14 +400,20 @@ impl LumaViewApp {
             ActiveMenu::None => {}
         }
 
-        // Secondary animated submenu container sliding smoothly out from parent edge!
-        let submenu_el = if self.submenu_presence.should_render() && self.active_submenu != ActiveSubmenu::None {
+        // Secondary animated submenu container sliding smoothly out (flips left on narrow viewports!)
+        let has_submenu = self.submenu_presence.should_render() && self.active_submenu != ActiveSubmenu::None;
+        let submenu_el = if has_submenu {
             let sp = self.submenu_presence.progress();
-            let slide_x = (1.0 - sp) * -8.0;
+            let slide_x = if flip_left {
+                (1.0 - sp) * 8.0
+            } else {
+                (1.0 - sp) * -8.0
+            };
             let mut sub = div()
                 .id("active-submenu-panel")
                 .w(px(236.0))
-                .ml(px(6.0 + slide_x))
+                .when(flip_left, |el| el.mr(px(6.0 + slide_x)))
+                .when(!flip_left, |el| el.ml(px(6.0 + slide_x)))
                 .p(px(5.0))
                 .rounded(px(10.0))
                 .bg(with_alpha(palette.surface, 0.98 * sp))
@@ -584,6 +648,12 @@ impl LumaViewApp {
             None
         };
 
+        let container_left = if flip_left && has_submenu {
+            (anchor_x - 242.0).max(8.0)
+        } else {
+            anchor_x
+        };
+
         // Fullscreen transparent click-catcher dismisses menus smoothly when clicking outside
         div()
             .id("menu-backdrop")
@@ -596,9 +666,10 @@ impl LumaViewApp {
             .child(
                 div()
                     .absolute()
-                    .left(px(anchor_x))
+                    .left(px(container_left))
                     .top(px(anchor_y + offset_y))
                     .flex()
+                    .when(flip_left && has_submenu, |el| el.flex_row_reverse())
                     .items_start()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(primary)

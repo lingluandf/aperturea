@@ -1,14 +1,19 @@
-//! L3 Persistent local NVMe disk cache backed by `redb` with `blake3` fingerprinting.
+//! L3 Persistent local NVMe disk cache backed by `redb` with `blake3` fingerprinting
+//! and true timestamp/sequence-ordered LRU eviction.
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumaview_codec::analyze::HistogramData;
 use lumaview_codec::metadata::PhotoMetadata;
+use parking_lot::Mutex;
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 const CACHE_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("lumaview_entries_v1");
+const LRU_ORDER_TABLE: TableDefinition<u64, &[u8; 32]> = TableDefinition::new("lumaview_lru_seq_v1");
+const KEY_SEQ_TABLE: TableDefinition<&[u8; 32], u64> = TableDefinition::new("lumaview_key_seq_v1");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiskCachedRecord {
@@ -18,8 +23,52 @@ pub struct DiskCachedRecord {
     pub sharpness: f32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DiskMetaPayload {
+    metadata: PhotoMetadata,
+    histogram: HistogramData,
+    sharpness: f32,
+}
+
+const BIN_MAGIC: &[u8; 4] = b"LV02";
+
+fn encode_disk_record(rec: &DiskCachedRecord) -> Result<Vec<u8>, String> {
+    let meta_json = serde_json::to_vec(&DiskMetaPayload {
+        metadata: rec.metadata.clone(),
+        histogram: rec.histogram.clone(),
+        sharpness: rec.sharpness,
+    })
+    .map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(8 + rec.thumb_jpeg.len() + meta_json.len());
+    out.extend_from_slice(BIN_MAGIC);
+    out.extend_from_slice(&(rec.thumb_jpeg.len() as u32).to_le_bytes());
+    out.extend_from_slice(&rec.thumb_jpeg);
+    out.extend_from_slice(&meta_json);
+    Ok(out)
+}
+
+fn decode_disk_record(bytes: &[u8]) -> Result<DiskCachedRecord, String> {
+    if bytes.len() >= 8 && &bytes[0..4] == BIN_MAGIC {
+        let thumb_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let thumb_end = 8usize.saturating_add(thumb_len);
+        if thumb_end <= bytes.len() {
+            let thumb_jpeg = bytes[8..thumb_end].to_vec();
+            let meta: DiskMetaPayload =
+                serde_json::from_slice(&bytes[thumb_end..]).map_err(|e| e.to_string())?;
+            return Ok(DiskCachedRecord {
+                thumb_jpeg,
+                metadata: meta.metadata,
+                histogram: meta.histogram,
+                sharpness: meta.sharpness,
+            });
+        }
+    }
+    serde_json::from_slice::<DiskCachedRecord>(bytes).map_err(|e| e.to_string())
+}
+
 pub struct DiskCache {
-    db: Database,
+    db: Mutex<Database>,
+    next_seq: AtomicU64,
     max_bytes: u64,
 }
 
@@ -29,14 +78,26 @@ impl DiskCache {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let db = Database::create(db_path).map_err(|e| e.to_string())?;
-        // Ensure table exists
-        let write_txn = db.begin_write().map_err(|e| e.to_string())?;
+        let mut init_seq = 1u64;
         {
-            let _ = write_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
+            let write_txn = db.begin_write().map_err(|e| e.to_string())?;
+            {
+                let _ = write_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
+                let lru = write_txn
+                    .open_table(LRU_ORDER_TABLE)
+                    .map_err(|e| e.to_string())?;
+                let _ = write_txn
+                    .open_table(KEY_SEQ_TABLE)
+                    .map_err(|e| e.to_string())?;
+                if let Ok(Some((last_k, _))) = lru.last() {
+                    init_seq = last_k.value().saturating_add(1);
+                }
+            }
+            write_txn.commit().map_err(|e| e.to_string())?;
         }
-        write_txn.commit().map_err(|e| e.to_string())?;
         Ok(Self {
-            db,
+            db: Mutex::new(db),
+            next_seq: AtomicU64::new(init_seq),
             max_bytes: max_bytes.max(16 * 1024 * 1024),
         })
     }
@@ -56,13 +117,34 @@ impl DiskCache {
         mtime_secs: u64,
     ) -> Result<Option<DiskCachedRecord>, String> {
         let key = Self::fingerprint(path, size_bytes, mtime_secs);
-        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
-        let table = read_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
-        let Some(guard) = table.get(&key).map_err(|e| e.to_string())? else {
-            return Ok(None);
+        let db = self.db.lock();
+        let rec = {
+            let read_txn = db.begin_read().map_err(|e| e.to_string())?;
+            let table = read_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
+            let Some(guard) = table.get(&key).map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            decode_disk_record(guard.value())?
         };
-        let rec: DiskCachedRecord =
-            serde_json::from_slice(guard.value()).map_err(|e| e.to_string())?;
+
+        // Touch recency in LRU index so hot entries survive eviction
+        let new_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        if let Ok(write_txn) = db.begin_write() {
+            let ok = (|| -> Result<(), redb::Error> {
+                let mut lru = write_txn.open_table(LRU_ORDER_TABLE)?;
+                let mut key_seq = write_txn.open_table(KEY_SEQ_TABLE)?;
+                let old_seq = key_seq.get(&key)?.map(|g| g.value());
+                if let Some(os) = old_seq {
+                    let _ = lru.remove(os);
+                }
+                let _ = lru.insert(new_seq, &key);
+                let _ = key_seq.insert(&key, new_seq);
+                Ok(())
+            })();
+            if ok.is_ok() {
+                let _ = write_txn.commit();
+            }
+        }
         Ok(Some(rec))
     }
 
@@ -84,22 +166,53 @@ impl DiskCache {
             histogram: histogram.clone(),
             sharpness,
         };
-        let payload = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let payload = encode_disk_record(&record)?;
+        let new_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+
+        let db = self.db.lock();
+        let write_txn = db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut table = write_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
-            let _ = table.insert(&key, payload.as_slice());
+            let mut lru = write_txn
+                .open_table(LRU_ORDER_TABLE)
+                .map_err(|e| e.to_string())?;
+            let mut key_seq = write_txn
+                .open_table(KEY_SEQ_TABLE)
+                .map_err(|e| e.to_string())?;
 
-            // Lightweight cap guard: prune oldest entries if table grows huge
-            let stats = table.stats().map_err(|e| e.to_string())?;
-            if stats.stored_bytes() > self.max_bytes {
-                let mut to_remove = Vec::new();
-                if let Ok(iter) = table.iter() {
-                    for item in iter.take(64).flatten() {
-                        to_remove.push(*item.0.value());
+            let old_seq = key_seq
+                .get(&key)
+                .map_err(|e| e.to_string())?
+                .map(|g| g.value());
+            if let Some(os) = old_seq {
+                let _ = lru.remove(os);
+            }
+            let _ = table.insert(&key, payload.as_slice());
+            let _ = lru.insert(new_seq, &key);
+            let _ = key_seq.insert(&key, new_seq);
+
+            // True LRU eviction: prune lowest-sequence (oldest untouched) entries while over budget
+            loop {
+                let stats = table.stats().map_err(|e| e.to_string())?;
+                if stats.stored_bytes() <= self.max_bytes || table.len().unwrap_or(0) <= 1 {
+                    break;
+                }
+                let mut victims: Vec<(u64, [u8; 32])> = Vec::with_capacity(16);
+                if let Ok(iter) = lru.iter() {
+                    for item in iter.take(16).flatten() {
+                        let seq = item.0.value();
+                        let k = *item.1.value();
+                        if k != key {
+                            victims.push((seq, k));
+                        }
                     }
                 }
-                for old_k in to_remove {
+                if victims.is_empty() {
+                    break;
+                }
+                for (seq, old_k) in victims {
+                    let _ = lru.remove(seq);
+                    let _ = key_seq.remove(&old_k);
                     let _ = table.remove(&old_k);
                 }
             }
@@ -109,15 +222,24 @@ impl DiskCache {
     }
 
     pub fn entry_count(&self) -> u64 {
-        let Ok(read_txn) = self.db.begin_read() else { return 0 };
+        let db = self.db.lock();
+        let Ok(read_txn) = db.begin_read() else { return 0 };
         let Ok(table) = read_txn.open_table(CACHE_TABLE) else { return 0 };
         table.len().unwrap_or(0)
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let mut db = self.db.lock();
+        let write_txn = db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut table = write_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
+            let mut lru = write_txn
+                .open_table(LRU_ORDER_TABLE)
+                .map_err(|e| e.to_string())?;
+            let mut key_seq = write_txn
+                .open_table(KEY_SEQ_TABLE)
+                .map_err(|e| e.to_string())?;
+
             let keys: Vec<[u8; 32]> = table
                 .iter()
                 .map_err(|e| e.to_string())?
@@ -126,9 +248,20 @@ impl DiskCache {
                 .collect();
             for k in keys {
                 let _ = table.remove(&k);
+                let _ = key_seq.remove(&k);
+            }
+            let seqs: Vec<u64> = lru
+                .iter()
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .map(|(s, _)| s.value())
+                .collect();
+            for s in seqs {
+                let _ = lru.remove(s);
             }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
+        let _ = db.compact();
         Ok(())
     }
 }

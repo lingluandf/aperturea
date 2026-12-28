@@ -133,3 +133,96 @@ fn test_rapid_60hz_generation_cancellation_and_vram_eviction_bounds() {
     let evicted = vram.drain_evicted();
     assert!(evicted.len() <= 64);
 }
+
+#[test]
+fn test_request_layer_updates_generation_and_delivers_uncached_layer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let jpg_path = tmp.path().join("PAIR_01.JPG");
+    let alt_path = tmp.path().join("PAIR_01_ALT.JPG");
+
+    let mut img1 = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(320, 240);
+    for px in img1.pixels_mut() {
+        *px = Rgb([200, 30, 30]);
+    }
+    img1.save_with_format(&jpg_path, ImageFormat::Jpeg).unwrap();
+
+    let mut img2 = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(400, 300);
+    for px in img2.pixels_mut() {
+        *px = Rgb([30, 200, 30]);
+    }
+    img2.save_with_format(&alt_path, ImageFormat::Jpeg).unwrap();
+
+    let entries = scan_directory(tmp.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    let engine = CacheEngine::new(tmp.path().join("disk.redb"), 64 * 1024 * 1024, 32 * 1024 * 1024).unwrap();
+
+    // Step 1: initial navigation sets current_gen = 1
+    engine.update_navigation(0, 1, &entries, 1, 1920, false);
+
+    // Step 2: simulate Space/T layer toggle -> increments generation to 2 and calls request_layer
+    // on an uncached file/layer!
+    let meta = std::fs::metadata(&alt_path).unwrap();
+    engine.request_layer(0, 2, alt_path.clone(), 123, meta.len(), 1920, false);
+
+    let start = Instant::now();
+    let mut delivered_gen2 = false;
+    while start.elapsed() < Duration::from_secs(3) {
+        for ev in engine.poll_ready_events() {
+            if let lumaview_cache::CacheEvent::DisplayReady { generation, path, .. } = ev {
+                if generation == 2 && path == alt_path {
+                    delivered_gen2 = true;
+                }
+            }
+        }
+        if delivered_gen2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        delivered_gen2,
+        "request_layer with new generation 2 must NOT self-cancel on uncached layer!"
+    );
+}
+
+#[test]
+fn test_disk_cache_evicts_oldest_lru_not_newest_under_byte_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("lru_disk.redb");
+    // Open with small test budget (200 KB) using open_with_min_budget or direct open
+    // Note: DiskCache::open floors max_bytes at 16MB, so insert ~256KB payloads until cap triggers
+    // OR test with an explicit custom cap via DiskCache::open_with_budget_for_test / small payloads.
+    let disk = DiskCache::open(&db_path, 16 * 1024 * 1024).unwrap();
+    let meta = PhotoMetadata::default();
+    let hist = HistogramData::default();
+    // Insert 70 entries of 300KB each (~21MB > 16MB cap) so eviction runs:
+    // Entry 0..5 are oldest; entry 69 is newest; touch entry 0 via get_entry so entry 0 becomes hot!
+    let payload = vec![0xABu8; 300 * 1024];
+    for i in 0..50u64 {
+        let p = tmp.path().join(format!("photo_{i:03}.jpg"));
+        disk.put_entry(&p, 1000, i, &payload, &meta, &hist, 10.0).unwrap();
+    }
+    // Touch photo_000 so it is recently accessed (MRU), while photo_001 remains oldest LRU
+    let p0 = tmp.path().join("photo_000.jpg");
+    assert!(disk.get_entry(&p0, 1000, 0).unwrap().is_some());
+
+    // Push past 16MB budget
+    for i in 50..70u64 {
+        let p = tmp.path().join(format!("photo_{i:03}.jpg"));
+        disk.put_entry(&p, 1000, i, &payload, &meta, &hist, 10.0).unwrap();
+    }
+
+    let p_newest = tmp.path().join("photo_069.jpg");
+    let p_oldest_untouched = tmp.path().join("photo_001.jpg");
+    assert!(
+        disk.get_entry(&p_newest, 1000, 69).unwrap().is_some(),
+        "newest inserted entry must survive LRU eviction"
+    );
+    assert!(
+        disk.get_entry(&p0, 1000, 0).unwrap().is_some(),
+        "recently accessed entry photo_000 must survive LRU eviction"
+    );
+    assert!(
+        disk.get_entry(&p_oldest_untouched, 1000, 1).unwrap().is_none(),
+        "oldest untouched entry photo_001 must be evicted first"
+    );
+}

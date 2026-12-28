@@ -15,6 +15,7 @@ use lumaview_platform_win::display::open_ms_store_hevc_page;
 use crate::app::{ActiveMenu, LumaViewApp, RenderedPhoto, decode_source_badge};
 use crate::components::button::{pill_button, svg_icon};
 use crate::icons;
+use crate::interaction::exceeds_drag_threshold;
 use crate::theme::{ThemePalette, with_alpha};
 
 impl LumaViewApp {
@@ -33,7 +34,7 @@ impl LumaViewApp {
             .flex()
             .items_center()
             .justify_center()
-            // Scroll wheel zooms smoothly with interruptible spring physics
+            // Scroll wheel zooms smoothly anchored to mouse cursor with interruptible spring physics
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
                 let dy = match ev.delta {
                     ScrollDelta::Lines(p) => p.y,
@@ -42,7 +43,11 @@ impl LumaViewApp {
                 if dy.abs() > 0.001 {
                     let cur = this.effective_zoom();
                     let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
-                    this.set_zoom_target(cur * factor, cx);
+                    this.set_zoom_at_cursor(
+                        cur * factor,
+                        (f32::from(ev.position.x), f32::from(ev.position.y)),
+                        cx,
+                    );
                 }
             }))
             .on_mouse_down(
@@ -64,6 +69,7 @@ impl LumaViewApp {
                     this.drag_origin = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
                     this.drag_pan_start = (this.pan_x.value(), this.pan_y.value());
                     this.pan_velocity = (0.0, 0.0);
+                    this.last_pan_move_at = std::time::Instant::now();
                 }),
             )
             .on_mouse_down(
@@ -109,47 +115,42 @@ impl LumaViewApp {
                     cx.notify();
                 }
 
-                // Check filmstrip thumbnail outbound drag threshold (>=8px)
-                if let Some((_path, idx, (sx, sy))) = &this.pending_thumb_drag {
-                    let dist = ((x - sx).powi(2) + (y - sy).powi(2)).sqrt();
-                    if dist >= 8.0 {
-                        let idx_copy = *idx;
-                        this.pending_thumb_drag = None;
-                        if let Some(entry) = this.state.entries.get(idx_copy).cloned() {
-                            this.trigger_drag_out_for_entry(&entry, cx);
-                        }
-                        return;
-                    }
-                }
-
                 if this.canvas_dragging
                     && let Some((ox, oy)) = this.drag_origin
                 {
                     let dx = x - ox;
                     let dy = y - oy;
-                    let dist = (dx * dx + dy * dy).sqrt();
                     let force_drag_out = ev.modifiers.alt;
 
                     // Unzoomed canvas OR Alt+Drag triggers native Windows OLE Copy Drag-Out (>=8px)
                     if (this.is_unzoomed() || force_drag_out)
                         && !this.drag_out_dispatched
-                        && dist >= 8.0
+                        && exceeds_drag_threshold((ox, oy), (x, y))
                     {
                         this.drag_out_dispatched = true;
                         this.canvas_dragging = false;
-                        if let Some(entry) = this.state.current_entry().cloned() {
+                        if let Some(entry) = this.active_entry().cloned() {
                             this.trigger_drag_out_for_entry(&entry, cx);
                         }
                         return;
                     }
 
-                    // Zoomed canvas -> smooth 1:1 pan with inertial velocity capture
+                    // Zoomed canvas -> smooth 1:1 pan with time-normalized inertial velocity & bounds clamping
                     if !this.is_unzoomed() {
                         let new_x = this.drag_pan_start.0 + dx;
                         let new_y = this.drag_pan_start.1 + dy;
-                        this.pan_velocity = ((new_x - this.pan_x.value()) * 18.0, (new_y - this.pan_y.value()) * 18.0);
+                        let now = std::time::Instant::now();
+                        let move_dt = now
+                            .saturating_duration_since(this.last_pan_move_at)
+                            .as_secs_f32()
+                            .clamp(0.004, 0.1);
+                        this.last_pan_move_at = now;
+                        let vx = ((new_x - this.pan_x.value()) / move_dt).clamp(-2400.0, 2400.0);
+                        let vy = ((new_y - this.pan_y.value()) / move_dt).clamp(-2400.0, 2400.0);
+                        this.pan_velocity = (vx * 0.35, vy * 0.35);
                         this.pan_x.snap_to(new_x);
                         this.pan_y.snap_to(new_y);
+                        this.clamp_current_pan();
                         cx.notify();
                     }
                 }
@@ -159,7 +160,7 @@ impl LumaViewApp {
                 cx.listener(|this, _ev: &MouseUpEvent, _window, _cx| {
                     this.canvas_dragging = false;
                     this.drag_origin = None;
-                    this.pending_thumb_drag = None;
+                    this.pending_drag_out = None;
                     this.slider_dragging = false;
                 }),
             );
@@ -250,6 +251,7 @@ impl LumaViewApp {
                         let h = palette.pill_hover;
                         move |s| s.bg(h)
                     })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.step_image(-1, cx)))
                     .child(svg_icon(icons::ICON_CHEVRON_LEFT, 20.0, palette.text_primary)),
             );
@@ -278,6 +280,7 @@ impl LumaViewApp {
                         let h = palette.pill_hover;
                         move |s| s.bg(h)
                     })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.step_image(1, cx)))
                     .child(svg_icon(icons::ICON_CHEVRON_RIGHT, 20.0, palette.text_primary)),
             );
@@ -332,6 +335,7 @@ impl LumaViewApp {
             .child(
                 div()
                     .relative()
+                    .flex_shrink_0()
                     .ml(px(ox * 2.0))
                     .mt(px(oy * 2.0))
                     .w(px(disp_w))
@@ -380,6 +384,13 @@ impl LumaViewApp {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let pane_w = ((self.canvas_size.0 - 16.0) * 0.5).max(120.0);
+        let pane_h = (self.canvas_size.1 - 12.0).max(120.0);
+        let shared_zoom_fit = self.zoom_fit_mode;
+        let shared_zoom = self.effective_zoom();
+        let shared_ox = self.pan_x.value();
+        let shared_oy = self.pan_y.value();
+
         let render_pane = |id: &'static str,
                            label: String,
                            photo: Option<&RenderedPhoto>,
@@ -401,11 +412,40 @@ impl LumaViewApp {
                     palette.border_subtle
                 })
                 .when_some(photo, |el, p| {
+                    let iw = p.display_frame.width.max(1) as f32;
+                    let ih = p.display_frame.height.max(1) as f32;
+                    let pane_fit = (pane_w / iw).min(pane_h / ih).min(1.0);
+                    let z = if shared_zoom_fit {
+                        pane_fit
+                    } else {
+                        shared_zoom
+                    };
+                    let dw = (iw * z).max(8.0);
+                    let dh = (ih * z).max(8.0);
                     el.child(
-                        img(Arc::clone(&p.render_image))
-                            .max_w_full()
-                            .max_h_full()
-                            .object_fit(ObjectFit::Contain),
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .ml(px(shared_ox * 2.0))
+                            .mt(px(shared_oy * 2.0))
+                            .w(px(dw))
+                            .h(px(dh))
+                            .child(
+                                img(Arc::clone(&p.render_image))
+                                    .w(px(dw))
+                                    .h(px(dh))
+                                    .object_fit(ObjectFit::Fill),
+                            )
+                            .when_some(p.overlay_image.clone(), |ov_el, ov: Arc<RenderImage>| {
+                                ov_el.child(
+                                    img(ov)
+                                        .absolute()
+                                        .inset_0()
+                                        .w(px(dw))
+                                        .h(px(dh))
+                                        .object_fit(ObjectFit::Fill),
+                                )
+                            }),
                     )
                 })
                 .child(

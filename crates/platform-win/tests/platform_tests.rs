@@ -107,3 +107,31 @@ fn test_hkcu_registry_association_registration_and_clean_unregister() {
     unregister_file_associations_with_app_id(&test_app_id, &test_exts, AssociationScope::CurrentUser)
         .unwrap();
 }
+
+#[test]
+fn test_reveal_in_explorer_quotes_paths_with_spaces_and_commas() {
+    use lumaview_platform_win::display::format_explorer_select_arg;
+
+    let path = PathBuf::from(r"C:\My Photos, 2026\尼康 Z8\DSC 0001.NEF");
+    let arg = format_explorer_select_arg(&path);
+    assert_eq!(arg, r#"/select,"C:\My Photos, 2026\尼康 Z8\DSC 0001.NEF""#);
+}
+
+#[test]
+fn test_cleanup_stale_drag_exports_removes_stale_subdirectories_and_files() {
+    use lumaview_platform_win::drag::cleanup_stale_drag_exports;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let subdir = tmp.path().join("exp_12345");
+    fs::create_dir_all(&subdir).unwrap();
+    let nested_jpg = subdir.join("DSC001.jpg");
+    fs::write(&nested_jpg, b"jpeg").unwrap();
+    let loose_file = tmp.path().join("legacy.jpg");
+    fs::write(&loose_file, b"jpeg").unwrap();
+
+    // Sleep briefly and clean up with Duration::ZERO so stale dirs & files are purged
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    cleanup_stale_drag_exports(tmp.path(), std::time::Duration::from_millis(5));
+    assert!(!subdir.exists(), "stale export subdirectory must be removed");
+    assert!(!loose_file.exists(), "stale loose file must be removed");
+}

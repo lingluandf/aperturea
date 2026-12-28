@@ -320,3 +320,218 @@ fn test_export_embedded_jpg_to_temp_produces_valid_jpeg_with_unicode_path() {
     // Orientation 6 rotated 1600x1200 -> 1200x1600
     assert_eq!((img.width(), img.height()), (1200, 1600));
 }
+
+#[test]
+fn test_nikon_makernote_nested_0x927c_bomb_terminates_fast_with_error() {
+    // Craft a TIFF whose IFD contains 8 duplicate 0x927C Nikon Type-3 MakerNote entries
+    // pointing to nested Nikon TIFF headers (depth 6 -> 8^6 = 262,144 visits without global budget).
+    fn build_nested_nikon_layer(inner: Option<&[u8]>, fanout: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes()); // IFD0 at offset 8
+        let entries = if inner.is_some() { fanout } else { 0 };
+        buf.extend_from_slice(&(entries as u16).to_le_bytes());
+        let data_off = (8 + 2 + entries * 12 + 4) as u32;
+        if let Some(child) = inner {
+            let mn_len = (10 + child.len()) as u32;
+            for _ in 0..fanout {
+                buf.extend_from_slice(&0x927Cu16.to_le_bytes()); // MakerNote
+                buf.extend_from_slice(&7u16.to_le_bytes()); // UNDEFINED
+                buf.extend_from_slice(&mn_len.to_le_bytes());
+                buf.extend_from_slice(&data_off.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+            buf.extend_from_slice(b"Nikon\0\x02\x10\x00\x00");
+            buf.extend_from_slice(child);
+        } else {
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        buf
+    }
+
+    let mut layer = build_nested_nikon_layer(None, 0);
+    for _ in 0..6 {
+        layer = build_nested_nikon_layer(Some(&layer), 8);
+    }
+
+    let t0 = std::time::Instant::now();
+    let res = extract_embedded_preview_bytes(&layer, "nef");
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(res, Err(CodecError::MalformedContainer(_))),
+        "nested Nikon 0x927C bomb must trigger global IFD budget MalformedContainer error, got {res:?} in {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "global IFD budget must abort bomb in <50ms, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn test_export_embedded_jpg_unique_atomic_dirs_prevent_same_stem_collision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("cam_a");
+    let dir_b = tmp.path().join("cam_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    // Two different RAWs with the exact same stem DSC001.NEF (different orientations!)
+    let raw_a = dir_a.join("DSC001.NEF");
+    let raw_b = dir_b.join("DSC001.NEF");
+    std::fs::write(&raw_a, make_synthetic_nef(1)).unwrap(); // 1600x1200 landscape
+    std::fs::write(&raw_b, make_synthetic_nef(6)).unwrap(); // 1200x1600 portrait
+
+    let export_dir = tmp.path().join("drag_exports");
+    let out_a = export_embedded_jpg_to_temp(&raw_a, &export_dir).unwrap();
+    let out_b = export_embedded_jpg_to_temp(&raw_b, &export_dir).unwrap();
+
+    assert_ne!(
+        out_a, out_b,
+        "same-stem exports must live in unique subdirectories so Explorer async copy cannot be clobbered"
+    );
+    assert_eq!(out_a.file_name().unwrap(), "DSC001.jpg");
+    assert_eq!(out_b.file_name().unwrap(), "DSC001.jpg");
+    let img_a = image::open(&out_a).unwrap();
+    let img_b = image::open(&out_b).unwrap();
+    assert_eq!((img_a.width(), img_a.height()), (1600, 1200));
+    assert_eq!((img_b.width(), img_b.height()), (1200, 1600));
+}
+
+#[test]
+fn test_cr3_cmt1_cmt2_exif_metadata_extraction() {
+    // Build a synthetic CR3 with moov -> uuid(CANON_META_UUID) -> CMT1 (Make/Model) + CMT2 (ISO/FNumber)
+    let make_tiff_ascii = |tag: u16, text: &[u8]| -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(b"II");
+        t.extend_from_slice(&42u16.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        let data_off = (8 + 2 + 12 + 4) as u32;
+        t.extend_from_slice(&tag.to_le_bytes());
+        t.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+        t.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        t.extend_from_slice(&data_off.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(text);
+        t
+    };
+    let cmt1_tiff = make_tiff_ascii(0x0110, b"Canon EOS R5\0"); // Tag::Model
+    let mut cmt2_tiff = Vec::new();
+    cmt2_tiff.extend_from_slice(b"II");
+    cmt2_tiff.extend_from_slice(&42u16.to_le_bytes());
+    cmt2_tiff.extend_from_slice(&8u32.to_le_bytes());
+    cmt2_tiff.extend_from_slice(&1u16.to_le_bytes());
+    cmt2_tiff.extend_from_slice(&0x8827u16.to_le_bytes()); // ISO (PhotographicSensitivity)
+    cmt2_tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    cmt2_tiff.extend_from_slice(&1u32.to_le_bytes());
+    cmt2_tiff.extend_from_slice(&800u16.to_le_bytes());
+    cmt2_tiff.extend_from_slice(&0u16.to_le_bytes());
+    cmt2_tiff.extend_from_slice(&0u32.to_le_bytes());
+
+    let wrap_box = |fourcc: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        b.extend_from_slice(fourcc);
+        b.extend_from_slice(payload);
+        b
+    };
+
+    let cmt1_box = wrap_box(b"CMT1", &cmt1_tiff);
+    let cmt2_box = wrap_box(b"CMT2", &cmt2_tiff);
+    let canon_meta_uuid: [u8; 16] = [
+        0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a,
+        0x48,
+    ];
+    let mut uuid_payload = canon_meta_uuid.to_vec();
+    uuid_payload.extend_from_slice(&cmt1_box);
+    uuid_payload.extend_from_slice(&cmt2_box);
+    let uuid_box = wrap_box(b"uuid", &uuid_payload);
+    let moov_box = wrap_box(b"moov", &uuid_box);
+
+    let mut cr3 = make_synthetic_cr3();
+    cr3.extend_from_slice(&moov_box);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cr3_path = tmp.path().join("EOS_R5_001.CR3");
+    std::fs::write(&cr3_path, &cr3).unwrap();
+
+    let meta = lumaview_codec::metadata::extract_metadata(&cr3_path);
+    assert_eq!(meta.camera_model.as_deref(), Some("Canon EOS R5"));
+    assert_eq!(meta.iso, Some(800));
+}
+
+#[test]
+fn test_tiff_exif_orientation_applied_in_generic_raster() {
+    // Write a 40x20 uncompressed RGB TIFF with EXIF Orientation=6 (90° CW) -> must decode as 20x40 portrait
+    let tmp = tempfile::tempdir().unwrap();
+    let tiff_path = tmp.path().join("rotated.tif");
+    let mut img = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(40, 20);
+    for px in img.pixels_mut() {
+        *px = Rgb([100, 150, 200]);
+    }
+    img.save_with_format(&tiff_path, ImageFormat::Tiff).unwrap();
+    // Inject Orientation=6 tag into the TIFF IFD0 cleanly using exif-readable TIFF bytes
+    let mut tiff_bytes = std::fs::read(&tiff_path).unwrap();
+    // Build a valid minimal uncompressed 40x20 RGB TIFF with Orientation=6 directly
+    let pixel_data = vec![128u8; 40 * 20 * 3];
+    let mut raw_tif = Vec::new();
+    raw_tif.extend_from_slice(b"II");
+    raw_tif.extend_from_slice(&42u16.to_le_bytes());
+    raw_tif.extend_from_slice(&8u32.to_le_bytes());
+    let num_entries: u16 = 9;
+    raw_tif.extend_from_slice(&num_entries.to_le_bytes());
+    let bps_off = (8 + 2 + (num_entries as usize) * 12 + 4) as u32;
+    let strip_off = bps_off + 6;
+    let push_e = |buf: &mut Vec<u8>, tag: u16, ty: u16, cnt: u32, val: u32| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&cnt.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    };
+    push_e(&mut raw_tif, 256, 4, 1, 40); // ImageWidth
+    push_e(&mut raw_tif, 257, 4, 1, 20); // ImageLength
+    push_e(&mut raw_tif, 258, 3, 3, bps_off); // BitsPerSample = [8,8,8]
+    push_e(&mut raw_tif, 259, 3, 1, 1); // Compression = None
+    push_e(&mut raw_tif, 262, 3, 1, 2); // Photometric = RGB
+    push_e(&mut raw_tif, 273, 4, 1, strip_off); // StripOffsets
+    push_e(&mut raw_tif, 274, 3, 1, 6); // Orientation = 6 (90° CW)
+    push_e(&mut raw_tif, 277, 3, 1, 3); // SamplesPerPixel = 3
+    push_e(&mut raw_tif, 279, 4, 1, pixel_data.len() as u32); // StripByteCounts
+    raw_tif.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+    raw_tif.extend_from_slice(&8u16.to_le_bytes());
+    raw_tif.extend_from_slice(&8u16.to_le_bytes());
+    raw_tif.extend_from_slice(&8u16.to_le_bytes());
+    raw_tif.extend_from_slice(&pixel_data);
+    tiff_bytes.clear();
+    tiff_bytes.extend_from_slice(&raw_tif);
+    std::fs::write(&tiff_path, &tiff_bytes).unwrap();
+
+    let frame = lumaview_codec::raster::decode_display_frame(
+        &tiff_path,
+        2048,
+        None,
+        lumaview_codec::DecodeMode::FastPreview,
+    )
+    .unwrap();
+    assert_eq!(
+        (frame.width, frame.height),
+        (20, 40),
+        "TIFF with EXIF Orientation=6 must decode rotated 90° CW"
+    );
+}
+
+#[test]
+fn test_crop_roi_bgra_handles_zero_dimension_frame_without_panic() {
+    let empty = DecodedFrame {
+        width: 0,
+        height: 0,
+        orig_width: 0,
+        orig_height: 0,
+        bgra_pixels: Arc::new(Vec::new()),
+        source: DecodeSource::Raster,
+        color_space: ColorSpaceInfo::Srgb,
+    };
+    let res = crop_roi_bgra(&empty, 0, 0, 10, 10, 10, 10);
+    assert_eq!((res.width, res.height), (0, 0));
+}

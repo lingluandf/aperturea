@@ -41,19 +41,22 @@ pub fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
     buf
 }
 
-/// Remove stale temporary embedded-JPG drag exports older than `max_age`
-/// (called at startup/exit so Explorer always finishes async copies cleanly).
+/// Remove stale temporary embedded-JPG drag exports (both unique subdirectories and legacy files)
+/// older than `max_age` (called at startup/exit so Explorer always finishes async copies cleanly).
 pub fn cleanup_stale_drag_exports(temp_dir: &Path, max_age: Duration) {
     let Ok(rd) = fs::read_dir(temp_dir) else { return };
     let now = SystemTime::now();
     for entry in rd.flatten() {
         let path = entry.path();
         if let Ok(meta) = entry.metadata()
-            && meta.is_file()
             && let Ok(modified) = meta.modified()
             && now.duration_since(modified).unwrap_or_default() > max_age
         {
-            let _ = fs::remove_file(path);
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(path);
+            } else if meta.is_file() {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -69,13 +72,9 @@ pub fn start_copy_drag(paths: Vec<PathBuf>) -> Result<DragOutcome, PlatformError
     }
 
     let payload = build_hdrop_payload(&existing);
-
-    // Run native OLE DoDragDrop on a dedicated STA thread so GPUI render loop doesn't freeze.
-    let handle = std::thread::spawn(move || unsafe { run_ole_copy_drag(payload) });
-    match handle.join() {
-        Ok(res) => res,
-        Err(_) => Err(PlatformError::Win32("OLE 拖拽线程异常终止".into())),
-    }
+    // Execute Windows OLE DoDragDrop directly on the calling STA UI thread owning the HWND
+    // and mouse-capture message loop so Explorer receives reliable DROPEFFECT_COPY drops.
+    unsafe { run_ole_copy_drag(payload) }
 }
 
 #[cfg(not(windows))]
@@ -90,7 +89,7 @@ pub fn start_copy_drag(paths: Vec<PathBuf>) -> Result<DragOutcome, PlatformError
 unsafe fn run_ole_copy_drag(payload: Vec<u8>) -> Result<DragOutcome, PlatformError> {
     use windows::Win32::Foundation::{
         DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_NOTIMPL,
-        HGLOBAL, S_OK,
+        GlobalFree, HGLOBAL, S_OK,
     };
     use windows::Win32::System::Com::{
         DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
@@ -151,6 +150,7 @@ unsafe fn run_ole_copy_drag(payload: Vec<u8>) -> Result<DragOutcome, PlatformErr
                 let hglobal: HGLOBAL = GlobalAlloc(GHND, self.payload.len())?;
                 let ptr = GlobalLock(hglobal) as *mut u8;
                 if ptr.is_null() {
+                    let _ = GlobalFree(Some(hglobal));
                     return Err(Error::from_win32());
                 }
                 std::ptr::copy_nonoverlapping(self.payload.as_ptr(), ptr, self.payload.len());
@@ -237,13 +237,15 @@ unsafe fn run_ole_copy_drag(payload: Vec<u8>) -> Result<DragOutcome, PlatformErr
     }
 
     unsafe {
-        let _ = OleInitialize(None);
+        let ole_inited = OleInitialize(None).is_ok();
         let data_obj: IDataObject = HdropDataObject { payload }.into();
         let drop_src: IDropSource = CopyDropSource.into();
         let mut effect = DROPEFFECT_NONE;
         // Strictly DROPEFFECT_COPY only — never MOVE!
         let hr = DoDragDrop(&data_obj, &drop_src, DROPEFFECT_COPY, &mut effect);
-        OleUninitialize();
+        if ole_inited {
+            OleUninitialize();
+        }
 
         if hr == DRAGDROP_S_DROP && (effect.0 & DROPEFFECT_COPY.0) != 0 {
             Ok(DragOutcome::Copied)

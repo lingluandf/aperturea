@@ -5,11 +5,66 @@ pub mod memory;
 pub mod scheduler;
 pub mod vram;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+
+const MAX_THUMBS_RAM: usize = 512;
+const MAX_METADATA_RAM: usize = 2048;
+
+struct BoundedLruMap<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> BoundedLruMap<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(16),
+        }
+    }
+
+    fn contains_key(&self, k: &K) -> bool {
+        self.map.contains_key(k)
+    }
+
+    fn get(&mut self, k: &K) -> Option<V> {
+        if let Some(val) = self.map.get(k).cloned() {
+            if let Some(pos) = self.order.iter().position(|x| x == k) {
+                self.order.remove(pos);
+                self.order.push_back(k.clone());
+            }
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, k: K, v: V) {
+        if self.map.insert(k.clone(), v).is_some() {
+            self.order.retain(|x| x != &k);
+        }
+        self.order.push_back(k);
+        while self.map.len() > self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
 
 use lumaview_codec::analyze::{HistogramData, compute_histogram, compute_sharpness_score};
 use lumaview_codec::metadata::{PhotoMetadata, extract_metadata};
@@ -91,8 +146,8 @@ struct InFlightState {
 
 pub struct CacheEngine {
     memory: Arc<Mutex<MemoryCache>>,
-    thumbs: Arc<Mutex<HashMap<PathBuf, Arc<DecodedFrame>>>>,
-    metadata_map: Arc<Mutex<HashMap<PathBuf, (PhotoMetadata, HistogramData, f32)>>>,
+    thumbs: Arc<Mutex<BoundedLruMap<PathBuf, Arc<DecodedFrame>>>>,
+    metadata_map: Arc<Mutex<BoundedLruMap<PathBuf, (PhotoMetadata, HistogramData, f32)>>>,
     in_flight_display: Arc<Mutex<HashMap<CacheKey, InFlightState>>>,
     in_flight_thumbs: Arc<Mutex<HashSet<PathBuf>>>,
     disk: Option<Arc<DiskCache>>,
@@ -100,7 +155,8 @@ pub struct CacheEngine {
     current_gen: Arc<AtomicU64>,
     tx: mpsc::Sender<CacheEvent>,
     rx: Mutex<mpsc::Receiver<CacheEvent>>,
-    pool: rayon::ThreadPool,
+    active_pool: rayon::ThreadPool,
+    prefetch_pool: rayon::ThreadPool,
     thumb_pool: rayon::ThreadPool,
     prefetch_ahead: usize,
     prefetch_behind: usize,
@@ -119,12 +175,18 @@ impl CacheEngine {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let display_threads = (cpus.saturating_sub(1)).clamp(2, 8);
-        let thumb_threads = (cpus / 2).clamp(1, 3);
+        let active_threads = (cpus / 2).clamp(2, 4);
+        let prefetch_threads = (cpus.saturating_sub(2)).clamp(2, 6);
+        let thumb_threads = (cpus / 3).clamp(1, 2);
 
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(display_threads)
-            .thread_name(|i| format!("lumaview-decode-{i}"))
+        let active_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(active_threads)
+            .thread_name(|i| format!("lumaview-active-{i}"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let prefetch_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(prefetch_threads)
+            .thread_name(|i| format!("lumaview-prefetch-{i}"))
             .build()
             .map_err(|e| e.to_string())?;
         let thumb_pool = rayon::ThreadPoolBuilder::new()
@@ -135,8 +197,8 @@ impl CacheEngine {
 
         Ok(Self {
             memory: Arc::new(Mutex::new(MemoryCache::new(ram_budget_bytes))),
-            thumbs: Arc::new(Mutex::new(HashMap::new())),
-            metadata_map: Arc::new(Mutex::new(HashMap::new())),
+            thumbs: Arc::new(Mutex::new(BoundedLruMap::new(MAX_THUMBS_RAM))),
+            metadata_map: Arc::new(Mutex::new(BoundedLruMap::new(MAX_METADATA_RAM))),
             in_flight_display: Arc::new(Mutex::new(HashMap::new())),
             in_flight_thumbs: Arc::new(Mutex::new(HashSet::new())),
             disk,
@@ -144,7 +206,8 @@ impl CacheEngine {
             current_gen: Arc::new(AtomicU64::new(0)),
             tx,
             rx: Mutex::new(rx),
-            pool,
+            active_pool,
+            prefetch_pool,
             thumb_pool,
             prefetch_ahead: 10,
             prefetch_behind: 3,
@@ -186,11 +249,11 @@ impl CacheEngine {
     }
 
     pub fn get_thumbnail(&self, path: &PathBuf) -> Option<Arc<DecodedFrame>> {
-        self.thumbs.lock().get(path).cloned()
+        self.thumbs.lock().get(path)
     }
 
     pub fn get_metadata(&self, path: &PathBuf) -> Option<(PhotoMetadata, HistogramData, f32)> {
-        self.metadata_map.lock().get(path).cloned()
+        self.metadata_map.lock().get(path)
     }
 
     pub fn poll_ready_events(&self) -> Vec<CacheEvent> {
@@ -285,6 +348,7 @@ impl CacheEngine {
     }
 
     /// Explicitly request a specific path/layer (e.g., Layer toggle, FullRes ROI decode, or 2-Up left pane).
+    #[allow(clippy::too_many_arguments)]
     pub fn request_layer(
         &self,
         index: usize,
@@ -295,6 +359,8 @@ impl CacheEngine {
         max_edge: u32,
         true_raw: bool,
     ) {
+        // Advance current_gen monotonically so active layer toggles never self-cancel as stale
+        self.current_gen.fetch_max(generation, Ordering::SeqCst);
         let tier = if max_edge == 0 {
             ResolutionTier::FullRes
         } else {
@@ -351,13 +417,20 @@ impl CacheEngine {
         let monitor_icc = self.monitor_icc.lock().clone();
         let tx = self.tx.clone();
 
-        self.pool.spawn(move || {
+        // Dedicated high-priority pool for active display/layer requests so prefetch jobs never stall UI
+        let target_pool = if emit_event {
+            &self.active_pool
+        } else {
+            &self.prefetch_pool
+        };
+
+        target_pool.spawn(move || {
             // Generation guard: abort only if this key has NOT been promoted to the current generation
             let latest = current_gen.load(Ordering::SeqCst);
             let still_wanted = in_flight
                 .lock()
                 .get(&key)
-                .is_some_and(|s| s.wanted_gen == latest);
+                .is_some_and(|s| s.wanted_gen >= latest);
             if !still_wanted {
                 in_flight.lock().remove(&key);
                 return;
