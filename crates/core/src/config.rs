@@ -1,0 +1,147 @@
+//! Persistent TOML configuration for LumaView.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use sysinfo::System;
+
+use crate::scanner::{SortKey, SortOrder};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairedDragPolicy {
+    PreferRaw,
+    PreferJpg,
+    FollowActiveLayer,
+    BothFiles,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StandaloneRawDragPolicy {
+    OriginalRaw,
+    ExtractEmbeddedJpg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairedDeletePolicy {
+    BothFiles,
+    ActiveOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheBudgetConfig {
+    /// L2 RAM display-proxy & full-res budget in MiB (default: 25% of system RAM, clamped 1536..=4096).
+    pub ram_budget_mb: u32,
+    /// L3 persistent NVMe disk cache cap in MiB (default: 2048).
+    pub disk_cache_mb: u32,
+    /// Forward prefetch radius in active scroll direction (default: 10).
+    pub prefetch_ahead: usize,
+    /// Backward prefetch radius opposite to active scroll direction (default: 3).
+    pub prefetch_behind: usize,
+}
+
+impl Default for CacheBudgetConfig {
+    fn default() -> Self {
+        let mut sys = System::new();
+        sys.refresh_memory();
+        let total_mb = (sys.total_memory() / (1024 * 1024)) as u32;
+        let auto_ram_mb = (total_mb / 4).clamp(1536, 4096);
+        Self {
+            ram_budget_mb: auto_ram_mb,
+            disk_cache_mb: 2048,
+            prefetch_ahead: 10,
+            prefetch_behind: 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub theme: ThemeMode,
+    pub pairing_enabled: bool,
+    pub paired_drag_policy: PairedDragPolicy,
+    pub standalone_raw_drag_policy: StandaloneRawDragPolicy,
+    pub paired_delete_policy: PairedDeletePolicy,
+    pub first_run_prompt_completed: bool,
+    pub show_filmstrip: bool,
+    pub brand_accent_enabled: bool,
+    pub reduced_motion: bool,
+    pub single_instance: bool,
+    pub sticky_true_raw: bool,
+    pub sort_key: SortKey,
+    pub sort_order: SortOrder,
+    pub slideshow_interval_secs: u32,
+    pub custom_external_editor: Option<PathBuf>,
+    pub cache: CacheBudgetConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            pairing_enabled: true,
+            paired_drag_policy: PairedDragPolicy::PreferJpg,
+            standalone_raw_drag_policy: StandaloneRawDragPolicy::OriginalRaw,
+            paired_delete_policy: PairedDeletePolicy::BothFiles,
+            first_run_prompt_completed: false,
+            show_filmstrip: true,
+            brand_accent_enabled: true,
+            reduced_motion: false,
+            single_instance: true,
+            sticky_true_raw: false,
+            sort_key: SortKey::Name,
+            sort_order: SortOrder::Asc,
+            slideshow_interval_secs: 3,
+            custom_external_editor: None,
+            cache: CacheBudgetConfig::default(),
+        }
+    }
+}
+
+pub fn config_file_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("LumaView")
+        .join("config.toml")
+}
+
+pub fn disk_cache_db_path() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("LumaView")
+        .join("cache")
+        .join("lumaview_cache.redb")
+}
+
+pub fn temp_drag_export_dir() -> PathBuf {
+    std::env::temp_dir().join("LumaView_DragExports")
+}
+
+pub fn load_config() -> AppConfig {
+    let path = config_file_path();
+    let Ok(content) = fs::read_to_string(&path) else {
+        return AppConfig::default();
+    };
+    toml::from_str(&content).unwrap_or_default()
+}
+
+pub fn save_config(cfg: &AppConfig) -> io::Result<()> {
+    let path = config_file_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let text = toml::to_string_pretty(cfg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
