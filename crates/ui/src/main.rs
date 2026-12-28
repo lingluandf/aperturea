@@ -55,10 +55,28 @@ fn main() {
     let launch = parse_cli();
     let cfg = load_config();
 
-    // Clean stale temp embedded-JPG drag exports (>10 min old) in background
+    // Clean stale temp embedded-JPG drag exports (>10 min) and fallback temp cache DBs (>24h)
     let temp_dir = temp_drag_export_dir();
     std::thread::spawn(move || {
         cleanup_stale_drag_exports(&temp_dir, std::time::Duration::from_secs(600));
+        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+            let now = std::time::SystemTime::now();
+            let max_age = std::time::Duration::from_secs(86_400);
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("lumaview-cache-")
+                    && name.ends_with(".redb")
+                    && entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .is_some_and(|t| now.duration_since(t).unwrap_or_default() > max_age)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     });
 
     // Single-instance fast forwarding on Explorer double-click (<15ms)

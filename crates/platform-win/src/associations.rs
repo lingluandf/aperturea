@@ -152,19 +152,16 @@ pub fn unregister_file_associations_with_app_id(
 
 #[cfg(windows)]
 pub fn query_association_status(exts: &[&str]) -> Vec<ExtensionAssocStatus> {
-    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     let prog_id = format!("{DEFAULT_APP_ID}.Image");
+    let assoc_subkey = format!(r"Software\{DEFAULT_APP_ID}\Capabilities\FileAssociations");
     let mut out = Vec::with_capacity(exts.len());
     for ext in exts {
         let clean = ext.trim_start_matches('.').to_ascii_lowercase();
         let dot = format!(".{clean}");
-        let registered = read_reg_sz(
-            HKEY_CURRENT_USER,
-            &format!(r"Software\{DEFAULT_APP_ID}\Capabilities\FileAssociations"),
-            &dot,
-        )
-        .is_some();
+        let registered = read_reg_sz(HKEY_CURRENT_USER, &assoc_subkey, &dot).is_some()
+            || read_reg_sz(HKEY_LOCAL_MACHINE, &assoc_subkey, &dot).is_some();
 
         let current_prog = read_reg_sz(
             HKEY_CURRENT_USER,

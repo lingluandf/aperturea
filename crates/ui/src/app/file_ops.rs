@@ -29,7 +29,7 @@ use lumaview_platform_win::editors::{
 use super::{AssocPreset, LumaViewApp};
 
 struct DeletePlan {
-    target_idx: usize,
+    primary_path: PathBuf,
     paths: Vec<PathBuf>,
     toast_msg: String,
 }
@@ -51,7 +51,7 @@ fn plan_delete_action(
         format!("已移入回收站：{}", entry.display_name())
     };
     Some(DeletePlan {
-        target_idx,
+        primary_path: entry.primary_path().to_path_buf(),
         paths,
         toast_msg,
     })
@@ -120,24 +120,45 @@ impl LumaViewApp {
             }
         };
 
-        match start_copy_drag(paths) {
-            Ok(DragOutcome::Copied) => {
-                self.show_toast(
-                    format!("已复制至目标文件夹：{label}"),
-                    Some(self.palette().accent),
-                    cx,
-                );
+        // Run OLE DoDragDrop on a dedicated fresh STA thread so its modal Win32 message loop
+        // never re-enters GPUI's WndProc while an Entity RefCell borrow is active.
+        let job = cx.background_spawn(async move {
+            match std::thread::Builder::new()
+                .name("lumaview-ole-drag".into())
+                .spawn(move || start_copy_drag(paths))
+            {
+                Ok(handle) => match handle.join() {
+                    Ok(res) => res.map_err(|e| e.to_string()),
+                    Err(_) => Err("拖拽线程异常终止".into()),
+                },
+                Err(e) => Err(e.to_string()),
             }
-            Ok(DragOutcome::Cancelled) => {
-                self.show_toast("已取消拖拽复制", None, cx);
-            }
-            Err(e) => {
-                self.show_toast(format!("拖拽复制失败: {e}"), None, cx);
-            }
-        }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(DragOutcome::Copied) => {
+                    app.show_toast(
+                        format!("已复制至目标文件夹：{label}"),
+                        Some(app.palette().accent),
+                        cx,
+                    );
+                }
+                Ok(DragOutcome::Cancelled) => {
+                    app.show_toast("已取消拖拽复制", None, cx);
+                }
+                Err(e) => {
+                    app.show_toast(format!("拖拽复制失败: {e}"), None, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn delete_current_to_trash(&mut self, cx: &mut Context<Self>) {
+        if self.delete_in_flight {
+            return;
+        }
         let Some(layer) = self.visible_delete_layer() else {
             self.show_toast("尚未显示目标照片，已取消删除", None, cx);
             return;
@@ -152,18 +173,39 @@ impl LumaViewApp {
             return;
         };
 
-        match move_to_recycle_bin(&plan.paths) {
-            Ok(()) => self.apply_delete_success(plan, cx),
-            Err(e) => self.show_toast(format!("删除失败: {e}"), None, cx),
-        }
+        self.delete_in_flight = true;
+        let paths = plan.paths.clone();
+        let job = cx.background_spawn(async move {
+            move_to_recycle_bin(&paths).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.delete_in_flight = false;
+                match result {
+                    Ok(()) => app.apply_delete_success(plan, cx),
+                    Err(e) => app.show_toast(format!("删除失败: {e}"), None, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_delete_success(&mut self, plan: DeletePlan, cx: &mut Context<Self>) {
-        self.state.entries.remove(plan.target_idx);
+        let Some(target_idx) = self
+            .state
+            .entries
+            .iter()
+            .position(|entry| entry.matches_path(&plan.primary_path))
+        else {
+            self.show_toast(plan.toast_msg, None, cx);
+            return;
+        };
+        self.state.entries.remove(target_idx);
         if self.state.entries.is_empty() {
             self.clear_navigation();
         } else if let Some(mut cmp) = self.state.compare {
-            match cmp.on_entry_removed(plan.target_idx, self.state.entries.len()) {
+            match cmp.on_entry_removed(target_idx, self.state.entries.len()) {
                 CompareRemovalOutcome::ExitCompare { remaining_index } => {
                     self.clear_compare();
                     self.navigate_to(remaining_index, false, cx);
@@ -187,7 +229,7 @@ impl LumaViewApp {
                 }
             }
         } else {
-            let next_idx = plan.target_idx.min(self.state.entries.len() - 1);
+            let next_idx = target_idx.min(self.state.entries.len() - 1);
             self.navigate_to(next_idx, false, cx);
         }
         // Show delete confirmation toast AFTER navigate_to so navigation doesn't dismiss it
@@ -307,27 +349,36 @@ impl LumaViewApp {
             return;
         };
         let target_stem = self.rename_buffer.text().to_owned();
-        match resolve_rename_targets(&entry, &target_stem) {
-            Ok(pairs) => match atomic_rename_batch(&pairs) {
-                Ok(()) => {
-                    self.rename_presence.close();
-                    self.show_toast(
-                        format!("已重命名为：{target_stem}"),
-                        Some(self.palette().accent),
-                        cx,
-                    );
-                    self.rescan_current_dir(cx);
-                }
-                Err(e) => {
-                    self.rename_error = Some(e.to_string());
-                    cx.notify();
-                }
-            },
+        let pairs = match resolve_rename_targets(&entry, &target_stem) {
+            Ok(pairs) => pairs,
             Err(e) => {
                 self.rename_error = Some(e.to_string());
                 cx.notify();
+                return;
             }
-        }
+        };
+        let job = cx.background_spawn(async move {
+            atomic_rename_batch(&pairs).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(()) => {
+                    app.rename_presence.close();
+                    app.show_toast(
+                        format!("已重命名为：{target_stem}"),
+                        Some(app.palette().accent),
+                        cx,
+                    );
+                    app.rescan_current_dir(cx);
+                }
+                Err(e) => {
+                    app.rename_error = Some(e);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn register_and_open_default_apps(&mut self, preset: AssocPreset, cx: &mut Context<Self>) {

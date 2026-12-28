@@ -28,9 +28,14 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesAssociations=yes
+CloseApplications=yes
+CloseApplicationsFilter=*.exe
+RestartApplications=no
 
 [Languages]
+#if FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
@@ -47,13 +52,14 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Registry]
 ; Application Capabilities & RegisteredApplications (auto-targets HKCU or HKLM via HKA)
+Root: HKA; Subkey: "Software\{#MyAppId}"; Flags: uninsdeletekeyifempty; Tasks: registerassoc
 Root: HKA; Subkey: "Software\{#MyAppId}\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey; Tasks: registerassoc
 Root: HKA; Subkey: "Software\{#MyAppId}\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "极速纯原生相机 RAW 与专业图片查看器"; Tasks: registerassoc
 Root: HKA; Subkey: "Software\{#MyAppId}\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: registerassoc
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#MyAppId}"; ValueData: "Software\{#MyAppId}\Capabilities"; Flags: uninsdeletevalue; Tasks: registerassoc
 
 ; Shared ProgID for Open With & Default Apps
-Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image"; ValueType: string; ValueName: ""; ValueData: "LumaView Image"; Flags: uninsdeletekey; Tasks: registerassoc
+Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image"; ValueType: string; ValueName: ""; ValueData: "{#MyAppName} 图像"; Flags: uninsdeletekey; Tasks: registerassoc
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: registerassoc
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Tasks: registerassoc
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: registerassoc
@@ -107,4 +113,4 @@ Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open\command"; Value
 #emit RegisterExt("x3f")
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--first-run-prompt"; Description: "启动 {#MyAppName} 并设置默认图片打开方式"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--first-run-prompt"; Description: "启动 {#MyAppName} 并设置默认图片打开方式"; Flags: nowait postinstall skipifsilent runasoriginaluser

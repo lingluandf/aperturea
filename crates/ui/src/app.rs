@@ -184,6 +184,8 @@ pub struct LumaViewApp {
     pub startup_logged: bool,
     pub smoke_exit_ms: Option<u64>,
     pub is_fullscreen: bool,
+    pub(super) delete_in_flight: bool,
+    pending_activate_window: bool,
 }
 
 impl LumaViewApp {
@@ -317,6 +319,8 @@ impl LumaViewApp {
             startup_logged: false,
             smoke_exit_ms: launch.smoke_exit_ms,
             is_fullscreen: false,
+            delete_in_flight: false,
+            pending_activate_window: false,
         };
 
         if let Some(path) = launch.initial_path {
@@ -594,11 +598,16 @@ impl LumaViewApp {
             return;
         }
 
-        // 2. Single-instance IPC forwarding
-        if let Some(ipc) = &self.ipc_server
-            && let Some(new_path) = ipc.try_recv()
-        {
+        // 2. Single-instance IPC forwarding (drain queue, open latest, activate window)
+        let mut latest_ipc_path = None;
+        if let Some(ipc) = &self.ipc_server {
+            while let Some(new_path) = ipc.try_recv() {
+                latest_ipc_path = Some(new_path);
+            }
+        }
+        if let Some(new_path) = latest_ipc_path {
             self.open_path(&new_path, cx);
+            self.pending_activate_window = true;
             dirty = true;
         }
 
@@ -1027,6 +1036,10 @@ impl EntityInputHandler for LumaViewApp {
 
 impl Render for LumaViewApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_activate_window {
+            self.pending_activate_window = false;
+            window.activate_window();
+        }
         self.tick_animations(window, cx);
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width).max(320.0);

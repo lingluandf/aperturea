@@ -12,7 +12,7 @@
 | platform-win | 无 | Windows 文件操作、注册表、单实例、拖放 |
 | ui | 上述四个模块 | 组合服务、路由输入、维护窗口和纹理生命周期 |
 
-每次增加本地依赖，先运行 `pwsh -File scripts/check-layers.ps1`。它检查直接依赖，不能发现同一个模块内的职责混用。
+每次增加本地依赖，先运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-layers.ps1`。它检查直接依赖，不能发现同一个模块内的职责混用。
 
 ## 从选图到显示
 
@@ -28,10 +28,7 @@
 在已配置 MSVC、Windows SDK 和 GPUI 构建工具的终端运行。
 
 ```powershell
-pwsh -File scripts/check-layers.ps1
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-all.ps1
 ```
 
 手测时覆盖大图 1:1 后平移到四角和恢复适应、双图切换与交换、重新打开目录后的缩略图回显。删除保护只用临时副本测试。合成 RAW 用例覆盖容器解析和方向规则，实际传感器解码、色彩和速度需另用相机原片验证。
