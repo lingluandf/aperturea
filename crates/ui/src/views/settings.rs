@@ -1,0 +1,723 @@
+//! Animated Settings Modal (Drag-Out Copy Policy, Cache Budgets, Default App Manager, Appearance),
+//! First-Run Default App Welcome Dialog, and Rename (F2) Modal.
+
+use gpui::prelude::*;
+use gpui::{Context, MouseButton, div, px};
+use lumaview_core::config::{
+    PairedDeletePolicy, PairedDragPolicy, StandaloneRawDragPolicy, ThemeMode,
+};
+use lumaview_core::formats::all_supported_extensions;
+
+use crate::app::{AssocPreset, LumaViewApp};
+use crate::components::button::pill_button;
+use crate::theme::{ThemePalette, with_alpha};
+
+impl LumaViewApp {
+    pub(crate) fn render_settings_modal(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.settings_presence.progress();
+        let slide_y = (1.0 - p) * 14.0;
+
+        let stats = self.cache.memory_stats();
+        let reg_count = self.assoc_statuses.iter().filter(|s| s.registered).count();
+        let def_count = self.assoc_statuses.iter().filter(|s| s.is_default).count();
+
+        let section_title = |txt: &'static str| {
+            div()
+                .text_size(px(13.0))
+                .text_color(palette.text_primary)
+                .mb(px(6.0))
+                .child(txt)
+        };
+        let hint_text = |txt: String| {
+            div()
+                .text_size(px(11.5))
+                .text_color(palette.text_secondary)
+                .child(txt)
+        };
+
+        let body = match self.settings_tab {
+            0 => {
+                // Tab 0: Drag-out Copy Policy & RAW+JPG Pairing Rules
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(section_title("拖拽复制到文件夹：配对条目 (RAW + JPG) 策略"))
+                            .child(hint_text(
+                                "预览始终极速展示 JPG；拖拽图片到文件夹时可自由指定复制哪一个文件：".into(),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(
+                                        pill_button(
+                                            "set-drag-p-jpg",
+                                            "复制 JPG 成品",
+                                            None,
+                                            None,
+                                            self.config.paired_drag_policy == PairedDragPolicy::PreferJpg,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.paired_drag_policy = PairedDragPolicy::PreferJpg;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-drag-p-raw",
+                                            "复制 RAW 原片",
+                                            None,
+                                            None,
+                                            self.config.paired_drag_policy == PairedDragPolicy::PreferRaw,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.paired_drag_policy = PairedDragPolicy::PreferRaw;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-drag-p-follow",
+                                            "跟随当前预览层",
+                                            None,
+                                            None,
+                                            self.config.paired_drag_policy
+                                                == PairedDragPolicy::FollowActiveLayer,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.paired_drag_policy =
+                                                PairedDragPolicy::FollowActiveLayer;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-drag-p-both",
+                                            "同时复制 RAW + JPG 双文件",
+                                            None,
+                                            None,
+                                            self.config.paired_drag_policy == PairedDragPolicy::BothFiles,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.paired_drag_policy = PairedDragPolicy::BothFiles;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(section_title("拖拽复制到文件夹：独立 RAW 文件策略"))
+                            .child(hint_text(
+                                "仅拍单 RAW（无同名外部 JPG）时，决定直接拖出原 RAW 还是自动导出内嵌高清 JPG：".into(),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(
+                                        pill_button(
+                                            "set-drag-s-raw",
+                                            "复制原始 RAW 文件",
+                                            None,
+                                            None,
+                                            self.config.standalone_raw_drag_policy
+                                                == StandaloneRawDragPolicy::OriginalRaw,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.standalone_raw_drag_policy =
+                                                StandaloneRawDragPolicy::OriginalRaw;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-drag-s-jpg",
+                                            "自动提取并复制内嵌高清 JPG",
+                                            None,
+                                            None,
+                                            self.config.standalone_raw_drag_policy
+                                                == StandaloneRawDragPolicy::ExtractEmbeddedJpg,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.standalone_raw_drag_policy =
+                                                StandaloneRawDragPolicy::ExtractEmbeddedJpg;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(section_title("RAW + JPG 配对与删除规则"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(
+                                        pill_button(
+                                            "set-pair-toggle",
+                                            if self.config.pairing_enabled {
+                                                "同名自动配对：已开启"
+                                            } else {
+                                                "同名自动配对：已关闭"
+                                            },
+                                            None,
+                                            None,
+                                            self.config.pairing_enabled,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.pairing_enabled = !this.config.pairing_enabled;
+                                            this.persist_config();
+                                            this.rescan_current_dir(cx);
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-del-policy",
+                                            match self.config.paired_delete_policy {
+                                                PairedDeletePolicy::BothFiles => "删除时：同时移入回收站 (RAW+JPG)",
+                                                PairedDeletePolicy::ActiveOnly => "删除时：仅删除当前查看层",
+                                            },
+                                            None,
+                                            None,
+                                            self.config.paired_delete_policy
+                                                == PairedDeletePolicy::BothFiles,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.paired_delete_policy =
+                                                match this.config.paired_delete_policy {
+                                                    PairedDeletePolicy::BothFiles => {
+                                                        PairedDeletePolicy::ActiveOnly
+                                                    }
+                                                    PairedDeletePolicy::ActiveOnly => {
+                                                        PairedDeletePolicy::BothFiles
+                                                    }
+                                                };
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+            }
+            1 => {
+                // Tab 1: High-capacity RAM + Disk Cache Settings
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(section_title("L2 高容量内存缓存上限（防连翻马赛克核心）"))
+                            .child(hint_text(format!(
+                                "当前已占用 {:.0} MB / {} MB（已缓 {} 张高清帧，命中率 {:.0}%）",
+                                stats.used_bytes as f64 / (1024.0 * 1024.0),
+                                self.config.cache.ram_budget_mb,
+                                stats.entry_count,
+                                stats.hit_rate_percent()
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .children([1536u32, 2048, 4096, 8192, 16384].into_iter().map(
+                                        |mb| {
+                                            let label = if mb >= 1024 && mb % 1024 == 0 {
+                                                format!("{} GB", mb / 1024)
+                                            } else {
+                                                format!("{:.1} GB", mb as f32 / 1024.0)
+                                            };
+                                            pill_button(
+                                                ("set-ram", mb as usize),
+                                                label,
+                                                None,
+                                                None,
+                                                self.config.cache.ram_budget_mb == mb,
+                                                palette,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.config.cache.ram_budget_mb = mb;
+                                                this.cache.set_ram_budget_bytes(
+                                                    (mb as usize) * 1024 * 1024,
+                                                );
+                                                this.persist_config();
+                                                cx.notify();
+                                            }))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(section_title("L3 本地 NVMe 持久化缩略图与元数据缓存"))
+                            .child(hint_text(format!(
+                                "当前磁盘已缓存 {} 条照片索引与缩略图（二次打开目录瞬时加载）",
+                                self.cache.disk_entry_count()
+                            )))
+                            .child(
+                                pill_button("btn-clear-disk-cache", "清空本地磁盘缓存", None, None, false, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let _ = this.cache.clear_disk_cache();
+                                        this.thumb_images.clear();
+                                        this.show_toast("已清空本地磁盘缓存", None, cx);
+                                    })),
+                            ),
+                    )
+            }
+            2 => {
+                // Tab 2: Windows Open With & Default Apps Manager
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(section_title("Windows 右键「打开方式」与默认图片查看器"))
+                    .child(hint_text(format!(
+                        "共支持 {} 种格式（含尼康 NEF / 索尼 ARW / 佳能 CR3 / 富士 RAF / DNG / JPG 等） · 当前用户已注册 {} 种 · 已设为默认 {} 种",
+                        all_supported_extensions().len(),
+                        reg_count,
+                        def_count
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.0))
+                            .child(
+                                pill_button(
+                                    "set-assoc-all",
+                                    "注册全部 39 种格式并打开系统默认应用",
+                                    None,
+                                    None,
+                                    true,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.register_and_open_default_apps(AssocPreset::AllWithRaw, cx);
+                                })),
+                            )
+                            .child(
+                                pill_button(
+                                    "set-assoc-common",
+                                    "仅注册常用图片格式",
+                                    None,
+                                    None,
+                                    false,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.register_and_open_default_apps(AssocPreset::Common, cx);
+                                })),
+                            ),
+                    )
+                    .child(hint_text(
+                        "遵循 Windows 10/11 官方安全规范（HKCU OpenWithProgids + RegisteredApplications），免管理员权限、零杀软误报。".into(),
+                    ))
+            }
+            _ => {
+                // Tab 3: Appearance & Motion
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(section_title("外观与 120Hz 动效"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                pill_button(
+                                    "set-theme-dark",
+                                    "深色暗房主题 (默认)",
+                                    None,
+                                    None,
+                                    self.config.theme == ThemeMode::Dark,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.theme = ThemeMode::Dark;
+                                    this.persist_config();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_button(
+                                    "set-theme-light",
+                                    "浅色极简主题",
+                                    None,
+                                    None,
+                                    self.config.theme == ThemeMode::Light,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.theme = ThemeMode::Light;
+                                    this.persist_config();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_button(
+                                    "set-brand-dot",
+                                    if self.config.brand_accent_enabled {
+                                        "相机品牌微光点缀：开启"
+                                    } else {
+                                        "相机品牌微光点缀：关闭"
+                                    },
+                                    None,
+                                    None,
+                                    self.config.brand_accent_enabled,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.brand_accent_enabled =
+                                        !this.config.brand_accent_enabled;
+                                    this.persist_config();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_button(
+                                    "set-reduced-motion",
+                                    if self.config.reduced_motion {
+                                        "减弱动效：开启"
+                                    } else {
+                                        "120Hz 全域弹簧动画：开启"
+                                    },
+                                    None,
+                                    None,
+                                    !self.config.reduced_motion,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.reduced_motion = !this.config.reduced_motion;
+                                    this.persist_config();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+            }
+        };
+
+        div()
+            .id("settings-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(with_alpha(palette.backdrop, p))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.settings_presence.close();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("settings-modal-card")
+                    .w(px(640.0))
+                    .mt(px(slide_y))
+                    .p(px(22.0))
+                    .rounded(px(14.0))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_lg()
+                    .opacity(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(16.0))
+                                    .text_color(palette.text_primary)
+                                    .child("LumaView 偏好设置"),
+                            )
+                            .child(
+                                pill_button("btn-close-settings", "完成", None, None, true, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_presence.close();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Tab bar
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .pb(px(10.0))
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .children(
+                                ["拖拽与配对", "高速缓存", "默认打开方式", "外观与动效"]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, title)| {
+                                        pill_button(
+                                            ("set-tab", idx),
+                                            title,
+                                            None,
+                                            None,
+                                            self.settings_tab == idx,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings_tab = idx;
+                                            cx.notify();
+                                        }))
+                                    }),
+                            ),
+                    )
+                    .child(body),
+            )
+    }
+
+    pub(crate) fn render_first_run_modal(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.first_run_presence.progress();
+        let slide_y = (1.0 - p) * 16.0;
+
+        div()
+            .id("first-run-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(with_alpha(palette.backdrop, p))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("first-run-card")
+                    .w(px(470.0))
+                    .mt(px(slide_y))
+                    .p(px(24.0))
+                    .rounded(px(14.0))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_lg()
+                    .opacity(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .text_size(px(17.0))
+                            .text_color(palette.text_primary)
+                            .child("将 LumaView 设为默认图片查看器？"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(palette.text_secondary)
+                            .child("首次在此电脑运行：一键注册右键「打开方式」并直达 Windows 默认应用页，支持尼康 NEF、索尼 ARW、佳能 CR3/CR2、富士 RAF、DNG、JPG 等全系格式。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                pill_button(
+                                    "fr-preset-all",
+                                    "全部格式 (含相机 RAW)",
+                                    None,
+                                    None,
+                                    self.first_run_preset == AssocPreset::AllWithRaw,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.first_run_preset = AssocPreset::AllWithRaw;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_button(
+                                    "fr-preset-common",
+                                    "仅常用图片格式",
+                                    None,
+                                    None,
+                                    self.first_run_preset == AssocPreset::Common,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.first_run_preset = AssocPreset::Common;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .mt(px(6.0))
+                            .child(
+                                pill_button("fr-skip", "暂不设置", None, None, false, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.first_run_prompt_completed = true;
+                                        this.persist_config();
+                                        this.first_run_presence.close();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                pill_button("fr-confirm", "立即设置默认应用", None, None, true, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let preset = this.first_run_preset;
+                                        this.register_and_open_default_apps(preset, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    pub(crate) fn render_rename_modal(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.rename_presence.progress();
+        let slide_y = (1.0 - p) * 12.0;
+        let is_paired = self.state.current_entry().is_some_and(|e| e.is_paired());
+
+        div()
+            .id("rename-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(with_alpha(palette.backdrop, p))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.rename_presence.close();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("rename-card")
+                    .w(px(420.0))
+                    .mt(px(slide_y))
+                    .p(px(20.0))
+                    .rounded(px(12.0))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_lg()
+                    .opacity(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(palette.text_primary)
+                            .child(if is_paired {
+                                "重命名照片（同步重命名 RAW + JPG 配对）"
+                            } else {
+                                "重命名照片"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(36.0))
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(palette.canvas_bg)
+                            .border_1()
+                            .border_color(if self.rename_error.is_some() {
+                                palette.danger_hover
+                            } else {
+                                palette.accent
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(13.0))
+                            .text_color(palette.text_primary)
+                            .child(format!("{}|", self.rename_input)),
+                    )
+                    .when_some(self.rename_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.danger_hover)
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                pill_button("rename-cancel", "取消", None, None, false, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rename_presence.close();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                pill_button("rename-ok", "确认重命名 (Enter)", None, None, true, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_rename(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}

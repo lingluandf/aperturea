@@ -1,0 +1,608 @@
+//! Animated Fluent dropdown menus, context menu, and secondary submenus
+//! — every primary & secondary menu pops in/out smoothly via 120Hz spring presence.
+
+use gpui::prelude::*;
+use gpui::{Context, MouseButton, div, px};
+use lumaview_core::config::{PairedDragPolicy, StandaloneRawDragPolicy, ThemeMode};
+use lumaview_core::scanner::{ActiveLayer, SortKey, SortOrder};
+use lumaview_platform_win::display::reveal_in_explorer;
+
+use crate::app::{ActiveMenu, ActiveSubmenu, LumaViewApp};
+use crate::components::button::{menu_divider, menu_item_row};
+use crate::theme::{ThemePalette, with_alpha};
+
+impl LumaViewApp {
+    pub(crate) fn render_active_menus(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.menu_presence.progress();
+        let offset_y = (1.0 - p) * -6.0;
+
+        let (anchor_x, anchor_y) = match self.active_menu {
+            ActiveMenu::EditPopover => (10.0, 50.0),
+            ActiveMenu::MoreMenu => (230.0, 50.0),
+            ActiveMenu::OpenWithMenu => ((self.canvas_size.0 - 340.0).max(16.0), 50.0),
+            ActiveMenu::SmartToolsPopover => ((self.canvas_size.0 * 0.5 - 115.0).max(16.0), (self.canvas_size.1 - 210.0).max(56.0)),
+            ActiveMenu::ZoomMenu => ((self.canvas_size.0 - 310.0).max(16.0), (self.canvas_size.1 - 210.0).max(56.0)),
+            ActiveMenu::ContextMenu => (
+                self.context_menu_pos.0.min((self.canvas_size.0 - 240.0).max(12.0)),
+                self.context_menu_pos.1.min((self.canvas_size.1 - 240.0).max(52.0)),
+            ),
+            ActiveMenu::None => (0.0, 0.0),
+        };
+
+        let mut primary = div()
+            .id("active-menu-panel")
+            .w(px(236.0))
+            .p(px(5.0))
+            .rounded(px(10.0))
+            .bg(with_alpha(palette.surface, 0.97 * p))
+            .border_1()
+            .border_color(with_alpha(palette.border, p))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .opacity(p);
+
+        match self.active_menu {
+            ActiveMenu::EditPopover => {
+                primary = primary
+                    .child(
+                        menu_item_row("edit-rot-cw", "顺时针旋转 90°", Some("R"), false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_transform_action(|t| t.rotate_cw(), "rotate", cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("edit-rot-ccw", "逆时针旋转 90°", Some("Shift+R"), false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_transform_action(|t| t.rotate_ccw(), "rotate", cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("edit-flip-h", "水平镜像翻转", Some("H"), self.state.transform.flip_h, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_transform_action(|t| t.toggle_flip_h(), "flip_h", cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("edit-flip-v", "垂直上下翻转", Some("V"), self.state.transform.flip_v, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_transform_action(|t| t.toggle_flip_v(), "flip_v", cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("edit-reset", "重置所有预览变换", Some("Ctrl+0"), false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_transform_action(|t| t.reset(), "reset", cx);
+                                this.close_menus(cx);
+                            })),
+                    )
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row("edit-save", "另存当前视图...", None, false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menus(cx);
+                                this.save_visible_dialog(cx);
+                            })),
+                    );
+            }
+            ActiveMenu::MoreMenu => {
+                primary = primary
+                    .child(
+                        menu_item_row("more-open", "打开图片或 RAW 文件...", Some("Ctrl+O"), false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menus(cx);
+                                this.open_file_picker(cx);
+                            })),
+                    )
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row("more-sub-sort", "排序方式", None, false, true, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.open_submenu(ActiveSubmenu::SortBy, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_submenu(ActiveSubmenu::SortBy, cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("more-sub-decode", "RAW 解码与配对", None, false, true, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.open_submenu(ActiveSubmenu::DecodeMode, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_submenu(ActiveSubmenu::DecodeMode, cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("more-sub-drag", "拖拽复制目标策略", None, false, true, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.open_submenu(ActiveSubmenu::DragPolicy, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_submenu(ActiveSubmenu::DragPolicy, cx);
+                            })),
+                    )
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row("more-rename", "重命名文件", Some("F2"), false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
+                    )
+                    .child(
+                        menu_item_row("more-reveal", "在资源管理器中显示", None, false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(entry) = this.state.current_entry() {
+                                    let _ = reveal_in_explorer(
+                                        entry.path_for_layer(this.state.active_layer),
+                                    );
+                                }
+                                this.close_menus(cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row(
+                            "more-theme",
+                            match self.config.theme {
+                                ThemeMode::Dark => "切换为浅色主题",
+                                ThemeMode::Light => "切换为深色暗房主题",
+                            },
+                            Some("L"),
+                            false,
+                            false,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.theme = match this.config.theme {
+                                ThemeMode::Dark => ThemeMode::Light,
+                                ThemeMode::Light => ThemeMode::Dark,
+                            };
+                            this.persist_config();
+                            this.close_menus(cx);
+                        })),
+                    )
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row("more-settings", "偏好设置 & 默认打开方式...", Some("Ctrl+,"), false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_settings_modal(cx))),
+                    );
+            }
+            ActiveMenu::OpenWithMenu => {
+                for (i, ed) in self.editors.iter().cloned().enumerate() {
+                    let label = if ed.is_pro_raw_editor
+                        && self.state.current_entry().is_some_and(|e| e.has_raw())
+                    {
+                        format!("{} (传 RAW)", ed.name)
+                    } else {
+                        ed.name.clone()
+                    };
+                    primary = primary.child(
+                        menu_item_row(("openwith-ed", i), label, None, false, false, palette)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.launch_external_editor(&ed, cx);
+                            })),
+                    );
+                }
+                if !self.editors.is_empty() {
+                    primary = primary.child(menu_divider(palette));
+                }
+                primary = primary
+                    .child(
+                        menu_item_row("openwith-sys", "选择其他系统应用...", None, false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_system_open_with(cx))),
+                    )
+                    .child(
+                        menu_item_row("openwith-custom", "添加自定义外部编辑器...", None, false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_custom_editor(cx))),
+                    );
+            }
+            ActiveMenu::SmartToolsPopover => {
+                let is_true_raw = self.state.active_layer == ActiveLayer::RawTrueSensor;
+                primary = primary
+                    .child(
+                        menu_item_row("smart-layer", "切换 JPG / 内嵌预览 / 真 RAW", Some("Space"), is_true_raw, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_active_layer(cx);
+                                this.close_menus(cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("smart-peak", "焦点峰值热力图 (Focus Peaking)", Some("P"), self.focus_peaking, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_focus_peaking(cx);
+                                this.close_menus(cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("smart-clip", "高光/暗部溢出警示", Some("E"), self.clipping_warning, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_clipping_warning(cx);
+                                this.close_menus(cx);
+                            })),
+                    )
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row("smart-2up", "2-Up 双图同步对比 (左钉选/右翻选)", Some("C"), self.state.compare.is_some(), false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_compare_2up(cx);
+                                this.close_menus(cx);
+                            })),
+                    );
+            }
+            ActiveMenu::ZoomMenu => {
+                let presets: &[(&str, Option<f32>)] = &[
+                    ("适应窗口", None),
+                    ("25%", Some(0.25)),
+                    ("50%", Some(0.50)),
+                    ("100% (1:1 实际像素)", Some(1.0)),
+                    ("200%", Some(2.0)),
+                    ("400%", Some(4.0)),
+                ];
+                for (i, (label, val)) in presets.iter().enumerate() {
+                    let v = *val;
+                    let checked = match v {
+                        None => self.zoom_fit_mode,
+                        Some(z) => !self.zoom_fit_mode && (self.effective_zoom() - z).abs() < 0.03,
+                    };
+                    primary = primary.child(
+                        menu_item_row(("zoom-preset", i), *label, None, checked, false, palette)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                match v {
+                                    None => this.zoom_to_fit(cx),
+                                    Some(z) => this.set_zoom_target(z, cx),
+                                }
+                                this.close_menus(cx);
+                            })),
+                    );
+                }
+            }
+            ActiveMenu::ContextMenu => {
+                primary = primary
+                    .child(
+                        menu_item_row("ctx-sub-transform", "预览变换 (镜像 / 翻转 / 旋转)", None, false, true, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.open_submenu(ActiveSubmenu::Transform, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_submenu(ActiveSubmenu::Transform, cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("ctx-sub-openwith", "打开方式", None, false, true, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.open_submenu(ActiveSubmenu::OpenWith, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_submenu(ActiveSubmenu::OpenWith, cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("ctx-sub-drag", "拖拽复制目标策略", None, false, true, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.open_submenu(ActiveSubmenu::DragPolicy, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_submenu(ActiveSubmenu::DragPolicy, cx);
+                            })),
+                    )
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row("ctx-copy-img", "复制当前图像到剪贴板", Some("Ctrl+C"), false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_image_to_clipboard(cx);
+                                this.close_menus(cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("ctx-save-vis", "另存当前视图...", None, false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menus(cx);
+                                this.save_visible_dialog(cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row("ctx-rename", "重命名", Some("F2"), false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
+                    )
+                    .child(
+                        menu_item_row("ctx-reveal", "在资源管理器中显示", None, false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(entry) = this.state.current_entry() {
+                                    let _ = reveal_in_explorer(
+                                        entry.path_for_layer(this.state.active_layer),
+                                    );
+                                }
+                                this.close_menus(cx);
+                            })),
+                    )
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row("ctx-delete", "移入回收站", Some("Del"), false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menus(cx);
+                                this.delete_current_to_trash(cx);
+                            })),
+                    );
+            }
+            ActiveMenu::None => {}
+        }
+
+        // Secondary animated submenu container sliding smoothly out from parent edge!
+        let submenu_el = if self.submenu_presence.should_render() && self.active_submenu != ActiveSubmenu::None {
+            let sp = self.submenu_presence.progress();
+            let slide_x = (1.0 - sp) * -8.0;
+            let mut sub = div()
+                .id("active-submenu-panel")
+                .w(px(236.0))
+                .ml(px(6.0 + slide_x))
+                .p(px(5.0))
+                .rounded(px(10.0))
+                .bg(with_alpha(palette.surface, 0.98 * sp))
+                .border_1()
+                .border_color(with_alpha(palette.border, sp))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .opacity(sp);
+
+            match self.active_submenu {
+                ActiveSubmenu::SortBy => {
+                    for (id, label, key) in [
+                        ("sort-name", "按文件名 (自然排序)", SortKey::Name),
+                        ("sort-mtime", "按修改时间", SortKey::Modified),
+                        ("sort-size", "按文件大小", SortKey::Size),
+                        ("sort-fmt", "按格式后缀", SortKey::Format),
+                    ] {
+                        sub = sub.child(
+                            menu_item_row(id, label, None, self.config.sort_key == key, false, palette)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.config.sort_key = key;
+                                    this.persist_config();
+                                    this.rescan_current_dir(cx);
+                                    this.close_menus(cx);
+                                })),
+                        );
+                    }
+                    sub = sub.child(menu_divider(palette)).child(
+                        menu_item_row(
+                            "sort-order",
+                            match self.config.sort_order {
+                                SortOrder::Asc => "当前：升序 (点此切换降序)",
+                                SortOrder::Desc => "当前：降序 (点此切换升序)",
+                            },
+                            None,
+                            false,
+                            false,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.sort_order = match this.config.sort_order {
+                                SortOrder::Asc => SortOrder::Desc,
+                                SortOrder::Desc => SortOrder::Asc,
+                            };
+                            this.persist_config();
+                            this.rescan_current_dir(cx);
+                            this.close_menus(cx);
+                        })),
+                    );
+                }
+                ActiveSubmenu::DecodeMode => {
+                    sub = sub
+                        .child(
+                            menu_item_row(
+                                "dec-pair",
+                                "RAW + JPG 同名自动配对",
+                                None,
+                                self.config.pairing_enabled,
+                                false,
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.pairing_enabled = !this.config.pairing_enabled;
+                                this.persist_config();
+                                this.rescan_current_dir(cx);
+                                this.close_menus(cx);
+                            })),
+                        )
+                        .child(
+                            menu_item_row(
+                                "dec-layer",
+                                "切换当前照片预览层 (JPG/预览/真RAW)",
+                                Some("Space"),
+                                self.state.active_layer == ActiveLayer::RawTrueSensor,
+                                false,
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_active_layer(cx);
+                                this.close_menus(cx);
+                            })),
+                        )
+                        .child(
+                            menu_item_row(
+                                "dec-sticky-raw",
+                                "翻图保持真 RAW 模式",
+                                None,
+                                self.config.sticky_true_raw,
+                                false,
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.sticky_true_raw = !this.config.sticky_true_raw;
+                                this.persist_config();
+                                this.close_menus(cx);
+                            })),
+                        );
+                }
+                ActiveSubmenu::DragPolicy => {
+                    sub = sub
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child("配对 RAW+JPG 拖出复制："),
+                        )
+                        .child(
+                            menu_item_row("drag-p-jpg", "优先复制 JPG 成品", None, self.config.paired_drag_policy == PairedDragPolicy::PreferJpg, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.paired_drag_policy = PairedDragPolicy::PreferJpg;
+                                    this.persist_config();
+                                    this.show_toast("配对拖出策略：优先复制 JPG", None, cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("drag-p-raw", "优先复制 RAW 原片", None, self.config.paired_drag_policy == PairedDragPolicy::PreferRaw, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.paired_drag_policy = PairedDragPolicy::PreferRaw;
+                                    this.persist_config();
+                                    this.show_toast("配对拖出策略：优先复制 RAW", None, cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("drag-p-follow", "跟随当前预览层", None, self.config.paired_drag_policy == PairedDragPolicy::FollowActiveLayer, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.paired_drag_policy = PairedDragPolicy::FollowActiveLayer;
+                                    this.persist_config();
+                                    this.show_toast("配对拖出策略：跟随当前预览层", None, cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("drag-p-both", "同时复制 RAW + JPG 双文件", None, self.config.paired_drag_policy == PairedDragPolicy::BothFiles, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.paired_drag_policy = PairedDragPolicy::BothFiles;
+                                    this.persist_config();
+                                    this.show_toast("配对拖出策略：RAW + JPG 双文件", None, cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(menu_divider(palette))
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .text_size(px(10.5))
+                                .text_color(palette.text_muted)
+                                .child("独立 RAW 拖出复制："),
+                        )
+                        .child(
+                            menu_item_row("drag-s-raw", "复制原 RAW 文件", None, self.config.standalone_raw_drag_policy == StandaloneRawDragPolicy::OriginalRaw, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.standalone_raw_drag_policy = StandaloneRawDragPolicy::OriginalRaw;
+                                    this.persist_config();
+                                    this.show_toast("独立 RAW 拖出：复制原 RAW", None, cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("drag-s-jpg", "提取并复制内嵌高清 JPG", None, self.config.standalone_raw_drag_policy == StandaloneRawDragPolicy::ExtractEmbeddedJpg, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.standalone_raw_drag_policy = StandaloneRawDragPolicy::ExtractEmbeddedJpg;
+                                    this.persist_config();
+                                    this.show_toast("独立 RAW 拖出：自动导出内嵌 JPG", None, cx);
+                                    this.close_menus(cx);
+                                })),
+                        );
+                }
+                ActiveSubmenu::Transform => {
+                    sub = sub
+                        .child(
+                            menu_item_row("sub-rot-cw", "顺时针旋转 90°", Some("R"), false, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_transform_action(|t| t.rotate_cw(), "rotate", cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("sub-rot-ccw", "逆时针旋转 90°", Some("Shift+R"), false, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_transform_action(|t| t.rotate_ccw(), "rotate", cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("sub-flip-h", "水平镜像", Some("H"), self.state.transform.flip_h, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_transform_action(|t| t.toggle_flip_h(), "flip_h", cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("sub-flip-v", "垂直翻转", Some("V"), self.state.transform.flip_v, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_transform_action(|t| t.toggle_flip_v(), "flip_v", cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(menu_divider(palette))
+                        .child(
+                            menu_item_row("sub-reset", "重置变换", Some("Ctrl+0"), false, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_transform_action(|t| t.reset(), "reset", cx);
+                                    this.close_menus(cx);
+                                })),
+                        );
+                }
+                ActiveSubmenu::OpenWith => {
+                    for (i, ed) in self.editors.iter().cloned().enumerate() {
+                        sub = sub.child(
+                            menu_item_row(("ctx-ed", i), ed.name.clone(), None, false, false, palette)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.launch_external_editor(&ed, cx);
+                                })),
+                        );
+                    }
+                    sub = sub.child(menu_divider(palette)).child(
+                        menu_item_row("ctx-sys-open", "系统打开方式对话框...", None, false, false, palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_system_open_with(cx))),
+                    );
+                }
+                ActiveSubmenu::None => {}
+            }
+            Some(sub)
+        } else {
+            None
+        };
+
+        // Fullscreen transparent click-catcher dismisses menus smoothly when clicking outside
+        div()
+            .id("menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_menus(cx)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(anchor_x))
+                    .top(px(anchor_y + offset_y))
+                    .flex()
+                    .items_start()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(primary)
+                    .when_some(submenu_el, |el, s| el.child(s)),
+            )
+    }
+}

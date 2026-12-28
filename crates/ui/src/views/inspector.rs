@@ -1,0 +1,247 @@
+//! Animated right-sliding EXIF, Camera MakerNotes color recipe & live RGB/Luma Histogram drawer.
+
+use gpui::prelude::*;
+use gpui::{Context, div, px, rgb};
+
+use crate::app::{LumaViewApp, format_file_size};
+use crate::theme::{ThemePalette, with_alpha};
+
+impl LumaViewApp {
+    pub(crate) fn render_inspector(
+        &self,
+        palette: &ThemePalette,
+        _cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.inspector_presence.progress();
+        let width = 304.0 * p;
+        let slide_x = (1.0 - p) * 28.0;
+
+        let entry = self.state.current_entry();
+        let meta_tuple = self.current_metadata.as_ref();
+
+        let mut content = div()
+            .w(px(304.0))
+            .h_full()
+            .pl(px(16.0 + slide_x))
+            .pr(px(16.0))
+            .py(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .opacity(p);
+
+        // Header
+        content = content.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .text_color(palette.text_primary)
+                        .child("照片信息与直方图"),
+                )
+                .when_some(self.active_brand_dot(), |el, dot| {
+                    el.child(div().size(px(8.0)).rounded_full().bg(dot))
+                }),
+        );
+
+        // Live RGB + Luma Histogram card (64 downsampled bars)
+        if let Some((_, hist, sharpness)) = meta_tuple {
+            let max_val = hist.max_bin.max(1) as f32;
+            let mut bars = div()
+                .h(px(86.0))
+                .w_full()
+                .px(px(6.0))
+                .pt(px(8.0))
+                .pb(px(4.0))
+                .rounded(px(8.0))
+                .bg(palette.canvas_bg)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .items_end()
+                .gap(px(1.0));
+
+            for bucket in 0..64 {
+                let b_start = bucket * 4;
+                let r_avg = (hist.r[b_start..b_start + 4].iter().sum::<u32>() as f32) / 4.0;
+                let g_avg = (hist.g[b_start..b_start + 4].iter().sum::<u32>() as f32) / 4.0;
+                let b_avg = (hist.b[b_start..b_start + 4].iter().sum::<u32>() as f32) / 4.0;
+                let l_avg = (hist.luma[b_start..b_start + 4].iter().sum::<u32>() as f32) / 4.0;
+
+                let h_l = ((l_avg / max_val).sqrt() * 70.0).clamp(1.0, 70.0);
+                let dom_color = if r_avg >= g_avg && r_avg >= b_avg {
+                    with_alpha(rgb(0xEF4444), 0.72)
+                } else if g_avg >= r_avg && g_avg >= b_avg {
+                    with_alpha(rgb(0x22C55E), 0.72)
+                } else {
+                    with_alpha(rgb(0x3B82F6), 0.75)
+                };
+                bars = bars.child(
+                    div()
+                        .flex_1()
+                        .h(px(h_l))
+                        .rounded_t(px(1.0))
+                        .bg(dom_color),
+                );
+            }
+
+            content = content.child(bars).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.5))
+                    .text_color(palette.text_secondary)
+                    .child("拉普拉斯锐度评分")
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(palette.accent_soft)
+                            .text_color(palette.accent)
+                            .child(format!("{sharpness:.1}")),
+                    ),
+            );
+        }
+
+        // Vendor Color Recipe pill (Fujifilm Film Simulation / Nikon Picture Control / Canon / Sony)
+        if let Some((meta, _, _)) = meta_tuple
+            && let Some(recipe) = &meta.color_recipe
+        {
+            content = content.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(palette.pill_bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_secondary)
+                            .child(recipe.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(palette.accent)
+                            .child(recipe.value.clone()),
+                    ),
+            );
+        }
+
+        // EXIF Metadata table
+        let info_row = |k: &'static str, v: String| {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .py(px(3.0))
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(div().text_size(px(11.5)).text_color(palette.text_muted).child(k))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(palette.text_primary)
+                        .child(v),
+                )
+        };
+
+        let mut rows = div().flex().flex_col().gap(px(2.0));
+        if let Some(e) = entry {
+            rows = rows
+                .child(info_row("文件", e.display_name().to_owned()))
+                .child(info_row("格式", e.badge_label()))
+                .child(info_row("体积", format_file_size(e.size_bytes)));
+        }
+        if let Some(p) = &self.current_photo {
+            rows = rows.child(info_row(
+                "分辨率",
+                format!("{} × {}", p.display_frame.orig_width, p.display_frame.orig_height),
+            ));
+        }
+        if let Some((m, _, _)) = meta_tuple {
+            if let Some(model) = &m.camera_model {
+                rows = rows.child(info_row("机身", model.clone()));
+            }
+            if let Some(lens) = &m.lens_model {
+                rows = rows.child(info_row("镜头", lens.clone()));
+            }
+            if let Some(fl) = &m.focal_length_mm {
+                rows = rows.child(info_row("焦距", fl.clone()));
+            }
+            if let Some(ap) = &m.aperture {
+                rows = rows.child(info_row("光圈", ap.clone()));
+            }
+            if let Some(sh) = &m.shutter_speed {
+                rows = rows.child(info_row("快门", sh.clone()));
+            }
+            if let Some(iso) = m.iso {
+                rows = rows.child(info_row("ISO", iso.to_string()));
+            }
+            if let Some(ev) = &m.exposure_bias {
+                rows = rows.child(info_row("曝光补偿", ev.clone()));
+            }
+            if let Some(dt) = &m.date_taken {
+                rows = rows.child(info_row("拍摄时间", dt.clone()));
+            }
+        }
+        content = content.child(rows);
+
+        // Live L2 RAM cache telemetry badge
+        let stats = self.cache.memory_stats();
+        content = content.child(
+            div()
+                .mt_auto()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(palette.canvas_bg)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(palette.text_secondary)
+                        .child(format!(
+                            "高速缓存：{} 张 · {:.0} / {:.0} MB",
+                            stats.entry_count,
+                            stats.used_bytes as f64 / (1024.0 * 1024.0),
+                            stats.budget_bytes as f64 / (1024.0 * 1024.0),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(palette.text_muted)
+                        .child(format!(
+                            "命中率 {:.0}% · 磁盘缓存 {} 条",
+                            stats.hit_rate_percent(),
+                            self.cache.disk_entry_count()
+                        )),
+                ),
+        );
+
+        div()
+            .id("inspector-drawer")
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(palette.surface)
+            .border_l_1()
+            .border_color(palette.border)
+            .child(content)
+    }
+}

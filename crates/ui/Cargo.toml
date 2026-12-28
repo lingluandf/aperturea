@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[lib]
+name = "lumaview_ui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "lumaview"
 path = "src/main.rs"

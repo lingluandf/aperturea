@@ -1,3 +1,97 @@
+//! LumaView desktop entry point with mimalloc global allocator, single-instance forwarding,
+//! and instant GPUI 0.3 Direct3D11 window startup.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use gpui::{
+    AppContext, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
+use lumaview_core::config::{load_config, temp_drag_export_dir};
+use lumaview_platform_win::drag::cleanup_stale_drag_exports;
+use lumaview_platform_win::single_instance::{
+    SingleInstanceServer, try_forward_to_running_instance,
+};
+use lumaview_ui::app::{LaunchOptions, LumaViewApp};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn parse_cli() -> LaunchOptions {
+    let mut initial_path: Option<PathBuf> = None;
+    let mut force_first_run_prompt = false;
+    let mut smoke_exit_ms: Option<u64> = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--first-run-prompt" => force_first_run_prompt = true,
+            "--smoke-exit-ms" => {
+                if let Some(v) = args.next()
+                    && let Ok(ms) = v.parse::<u64>()
+                {
+                    smoke_exit_ms = Some(ms);
+                }
+            }
+            other if !other.starts_with("--") && initial_path.is_none() => {
+                initial_path = Some(PathBuf::from(other));
+            }
+            _ => {}
+        }
+    }
+
+    LaunchOptions {
+        initial_path,
+        force_first_run_prompt,
+        smoke_exit_ms,
+        started_at: Instant::now(),
+    }
+}
+
 fn main() {
-    println!("LumaView bootstrap");
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let launch = parse_cli();
+    let cfg = load_config();
+
+    // Clean stale temp embedded-JPG drag exports (>10 min old) in background
+    let temp_dir = temp_drag_export_dir();
+    std::thread::spawn(move || {
+        cleanup_stale_drag_exports(&temp_dir, std::time::Duration::from_secs(600));
+    });
+
+    // Single-instance fast forwarding on Explorer double-click (<15ms)
+    let ipc_server = if cfg.single_instance && launch.smoke_exit_ms.is_none() {
+        if try_forward_to_running_instance(launch.initial_path.as_deref()) {
+            return;
+        }
+        SingleInstanceServer::bind_default().ok()
+    } else {
+        None
+    };
+
+    gpui_platform::application().run(move |cx| {
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("LumaView".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            focus: true,
+            show: true,
+            window_min_size: Some(Size {
+                width: px(680.0),
+                height: px(460.0),
+            }),
+            ..Default::default()
+        };
+
+        let launch_clone = launch.clone();
+        let _ = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| LumaViewApp::new(launch_clone, cfg, ipc_server, window, cx))
+        });
+    });
 }

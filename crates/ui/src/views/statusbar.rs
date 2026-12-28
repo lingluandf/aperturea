@@ -1,0 +1,291 @@
+//! 44px bottom status & zoom bar faithfully matching the reference screenshot:
+//! filmstrip/slideshow toggles, format/dimensions/size/EXIF telemetry, Info & Smart Inspector,
+//! Fit/1:1, animated zoom dropdown, interactive glowing blue zoom slider, and fullscreen toggle.
+
+use gpui::prelude::*;
+use gpui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, div, px};
+
+use crate::app::{ActiveMenu, LumaViewApp, format_file_size};
+use crate::components::button::{icon_button, pill_button, svg_icon};
+use crate::icons;
+use crate::theme::ThemePalette;
+
+impl LumaViewApp {
+    pub(crate) fn render_statusbar(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let entry = self.state.current_entry();
+        let format_label = entry
+            .map(|e| e.primary_ext_label.clone())
+            .unwrap_or_else(|| "—".into());
+        let dims_label = self
+            .current_photo
+            .as_ref()
+            .map(|p| format!("{} x {}", p.display_frame.orig_width, p.display_frame.orig_height))
+            .unwrap_or_else(|| "—".into());
+        let size_label = entry
+            .map(|e| format_file_size(e.size_bytes))
+            .unwrap_or_else(|| "—".into());
+        let exif_compact = self
+            .current_metadata
+            .as_ref()
+            .map(|(m, _, _)| m.compact_telemetry())
+            .unwrap_or_default();
+
+        let zoom_pct = (self.effective_zoom() * 100.0).round() as u32;
+        // Map zoom 5%..400% onto 0.0..1.0 logarithmic slider track
+        let slider_t = ((self.effective_zoom().ln() - 0.05f32.ln())
+            / (4.0f32.ln() - 0.05f32.ln()))
+        .clamp(0.0, 1.0);
+        let track_w = 112.0f32;
+        let thumb_x = slider_t * (track_w - 14.0);
+
+        // Left telemetry group
+        let left_group = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .pl(px(10.0))
+            .child(
+                icon_button(
+                    "btn-toggle-filmstrip",
+                    icons::ICON_FILMSTRIP,
+                    self.filmstrip_presence.is_open(),
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.filmstrip_presence.toggle();
+                    this.config.show_filmstrip = this.filmstrip_presence.is_open();
+                    this.persist_config();
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_button(
+                    "btn-toggle-slideshow",
+                    icons::ICON_SLIDESHOW,
+                    self.slideshow_running,
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.slideshow_running = !this.slideshow_running;
+                    this.last_slideshow_tick = std::time::Instant::now();
+                    this.show_toast(
+                        if this.slideshow_running {
+                            "幻灯片播放：已开始"
+                        } else {
+                            "幻灯片播放：已暂停"
+                        },
+                        None,
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                div()
+                    .ml(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(palette.text_secondary)
+                    .child(format_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .ml(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(palette.text_secondary)
+                    .child(svg_icon(icons::ICON_IMAGE_DIM, 13.5, palette.text_muted))
+                    .child(dims_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .ml(px(8.0))
+                    .text_size(px(12.0))
+                    .text_color(palette.text_secondary)
+                    .child(svg_icon(icons::ICON_DISK, 13.5, palette.text_muted))
+                    .child(size_label),
+            )
+            .when(!exif_compact.is_empty(), |el| {
+                el.child(
+                    div()
+                        .ml(px(10.0))
+                        .text_size(px(11.5))
+                        .text_color(palette.text_muted)
+                        .child(exif_compact),
+                )
+            });
+
+        // Center Info (ⓘ) & Smart Focus/Compare Inspector (⛶) matching screenshot center
+        let center_group = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                icon_button(
+                    "btn-info-drawer",
+                    icons::ICON_INFO,
+                    self.inspector_presence.is_open(),
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.inspector_presence.toggle();
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_button(
+                    "btn-smart-tools",
+                    icons::ICON_SMART_FOCUS,
+                    self.focus_peaking
+                        || self.clipping_warning
+                        || self.state.compare.is_some()
+                        || (self.active_menu == ActiveMenu::SmartToolsPopover
+                            && self.menu_presence.is_open()),
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_menu(ActiveMenu::SmartToolsPopover, cx);
+                })),
+            );
+
+        // Right Zoom & Fullscreen group matching screenshot bottom-right
+        let right_group = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .pr(px(10.0))
+            .child(
+                icon_button("btn-fit-actual", icons::ICON_FIT, !self.zoom_fit_mode, palette)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.zoom_fit_mode {
+                            this.zoom_to_actual(cx);
+                        } else {
+                            this.zoom_to_fit(cx);
+                        }
+                    })),
+            )
+            // [15% ⌄] zoom dropdown pill
+            .child(
+                pill_button(
+                    "btn-zoom-dropdown",
+                    format!("{zoom_pct}%"),
+                    None,
+                    Some(icons::ICON_CHEVRON_DOWN),
+                    self.active_menu == ActiveMenu::ZoomMenu && self.menu_presence.is_open(),
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_menu(ActiveMenu::ZoomMenu, cx);
+                })),
+            )
+            .child(
+                icon_button("btn-zoom-out", icons::ICON_ZOOM_OUT, false, palette).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        let z = this.effective_zoom() / 1.25;
+                        this.set_zoom_target(z, cx);
+                    }),
+                ),
+            )
+            // Custom interactive glowing-blue Fluent zoom slider
+            .child(
+                div()
+                    .id("zoom-slider-track")
+                    .w(px(track_w))
+                    .h(px(24.0))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                            this.slider_dragging = true;
+                            let local = (f32::from(ev.position.x) - (this.canvas_size.0 - 186.0))
+                                .clamp(0.0, track_w)
+                                / track_w;
+                            let target = (0.05f32.ln() + local * (4.0f32.ln() - 0.05f32.ln())).exp();
+                            this.set_zoom_target(target, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
+                        if this.slider_dragging {
+                            let local = (f32::from(ev.position.x) - (this.canvas_size.0 - 186.0))
+                                .clamp(0.0, track_w)
+                                / track_w;
+                            let target = (0.05f32.ln() + local * (4.0f32.ln() - 0.05f32.ln())).exp();
+                            this.set_zoom_target(target, cx);
+                        }
+                    }))
+                    // Base track
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(palette.slider_track),
+                    )
+                    // Active accent fill
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .w(px(thumb_x + 7.0))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(palette.accent),
+                    )
+                    // Glowing blue thumb circle matching reference screenshot
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(thumb_x))
+                            .size(px(14.0))
+                            .rounded_full()
+                            .bg(palette.accent)
+                            .border_2()
+                            .border_color(palette.accent_glow),
+                    ),
+            )
+            .child(
+                icon_button("btn-zoom-in", icons::ICON_ZOOM_IN, false, palette).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        let z = this.effective_zoom() * 1.25;
+                        this.set_zoom_target(z, cx);
+                    }),
+                ),
+            )
+            .child(
+                icon_button(
+                    "btn-fullscreen",
+                    icons::ICON_FULLSCREEN,
+                    self.is_fullscreen,
+                    palette,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.toggle_fullscreen();
+                    this.is_fullscreen = !this.is_fullscreen;
+                    cx.notify();
+                })),
+            );
+
+        div()
+            .id("statusbar")
+            .h(px(44.0))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(palette.chrome_bg)
+            .child(left_group)
+            .child(center_group)
+            .child(right_group)
+    }
+}
