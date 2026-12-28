@@ -9,7 +9,7 @@ use std::time::Instant;
 use gpui::{
     AppContext, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use lumaview_core::config::{load_config, temp_drag_export_dir};
+use lumaview_core::config::{load_config, logs_dir, temp_drag_export_dir};
 use lumaview_platform_win::drag::cleanup_stale_drag_exports;
 use lumaview_platform_win::single_instance::{
     SingleInstanceServer, try_forward_to_running_instance,
@@ -51,7 +51,7 @@ fn parse_cli() -> LaunchOptions {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    lumaview_ui::logging::init_logging(logs_dir());
     let launch = parse_cli();
     let cfg = load_config();
 

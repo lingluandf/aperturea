@@ -5,5 +5,6 @@ pub mod filmstrip;
 pub mod inspector;
 pub mod menus;
 pub mod settings;
+pub mod shortcuts;
 pub mod statusbar;
 pub mod titlebar;

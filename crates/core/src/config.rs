@@ -125,6 +125,13 @@ pub fn temp_drag_export_dir() -> PathBuf {
     std::env::temp_dir().join("LumaView_DragExports")
 }
 
+pub fn logs_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("LumaView")
+        .join("logs")
+}
+
 pub fn load_config() -> AppConfig {
     let path = config_file_path();
     let Ok(content) = fs::read_to_string(&path) else {

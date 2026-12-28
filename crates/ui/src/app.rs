@@ -166,6 +166,7 @@ pub struct LumaViewApp {
     pub filmstrip_presence: PresenceAnim,
     pub inspector_presence: PresenceAnim,
     pub settings_presence: PresenceAnim,
+    pub shortcuts_presence: PresenceAnim,
     pub first_run_presence: PresenceAnim,
     pub rename_presence: PresenceAnim,
     pub toast: ToastState,
@@ -305,6 +306,7 @@ impl LumaViewApp {
             filmstrip_presence,
             inspector_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
             settings_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
+            shortcuts_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
             first_run_presence,
             rename_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
             toast: ToastState::default(),
@@ -388,6 +390,7 @@ impl LumaViewApp {
     pub fn has_blocking_overlay(&self) -> bool {
         self.menu_presence.is_open()
             || self.settings_presence.is_open()
+            || self.shortcuts_presence.is_open()
             || self.first_run_presence.is_open()
             || self.rename_presence.is_open()
     }
@@ -665,6 +668,7 @@ impl LumaViewApp {
         animating |= self.filmstrip_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.inspector_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.settings_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.shortcuts_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.first_run_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.rename_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.left_arrow_hover.tick_with_reduced_motion(dt, rm);
@@ -787,6 +791,14 @@ impl LumaViewApp {
             return;
         }
 
+        if self.shortcuts_presence.is_open() {
+            if matches!(key, "escape" | "f1" | "?") || (key == "/" && shift) {
+                self.shortcuts_presence.close();
+                cx.notify();
+            }
+            return;
+        }
+
         // Prevent canvas shortcuts (Delete, Arrows, Rotate, Space, etc.) from leaking behind Settings/First-Run modals!
         if should_block_canvas_shortcut(
             self.settings_presence.is_open(),
@@ -879,6 +891,16 @@ impl LumaViewApp {
             }
             "o" if ctrl => self.open_file_picker(cx),
             "," if ctrl => self.open_settings_modal(cx),
+            "f1" | "?" => {
+                self.close_menus(cx);
+                self.shortcuts_presence.open();
+                cx.notify();
+            }
+            "/" if shift => {
+                self.close_menus(cx);
+                self.shortcuts_presence.open();
+                cx.notify();
+            }
             "f2" => self.open_rename_modal(cx),
             "f5" => {
                 self.slideshow_running = !self.slideshow_running;
@@ -1169,9 +1191,12 @@ impl Render for LumaViewApp {
             .when(self.menu_presence.should_render(), |el| {
                 el.child(self.render_active_menus(&palette, cx))
             })
-            // 7. Animated Modals (Settings, First-Run Default App Prompt, Rename)
+            // 7. Animated Modals (Settings, Shortcuts Help, First-Run Default App Prompt, Rename)
             .when(self.settings_presence.should_render(), |el| {
                 el.child(self.render_settings_modal(&palette, cx))
+            })
+            .when(self.shortcuts_presence.should_render(), |el| {
+                el.child(self.render_shortcuts_modal(&palette, cx))
             })
             .when(self.first_run_presence.should_render(), |el| {
                 el.child(self.render_first_run_modal(&palette, cx))

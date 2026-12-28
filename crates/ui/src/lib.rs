@@ -4,6 +4,7 @@ pub mod app;
 pub mod components;
 pub mod icons;
 pub mod interaction;
+pub mod logging;
 pub mod motion;
 pub mod theme;
 pub mod views;

@@ -30,6 +30,7 @@ pub enum Action {
     CopyImageToClipboard,
     OpenSettings,
     OpenFileDialog,
+    ToggleShortcutsHelp,
     DismissOverlay,
 }
 
@@ -66,6 +67,7 @@ pub fn default_bindings() -> Vec<ShortcutBinding> {
         ShortcutBinding { action: Action::DeleteToTrash, keys: "Del", label: "移入回收站" },
         ShortcutBinding { action: Action::CopyImageToClipboard, keys: "Ctrl+C", label: "复制图片到剪贴板" },
         ShortcutBinding { action: Action::OpenSettings, keys: "Ctrl+,", label: "偏好设置" },
+        ShortcutBinding { action: Action::ToggleShortcutsHelp, keys: "F1 / ?", label: "快捷键速查" },
         ShortcutBinding { action: Action::DismissOverlay, keys: "Esc", label: "关闭弹窗 / 退出全屏" },
     ]
 }
