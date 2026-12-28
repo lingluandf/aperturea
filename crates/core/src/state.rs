@@ -1,6 +1,6 @@
 //! Viewer navigation, transform algebra, 2-Up compare state, and paired file action resolution.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -334,11 +334,23 @@ impl ViewerState {
         self.entries.get(self.current_index)
     }
 
+    /// The selected physical file, which may differ from the pair's primary JPG.
+    pub fn current_path(&self) -> Option<&Path> {
+        self.current_entry().map(|e| e.path_for_layer(self.active_layer))
+    }
+
     pub fn navigate_to(&mut self, index: usize, sticky_true_raw: bool) -> GenerationId {
         if self.entries.is_empty() {
             return self.generation;
         }
         let clamped = index.min(self.entries.len() - 1);
+        if let Some(cmp) = &mut self.compare {
+            // A direct jump (filmstrip, Home, End) must also keep the panes distinct.
+            if clamped == cmp.left_index {
+                return self.generation;
+            }
+            cmp.right_index = clamped;
+        }
         self.last_direction = if clamped >= self.current_index { 1 } else { -1 };
         self.current_index = clamped;
         let entry = &self.entries[clamped];
@@ -355,15 +367,16 @@ impl ViewerState {
         if self.entries.is_empty() {
             return None;
         }
-        if let Some(cmp) = &mut self.compare {
+        let next = if let Some(cmp) = &mut self.compare {
             cmp.advance_right(delta, self.entries.len());
-            self.last_direction = if delta >= 0 { 1 } else { -1 };
-            self.generation += 1;
-            return Some(self.generation);
-        }
-        let len = self.entries.len() as isize;
-        let next = ((self.current_index as isize + delta).rem_euclid(len)) as usize;
+            cmp.right_index
+        } else {
+            let len = self.entries.len() as isize;
+            ((self.current_index as isize + delta).rem_euclid(len)) as usize
+        };
+        let generation = self.navigate_to(next, sticky_true_raw);
+        // Preserve the user's direction across wraparound for animation and prefetch.
         self.last_direction = if delta >= 0 { 1 } else { -1 };
-        Some(self.navigate_to(next, sticky_true_raw))
+        Some(generation)
     }
 }

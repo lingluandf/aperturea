@@ -22,7 +22,7 @@ impl LumaViewApp {
             .compare
             .is_some_and(|c| c.focused == ComparePane::Left);
         let entry = self.active_entry();
-        let meta_tuple = if viewing_left {
+        let analysis = if viewing_left {
             self.compare_left_metadata.as_ref()
         } else {
             self.current_metadata.as_ref()
@@ -75,8 +75,8 @@ impl LumaViewApp {
                 .get(cmp.right_index)
                 .map(|e| e.display_name().to_owned())
                 .unwrap_or_else(|| "右图".into());
-            let ls = self.compare_left_metadata.as_ref().map(|m| m.2).unwrap_or(0.0);
-            let rs = self.current_metadata.as_ref().map(|m| m.2).unwrap_or(0.0);
+            let ls = self.compare_left_metadata.as_ref().map(|m| m.sharpness).unwrap_or(0.0);
+            let rs = self.current_metadata.as_ref().map(|m| m.sharpness).unwrap_or(0.0);
             let diff = rs - ls;
             let winner = if (diff).abs() < 0.5 {
                 "锐度接近".to_owned()
@@ -127,7 +127,9 @@ impl LumaViewApp {
         }
 
         // Live RGB + Luma Histogram card (64 downsampled bars)
-        if let Some((_, hist, sharpness)) = meta_tuple {
+        if let Some(data) = analysis {
+            let hist = &data.histogram;
+            let sharpness = data.sharpness;
             let max_val = hist.max_bin.max(1) as f32;
             let mut bars = div()
                 .h(px(86.0))
@@ -188,7 +190,7 @@ impl LumaViewApp {
         }
 
         // Vendor Color Recipe pill (Fujifilm Film Simulation / Nikon Picture Control / Canon / Sony)
-        if let Some((meta, _, _)) = meta_tuple
+        if let Some(meta) = analysis.map(|a| &a.metadata)
             && let Some(recipe) = &meta.color_recipe
         {
             content = content.child(
@@ -248,7 +250,7 @@ impl LumaViewApp {
                 format!("{} × {}", p.display_frame.orig_width, p.display_frame.orig_height),
             ));
         }
-        if let Some((m, _, _)) = meta_tuple {
+        if let Some(m) = analysis.map(|a| &a.metadata) {
             if let Some(model) = &m.camera_model {
                 rows = rows.child(info_row("机身", model.clone()));
             }

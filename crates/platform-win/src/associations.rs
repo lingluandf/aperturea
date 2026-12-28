@@ -195,9 +195,21 @@ pub fn query_association_status(exts: &[&str]) -> Vec<ExtensionAssocStatus> {
 #[cfg(windows)]
 pub fn open_windows_default_apps_page(scope: AssociationScope) -> Result<(), PlatformError> {
     use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
 
     let uri = match scope {
         AssociationScope::CurrentUser => {
@@ -217,6 +229,10 @@ pub fn open_windows_default_apps_page(scope: AssociationScope) -> Result<(), Pla
         .collect();
 
     unsafe {
+        // Safe to call from a background worker thread (avoids pumping Win32/COM messages on GPUI's UI thread).
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let _com_guard = ComGuard(hr.is_ok());
+
         let h = ShellExecuteW(
             None,
             PCWSTR(wide_op.as_ptr()),
@@ -375,7 +391,7 @@ fn read_reg_sz(
             let _ = RegCloseKey(hkey);
             return None;
         }
-        let mut wide = vec![0u16; (buf_bytes as usize + 1) / 2];
+        let mut wide = vec![0u16; (buf_bytes as usize).div_ceil(2)];
         let ok = RegGetValueW(
             hkey,
             PCWSTR::null(),

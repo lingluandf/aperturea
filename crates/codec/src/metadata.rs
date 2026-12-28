@@ -138,8 +138,7 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
 
         if meta.focal_length_mm.is_none()
             && let Some(f) = get_field(Tag::FocalLength)
-        {
-            if let Value::Rational(v) = &f.value && let Some(r) = v.first() && r.denom > 0 {
+            && let Value::Rational(v) = &f.value && let Some(r) = v.first() && r.denom > 0 {
                 let mm = r.num as f64 / r.denom as f64;
                 meta.focal_length_mm = Some(if (mm - mm.round()).abs() < 0.05 {
                     format!("{}mm", mm.round() as i64)
@@ -147,7 +146,6 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
                     format!("{mm:.1}mm")
                 });
             }
-        }
 
         if meta.focal_length_35mm.is_none() {
             meta.focal_length_35mm = get_field(Tag::FocalLengthIn35mmFilm)
@@ -156,17 +154,14 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
 
         if meta.aperture.is_none()
             && let Some(f) = get_field(Tag::FNumber)
-        {
-            if let Value::Rational(v) = &f.value && let Some(r) = v.first() && r.denom > 0 {
+            && let Value::Rational(v) = &f.value && let Some(r) = v.first() && r.denom > 0 {
                 let fn_val = r.num as f64 / r.denom as f64;
                 meta.aperture = Some(format!("f/{fn_val:.1}").replace(".0", ""));
             }
-        }
 
         if meta.shutter_speed.is_none()
             && let Some(f) = get_field(Tag::ExposureTime)
-        {
-            if let Value::Rational(v) = &f.value && let Some(r) = v.first() && r.denom > 0 && r.num > 0 {
+            && let Value::Rational(v) = &f.value && let Some(r) = v.first() && r.denom > 0 && r.num > 0 {
                 let secs = r.num as f64 / r.denom as f64;
                 meta.shutter_speed = Some(if secs >= 0.5 {
                     format!("{secs:.1}s").replace(".0s", "s")
@@ -174,7 +169,6 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
                     format!("1/{}s", (1.0 / secs).round() as u32)
                 });
             }
-        }
 
         if meta.iso.is_none() {
             meta.iso = get_field(Tag::PhotographicSensitivity)
@@ -183,8 +177,7 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
 
         if meta.exposure_bias.is_none()
             && let Some(f) = get_field(Tag::ExposureBiasValue)
-        {
-            if let Value::SRational(v) = &f.value && let Some(r) = v.first() && r.denom != 0 {
+            && let Value::SRational(v) = &f.value && let Some(r) = v.first() && r.denom != 0 {
                 let ev = r.num as f64 / r.denom as f64;
                 meta.exposure_bias = Some(if ev.abs() < 0.01 {
                     "0 EV".into()
@@ -192,7 +185,6 @@ pub fn extract_metadata(path: &Path) -> PhotoMetadata {
                     format!("{ev:+.1} EV")
                 });
             }
-        }
 
         if meta.metering_mode.is_none() {
             meta.metering_mode = get_str(Tag::MeteringMode);

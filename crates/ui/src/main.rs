@@ -106,7 +106,7 @@ fn main() {
             if let Err(err) = open_task.await {
                 eprintln!("LUMAVIEW_WINDOW_OPEN_ERROR: {err:#}");
                 log::error!("Failed to open LumaView window: {err:#}");
-                let _ = cx.update(|cx| cx.quit());
+                cx.update(|cx| cx.quit());
             }
         })
         .detach();

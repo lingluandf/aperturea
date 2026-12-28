@@ -33,6 +33,11 @@ impl ToastState {
         self.expires_at = Some(Instant::now() + duration);
     }
 
+    pub fn dismiss(&mut self) {
+        self.presence.snap(false);
+        self.expires_at = None;
+    }
+
     pub fn tick(&mut self, dt: f32) -> bool {
         if let Some(exp) = self.expires_at
             && Instant::now() >= exp

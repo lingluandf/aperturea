@@ -32,6 +32,18 @@ pub enum SortOrder {
     Desc,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileVersion {
+    pub size_bytes: u64,
+    pub mtime_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PairVersions {
+    raw: FileVersion,
+    jpg: FileVersion,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhotoEntry {
     pub stem: String,
@@ -40,11 +52,32 @@ pub struct PhotoEntry {
     pub other_path: Option<PathBuf>,
     pub primary_ext_label: String,
     pub brand_hint: CameraBrandHint,
+    pair_versions: Option<PairVersions>,
+    // Aggregate values are used for sorting, never as the paired file identity.
     pub size_bytes: u64,
     pub mtime_secs: u64,
 }
 
 impl PhotoEntry {
+    /// Read the scan snapshot instead of hitting the filesystem during rendering.
+    pub fn version_for_layer(&self, layer: ActiveLayer) -> FileVersion {
+        match &self.pair_versions {
+            Some(pair)
+                if matches!(
+                    layer,
+                    ActiveLayer::RawEmbeddedPreview | ActiveLayer::RawTrueSensor
+                ) =>
+            {
+                pair.raw
+            }
+            Some(pair) => pair.jpg,
+            None => FileVersion {
+                size_bytes: self.size_bytes,
+                mtime_secs: self.mtime_secs,
+            },
+        }
+    }
+
     pub fn is_paired(&self) -> bool {
         self.raw_path.is_some() && self.jpg_path.is_some()
     }
@@ -159,6 +192,36 @@ struct ScannedFile {
     mtime_secs: u64,
 }
 
+impl ScannedFile {
+    fn version(&self) -> FileVersion {
+        FileVersion {
+            size_bytes: self.size_bytes,
+            mtime_secs: self.mtime_secs,
+        }
+    }
+
+    fn into_entry(self) -> PhotoEntry {
+        let (raw_path, jpg_path, other_path) = if self.is_raw {
+            (Some(self.path), None, None)
+        } else if self.is_jpg {
+            (None, Some(self.path), None)
+        } else {
+            (None, None, Some(self.path))
+        };
+        PhotoEntry {
+            stem: self.stem,
+            raw_path,
+            jpg_path,
+            other_path,
+            primary_ext_label: self.ext_label,
+            brand_hint: self.brand,
+            pair_versions: None,
+            size_bytes: self.size_bytes,
+            mtime_secs: self.mtime_secs,
+        }
+    }
+}
+
 pub fn scan_directory(
     dir: &Path,
     pairing_enabled: bool,
@@ -230,6 +293,10 @@ pub fn scan_directory(
         for (stem_key, raw_f) in raw_by_stem {
             if let Some(jpg_f) = jpg_by_stem.remove(&stem_key) {
                 out.push(PhotoEntry {
+                    pair_versions: Some(PairVersions {
+                        raw: raw_f.version(),
+                        jpg: jpg_f.version(),
+                    }),
                     stem: jpg_f.stem,
                     raw_path: Some(raw_f.path),
                     jpg_path: Some(jpg_f.path),
@@ -240,57 +307,18 @@ pub fn scan_directory(
                     mtime_secs: jpg_f.mtime_secs.max(raw_f.mtime_secs),
                 });
             } else {
-                out.push(PhotoEntry {
-                    stem: raw_f.stem,
-                    raw_path: Some(raw_f.path),
-                    jpg_path: None,
-                    other_path: None,
-                    primary_ext_label: raw_f.ext_label,
-                    brand_hint: raw_f.brand,
-                    size_bytes: raw_f.size_bytes,
-                    mtime_secs: raw_f.mtime_secs,
-                });
+                out.push(raw_f.into_entry());
             }
         }
-        for (_, jpg_f) in jpg_by_stem {
-            out.push(PhotoEntry {
-                stem: jpg_f.stem,
-                raw_path: None,
-                jpg_path: Some(jpg_f.path),
-                other_path: None,
-                primary_ext_label: jpg_f.ext_label,
-                brand_hint: jpg_f.brand,
-                size_bytes: jpg_f.size_bytes,
-                mtime_secs: jpg_f.mtime_secs,
-            });
-        }
-        for f in others {
-            out.push(PhotoEntry {
-                stem: f.stem,
-                raw_path: if f.is_raw { Some(f.path.clone()) } else { None },
-                jpg_path: if f.is_jpg { Some(f.path.clone()) } else { None },
-                other_path: if !f.is_raw && !f.is_jpg { Some(f.path) } else { None },
-                primary_ext_label: f.ext_label,
-                brand_hint: f.brand,
-                size_bytes: f.size_bytes,
-                mtime_secs: f.mtime_secs,
-            });
-        }
+        out.extend(
+            jpg_by_stem
+                .into_values()
+                .chain(others)
+                .map(ScannedFile::into_entry),
+        );
         out
     } else {
-        files
-            .into_iter()
-            .map(|f| PhotoEntry {
-                stem: f.stem,
-                raw_path: if f.is_raw { Some(f.path.clone()) } else { None },
-                jpg_path: if f.is_jpg { Some(f.path.clone()) } else { None },
-                other_path: if !f.is_raw && !f.is_jpg { Some(f.path) } else { None },
-                primary_ext_label: f.ext_label,
-                brand_hint: f.brand,
-                size_bytes: f.size_bytes,
-                mtime_secs: f.mtime_secs,
-            })
-            .collect()
+        files.into_iter().map(ScannedFile::into_entry).collect()
     };
 
     sort_entries(&mut entries, sort.0, sort.1);
@@ -299,21 +327,19 @@ pub fn scan_directory(
 
 pub fn sort_entries(entries: &mut [PhotoEntry], key: SortKey, order: SortOrder) {
     entries.sort_by(|a, b| {
-        let ord = match key {
-            SortKey::Name => alphanumeric_sort::compare_str(a.display_name(), b.display_name()),
-            SortKey::Modified => a
-                .mtime_secs
-                .cmp(&b.mtime_secs)
-                .then_with(|| alphanumeric_sort::compare_str(a.display_name(), b.display_name())),
-            SortKey::Size => a
-                .size_bytes
-                .cmp(&b.size_bytes)
-                .then_with(|| alphanumeric_sort::compare_str(a.display_name(), b.display_name())),
-            SortKey::Format => a
-                .primary_ext_label
-                .cmp(&b.primary_ext_label)
-                .then_with(|| alphanumeric_sort::compare_str(a.display_name(), b.display_name())),
-        };
+        let ord =
+            match key {
+                SortKey::Name => alphanumeric_sort::compare_str(a.display_name(), b.display_name()),
+                SortKey::Modified => a.mtime_secs.cmp(&b.mtime_secs).then_with(|| {
+                    alphanumeric_sort::compare_str(a.display_name(), b.display_name())
+                }),
+                SortKey::Size => a.size_bytes.cmp(&b.size_bytes).then_with(|| {
+                    alphanumeric_sort::compare_str(a.display_name(), b.display_name())
+                }),
+                SortKey::Format => a.primary_ext_label.cmp(&b.primary_ext_label).then_with(|| {
+                    alphanumeric_sort::compare_str(a.display_name(), b.display_name())
+                }),
+            };
         match order {
             SortOrder::Asc => ord,
             SortOrder::Desc => ord.reverse(),

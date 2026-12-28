@@ -102,8 +102,10 @@ fn test_e2e_multi_brand_camera_album_decode_cache_and_drag_policies() {
     eprintln!("NEF 1080p FastPath decode latency: {nef_ms}ms");
 
     // Verify Standalone RAW -> ExtractEmbeddedJpg drag export produces valid oriented JPG
-    let mut cfg = AppConfig::default();
-    cfg.standalone_raw_drag_policy = StandaloneRawDragPolicy::ExtractEmbeddedJpg;
+    let mut cfg = AppConfig {
+        standalone_raw_drag_policy: StandaloneRawDragPolicy::ExtractEmbeddedJpg,
+        ..Default::default()
+    };
     let drag_target = resolve_drag_targets(nef_entry, ActiveLayer::RawEmbeddedPreview, &cfg);
     match drag_target {
         ResolvedDragTarget::ExtractEmbeddedJpgFromRaw(raw_p) => {
@@ -122,7 +124,7 @@ fn test_e2e_multi_brand_camera_album_decode_cache_and_drag_policies() {
         ResolvedDragTarget::PhysicalFiles(vec![album.join("DSC00101.ARW")])
     );
 
-    // Run CacheEngine prefetch + verify L2 cache hit < 2ms on arrow-key advance
+    // Run CacheEngine prefetch + verify L2 cache hit < 5ms on arrow-key advance
     let engine = CacheEngine::new(
         tmp.path().join("e2e_cache.redb"),
         512 * 1024 * 1024,
@@ -133,10 +135,11 @@ fn test_e2e_multi_brand_camera_album_decode_cache_and_drag_policies() {
     engine.update_navigation(0, 1, &entries, 1, 2048, false);
     // Allow background directional prefetch to warm neighbors (+1..+5)
     let wait_start = Instant::now();
+    let version = entries[1].version_for_layer(entries[1].default_layer());
     let key_next = CacheKey::new(
         entries[1].primary_path().to_path_buf(),
-        entries[1].mtime_secs,
-        entries[1].size_bytes,
+        version.mtime_secs,
+        version.size_bytes,
         ResolutionTier::DisplayProxy(2048),
         false,
     );
@@ -154,20 +157,25 @@ fn test_e2e_multi_brand_camera_album_decode_cache_and_drag_policies() {
     assert!(hit_us < 5000, "L2 cache hit took {hit_us}us, expected <5ms");
     eprintln!("Directional prefetch L2 cache hit latency: {hit_us}us");
 
-    // Simulate rapid 14-step arrow key flip through entire album
-    for idx in 0..entries.len() {
-        engine.update_navigation(idx, 1, &entries, (idx + 10) as u64, 2048, false);
+    // Revisit the same keys so queued, running and cached requests all race with navigation.
+    let steps = 50;
+    for step in 0..steps {
+        engine.update_navigation(step % entries.len(), 1, &entries, (step + 10) as u64, 2048, false);
     }
-    let last_gen = (entries.len() - 1 + 10) as u64;
+    let last_gen = (steps - 1 + 10) as u64;
+    let last_index = (steps - 1) % entries.len();
     let mut got_final = false;
     let t_wait = Instant::now();
     while t_wait.elapsed() < Duration::from_secs(5) {
         for ev in engine.poll_ready_events() {
-            if let CacheEvent::DisplayReady { index, generation, .. } = ev
-                && index == entries.len() - 1
-                && generation == last_gen
-            {
-                got_final = true;
+            match ev {
+                CacheEvent::DisplayReady { index, generation, path, .. } => {
+                    assert_eq!((index, generation), (last_index, last_gen));
+                    assert_eq!(path, entries[last_index].primary_path());
+                    got_final = true;
+                }
+                CacheEvent::DecodeFailed { error, .. } => panic!("unexpected failure: {error}"),
+                _ => {}
             }
         }
         if got_final {

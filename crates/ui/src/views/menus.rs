@@ -8,7 +8,7 @@ use lumaview_core::scanner::{ActiveLayer, SortKey, SortOrder};
 use lumaview_platform_win::display::reveal_in_explorer;
 
 use crate::app::{ActiveMenu, ActiveSubmenu, LumaViewApp};
-use crate::components::button::{menu_divider, menu_item_row};
+use crate::components::button::{menu_divider, menu_item_row, menu_item_row_danger};
 use crate::interaction::compute_submenu_layout;
 use crate::theme::{ThemePalette, with_alpha};
 
@@ -19,34 +19,53 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.menu_presence.progress();
-        let offset_y = (1.0 - p) * -6.0;
+        let menu_w: f32 = match self.active_menu {
+            ActiveMenu::EditPopover => 252.0,
+            ActiveMenu::MoreMenu => 286.0,
+            ActiveMenu::OpenWithMenu => 256.0,
+            ActiveMenu::SmartToolsPopover => 336.0,
+            ActiveMenu::ZoomMenu => 224.0,
+            ActiveMenu::ContextMenu => 276.0,
+            ActiveMenu::None => 240.0,
+        };
+        let submenu_w: f32 = 254.0;
+        let is_bottom_anchored = matches!(
+            self.active_menu,
+            ActiveMenu::SmartToolsPopover | ActiveMenu::ZoomMenu
+        );
+        let offset_y = if is_bottom_anchored {
+            (1.0 - p) * 6.0
+        } else {
+            (1.0 - p) * -6.0
+        };
 
+        let vp_w = self.viewport_size.0;
         let (raw_x, anchor_y) = match self.active_menu {
             ActiveMenu::EditPopover => (10.0, 50.0),
             ActiveMenu::MoreMenu => (230.0, 50.0),
-            ActiveMenu::OpenWithMenu => ((self.canvas_size.0 - 250.0).max(16.0), 50.0),
-            ActiveMenu::SmartToolsPopover => (
-                (self.canvas_size.0 * 0.5 - 118.0).max(16.0),
-                (self.canvas_size.1 - 210.0).max(56.0),
-            ),
-            ActiveMenu::ZoomMenu => (
-                (self.canvas_size.0 - 310.0).max(16.0),
-                (self.canvas_size.1 - 210.0).max(56.0),
-            ),
+            // Right-align cleanly underneath [打开方式 ⌄] (left of 144px window caption controls)
+            ActiveMenu::OpenWithMenu => ((vp_w - 144.0 - menu_w).max(12.0), 50.0),
+            // Centered directly above bottom-center (i) + [focus] buttons
+            ActiveMenu::SmartToolsPopover => (((vp_w - menu_w) * 0.5).max(12.0), 0.0),
+            // Aligned directly above bottom-right [xx% ⌄] zoom dropdown pill
+            ActiveMenu::ZoomMenu => ((vp_w - 248.0 - menu_w).max(12.0), 0.0),
             ActiveMenu::ContextMenu => (
                 self.context_menu_pos.0,
-                self.context_menu_pos.1.min((self.canvas_size.1 - 240.0).max(52.0)),
+                self.context_menu_pos
+                    .1
+                    .clamp(52.0, (self.viewport_size.1 - 280.0).max(52.0)),
             ),
             ActiveMenu::None => (0.0, 0.0),
         };
-        let (anchor_x, flip_left) = compute_submenu_layout(raw_x, 236.0, 236.0, self.canvas_size.0);
+        let (anchor_x, flip_left) = compute_submenu_layout(raw_x, menu_w, submenu_w, vp_w);
 
         let mut primary = div()
             .id("active-menu-panel")
-            .w(px(236.0))
+            .w(px(menu_w))
             .p(px(5.0))
             .rounded(px(10.0))
-            .bg(with_alpha(palette.surface, 0.97 * p))
+            .overflow_hidden()
+            .bg(with_alpha(palette.surface, 0.98 * p))
             .border_1()
             .border_color(with_alpha(palette.border, p))
             .shadow_lg()
@@ -200,7 +219,7 @@ impl LumaViewApp {
                     )
                     .child(menu_divider(palette))
                     .child(
-                        menu_item_row("more-settings", "偏好设置 & 默认打开方式...", Some("Ctrl+,"), false, false, palette)
+                        menu_item_row("more-settings", "偏好设置与默认打开方式...", Some("Ctrl+,"), false, false, palette)
                             .on_hover(cx.listener(|this, hovered, _, cx| {
                                 if *hovered {
                                     this.maybe_close_submenu_on_non_sub_hover(cx);
@@ -385,7 +404,7 @@ impl LumaViewApp {
                     )
                     .child(menu_divider(palette))
                     .child(
-                        menu_item_row("ctx-delete", "移入回收站", Some("Del"), false, false, palette)
+                        menu_item_row_danger("ctx-delete", "移入回收站", Some("Del"), palette)
                             .on_hover(cx.listener(|this, hovered, _, cx| {
                                 if *hovered {
                                     this.maybe_close_submenu_on_non_sub_hover(cx);
@@ -411,11 +430,12 @@ impl LumaViewApp {
             };
             let mut sub = div()
                 .id("active-submenu-panel")
-                .w(px(236.0))
-                .when(flip_left, |el| el.mr(px(6.0 + slide_x)))
-                .when(!flip_left, |el| el.ml(px(6.0 + slide_x)))
+                .w(px(submenu_w))
+                .when(flip_left, |el| el.mr(px(4.0 + slide_x)))
+                .when(!flip_left, |el| el.ml(px(4.0 + slide_x)))
                 .p(px(5.0))
                 .rounded(px(10.0))
+                .overflow_hidden()
                 .bg(with_alpha(palette.surface, 0.98 * sp))
                 .border_1()
                 .border_color(with_alpha(palette.border, sp))
@@ -649,7 +669,7 @@ impl LumaViewApp {
         };
 
         let container_left = if flip_left && has_submenu {
-            (anchor_x - 242.0).max(8.0)
+            (anchor_x - submenu_w - 4.0).max(8.0)
         } else {
             anchor_x
         };
@@ -667,7 +687,8 @@ impl LumaViewApp {
                 div()
                     .absolute()
                     .left(px(container_left))
-                    .top(px(anchor_y + offset_y))
+                    .when(is_bottom_anchored, |el| el.bottom(px(52.0 - offset_y)))
+                    .when(!is_bottom_anchored, |el| el.top(px(anchor_y + offset_y)))
                     .flex()
                     .when(flip_left && has_submenu, |el| el.flex_row_reverse())
                     .items_start()

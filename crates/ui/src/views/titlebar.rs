@@ -16,9 +16,9 @@ impl LumaViewApp {
     ) -> impl IntoElement {
         let has_photo = self.active_entry().is_some();
         let entry = self.active_entry().cloned();
-        let title_text = entry
-            .as_ref()
-            .map(|e| e.display_name().to_owned())
+        let title_text = self
+            .active_layer_display_info()
+            .map(|(name, _, _)| name)
             .unwrap_or_else(|| "LumaView — 拖入图片或按 Ctrl+O 打开".to_owned());
         let badge_text = entry.as_ref().map(|e| e.badge_label());
         let brand_dot = self.active_brand_dot();
@@ -38,17 +38,20 @@ impl LumaViewApp {
                     self.active_menu == ActiveMenu::EditPopover && self.menu_presence.is_open(),
                     palette,
                 )
+                .when(!has_photo, |el| el.opacity(0.45))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_menu(ActiveMenu::EditPopover, cx);
+                    if this.active_entry().is_some() {
+                        this.open_menu(ActiveMenu::EditPopover, cx);
+                    }
                 })),
             )
             // Rotate 90° CW
             .child(
-                icon_button("btn-rotate-cw", icons::ICON_ROTATE_CW, false, palette).on_click(
-                    cx.listener(|this, _, _, cx| {
+                icon_button("btn-rotate-cw", icons::ICON_ROTATE_CW, false, palette)
+                    .when(!has_photo, |el| el.opacity(0.45))
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.apply_transform_action(|t| t.rotate_cw(), "rotate", cx);
-                    }),
-                ),
+                    })),
             )
             // Mirror Horizontal
             .child(
@@ -58,6 +61,7 @@ impl LumaViewApp {
                     self.state.transform.flip_h,
                     palette,
                 )
+                .when(!has_photo, |el| el.opacity(0.45))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.apply_transform_action(|t| t.toggle_flip_h(), "flip_h", cx);
                 })),
@@ -70,21 +74,23 @@ impl LumaViewApp {
                     self.state.transform.flip_v,
                     palette,
                 )
+                .when(!has_photo, |el| el.opacity(0.45))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.apply_transform_action(|t| t.toggle_flip_v(), "flip_v", cx);
                 })),
             )
             // Delete to Recycle Bin
             .child(
-                icon_button("btn-trash", icons::ICON_TRASH, false, palette).on_click(
-                    cx.listener(|this, _, _, cx| {
+                icon_button("btn-trash", icons::ICON_TRASH, false, palette)
+                    .when(!has_photo, |el| el.opacity(0.45))
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.delete_current_to_trash(cx);
-                    }),
-                ),
+                    })),
             )
             // Quick Drag-Out Copy Handle (armed with >=8px drag threshold; click shows helpful hint)
             .child(
                 icon_button("btn-drag-copy", icons::ICON_DRAG_COPY, false, palette)
+                    .when(!has_photo, |el| el.opacity(0.45))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, _window, _cx| {
@@ -258,6 +264,9 @@ impl LumaViewApp {
             .items_center()
             .justify_between()
             .bg(palette.chrome_bg)
+            .when(!palette.is_dark, |el| {
+                el.border_b_1().border_color(palette.border_subtle)
+            })
             .child(left_cluster)
             .child(
                 div()

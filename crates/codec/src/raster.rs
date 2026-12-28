@@ -26,41 +26,30 @@ pub fn decode_display_frame(
     monitor_icc: Option<&[u8]>,
     mode: DecodeMode,
 ) -> Result<DecodedFrame, CodecError> {
-    let info = classify_path(path)
-        .ok_or_else(|| CodecError::DecodeFailed("不支持的文件格式".into()))?;
+    let info =
+        classify_path(path).ok_or_else(|| CodecError::DecodeFailed("不支持的文件格式".into()))?;
 
-    let mut frame = match info.kind {
-        FormatKind::CameraRaw => decode_raw_with_mode(path, max_edge, monitor_icc, mode)?,
-        FormatKind::ModernHeif => {
-            let f = decode_heif_wic(path)?;
-            resize_bgra_frame(f, max_edge)?
-        }
-        FormatKind::ModernVector => decode_svg(path, max_edge)?,
+    match info.kind {
+        FormatKind::CameraRaw => decode_raw_with_mode(path, max_edge, monitor_icc, mode),
+        FormatKind::ModernHeif => resize_bgra_frame(decode_heif_wic(path)?, max_edge),
+        FormatKind::ModernVector => resize_bgra_frame(decode_svg(path, max_edge)?, max_edge),
         FormatKind::StandardRaster => {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if is_jpeg_extension(ext) {
                 let bytes = fs::read(path)?;
-                let inner_ori = read_jpeg_exif_orientation(&bytes);
-                let mut f = decode_jpeg_bytes_bgra(
-                    &bytes,
-                    max_edge,
-                    monitor_icc,
-                    DecodeSource::Raster,
-                )?;
-                f = apply_orientation_to_frame(f, inner_ori);
-                f
+                let frame =
+                    decode_jpeg_bytes_bgra(&bytes, max_edge, monitor_icc, DecodeSource::Raster)?;
+                Ok(apply_orientation_to_frame(
+                    frame,
+                    read_jpeg_exif_orientation(&bytes),
+                ))
             } else if ext.eq_ignore_ascii_case("jxl") {
-                decode_jxl(path, max_edge)?
+                decode_jxl(path, max_edge)
             } else {
-                decode_generic_raster(path, max_edge)?
+                decode_generic_raster(path, max_edge)
             }
         }
-    };
-
-    if max_edge > 0 {
-        frame = resize_bgra_frame(frame, max_edge)?;
     }
-    Ok(frame)
 }
 
 pub fn decode_thumbnail(path: &Path, max_edge: u32) -> Result<DecodedFrame, CodecError> {
@@ -73,60 +62,58 @@ fn decode_raw_with_mode(
     monitor_icc: Option<&[u8]>,
     mode: DecodeMode,
 ) -> Result<DecodedFrame, CodecError> {
-    match mode {
+    let limit = (max_edge > 0).then_some(max_edge);
+    let (extracted, source) = match mode {
         DecodeMode::FastPreview => match extract_embedded_preview(path) {
-            Ok(extracted) => {
-                let mut frame = decode_jpeg_bytes_bgra(
-                    &extracted.jpeg_bytes,
-                    max_edge,
-                    monitor_icc,
-                    DecodeSource::RawEmbeddedJpg,
-                )?;
-                let ori = if extracted.exif_in_jpeg {
-                    read_jpeg_exif_orientation(&extracted.jpeg_bytes)
-                } else {
-                    extracted.orientation
-                };
-                frame = apply_orientation_to_frame(frame, ori);
-                Ok(frame)
-            }
-            Err(_) => {
-                // No valid embedded preview: transparently decode True RAW
-                decode_true_raw(path, if max_edge > 0 { Some(max_edge) } else { None })
-            }
+            Ok(extracted) => (extracted, DecodeSource::RawEmbeddedJpg),
+            Err(_) => return decode_true_raw(path, limit),
         },
-        DecodeMode::TrueRaw => match decode_true_raw(path, if max_edge > 0 { Some(max_edge) } else { None }) {
-            Ok(frame) => Ok(frame),
-            Err(CodecError::UnsupportedRawSensor(_)) => {
-                // Graceful fallback to embedded preview tagged with PreviewOnly badge
-                let extracted = extract_embedded_preview(path)?;
-                let mut frame = decode_jpeg_bytes_bgra(
-                    &extracted.jpeg_bytes,
-                    max_edge,
-                    monitor_icc,
-                    DecodeSource::RawPreviewOnlyFallback,
-                )?;
-                let ori = if extracted.exif_in_jpeg {
-                    read_jpeg_exif_orientation(&extracted.jpeg_bytes)
-                } else {
-                    extracted.orientation
-                };
-                frame = apply_orientation_to_frame(frame, ori);
-                Ok(frame)
-            }
-            Err(e) => Err(e),
+        DecodeMode::TrueRaw => match decode_true_raw(path, limit) {
+            Err(CodecError::UnsupportedRawSensor(_)) => (
+                extract_embedded_preview(path)?,
+                DecodeSource::RawPreviewOnlyFallback,
+            ),
+            result => return result,
         },
-    }
+    };
+    let orientation = if extracted.exif_in_jpeg {
+        read_jpeg_exif_orientation(&extracted.jpeg_bytes)
+    } else {
+        extracted.orientation
+    };
+    let frame = decode_jpeg(
+        &extracted.jpeg_bytes,
+        max_edge,
+        monitor_icc,
+        source,
+        Some(extracted.jpeg_dims),
+    )?;
+    Ok(apply_orientation_to_frame(frame, orientation))
 }
 
+/// Decode pixels as stored. Disk thumbnails are already upright and need no EXIF transform.
 pub fn decode_jpeg_bytes_bgra(
     bytes: &[u8],
     max_edge: u32,
     monitor_icc: Option<&[u8]>,
     source: DecodeSource,
 ) -> Result<DecodedFrame, CodecError> {
-    let orig_dims = parse_jpeg_dimensions(bytes);
+    decode_jpeg(
+        bytes,
+        max_edge,
+        monitor_icc,
+        source,
+        parse_jpeg_dimensions(bytes),
+    )
+}
 
+fn decode_jpeg(
+    bytes: &[u8],
+    max_edge: u32,
+    monitor_icc: Option<&[u8]>,
+    source: DecodeSource,
+    orig_dims: Option<(u32, u32)>,
+) -> Result<DecodedFrame, CodecError> {
     // Reduced-IDCT path for ultra-high-res (>50MP) JPEGs when decoding a display proxy:
     // avoids allocating a 200-400MB full-resolution buffer before downscaling.
     let use_reduced_idct = max_edge > 0
@@ -145,7 +132,12 @@ pub fn decode_jpeg_bytes_bgra(
             .info()
             .ok_or_else(|| CodecError::DecodeFailed("jpeg-decoder 缺少头信息".into()))?;
         let bgra = convert_jpeg_decoder_to_bgra(&raw, info.pixel_format);
-        (bgra, info.width as u32, info.height as u32, jd.icc_profile())
+        (
+            bgra,
+            info.width as u32,
+            info.height as u32,
+            jd.icc_profile(),
+        )
     } else {
         let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
         let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
@@ -168,7 +160,12 @@ pub fn decode_jpeg_bytes_bgra(
                     .info()
                     .ok_or_else(|| CodecError::DecodeFailed("jpeg-decoder 缺少头信息".into()))?;
                 let bgra = convert_jpeg_decoder_to_bgra(&raw, info.pixel_format);
-                (bgra, info.width as u32, info.height as u32, jd.icc_profile())
+                (
+                    bgra,
+                    info.width as u32,
+                    info.height as u32,
+                    jd.icc_profile(),
+                )
             }
         }
     };
@@ -187,21 +184,14 @@ pub fn decode_jpeg_bytes_bgra(
         color_space,
     };
 
-    if max_edge > 0 {
-        resize_bgra_frame(frame, max_edge)
-    } else {
-        Ok(frame)
-    }
+    resize_bgra_frame(frame, max_edge)
 }
 
-fn convert_jpeg_decoder_to_bgra(
-    raw: &[u8],
-    fmt: jpeg_decoder::PixelFormat,
-) -> Vec<u8> {
+fn convert_jpeg_decoder_to_bgra(raw: &[u8], fmt: jpeg_decoder::PixelFormat) -> Vec<u8> {
     match fmt {
         jpeg_decoder::PixelFormat::RGB24 => {
             let mut out = Vec::with_capacity((raw.len() / 3) * 4);
-            for c in raw.chunks_exact(3) {
+            for c in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(&[c[2], c[1], c[0], 255]);
             }
             out
@@ -215,7 +205,7 @@ fn convert_jpeg_decoder_to_bgra(
         }
         jpeg_decoder::PixelFormat::CMYK32 => {
             let mut out = Vec::with_capacity(raw.len());
-            for c in raw.chunks_exact(4) {
+            for c in raw.as_chunks::<4>().0 {
                 let (cv, mv, yv, kv) = (c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32);
                 let r = (cv * kv / 255) as u8;
                 let g = (mv * kv / 255) as u8;
@@ -226,7 +216,7 @@ fn convert_jpeg_decoder_to_bgra(
         }
         jpeg_decoder::PixelFormat::L16 => {
             let mut out = Vec::with_capacity((raw.len() / 2) * 4);
-            for c in raw.chunks_exact(2) {
+            for c in raw.as_chunks::<2>().0 {
                 out.extend_from_slice(&[c[0], c[0], c[0], 255]);
             }
             out
@@ -276,17 +266,17 @@ fn apply_icc_transform_bgra(
         TransformOptions::default(),
     ) {
         // Temporarily swap B<->R in-place, run SIMD moxcms RGBA transform, swap back to BGRA
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         let mut dst = vec![0u8; bgra.len()];
         if xform.transform(bgra, &mut dst).is_ok() {
-            for px in dst.chunks_exact_mut(4) {
+            for px in dst.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             bgra.copy_from_slice(&dst);
         } else {
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
         }
@@ -356,7 +346,7 @@ fn decode_svg(path: &Path, max_edge: u32) -> Result<DecodedFrame, CodecError> {
         &mut pixmap.as_mut(),
     );
     let mut bgra = pixmap.take();
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     Ok(DecodedFrame {
@@ -373,10 +363,10 @@ fn decode_svg(path: &Path, max_edge: u32) -> Result<DecodedFrame, CodecError> {
 fn decode_generic_raster(path: &Path, max_edge: u32) -> Result<DecodedFrame, CodecError> {
     let ori = read_file_exif_orientation(path);
     let dyn_img = image::open(path).map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
-    let rgba = dyn_img.to_rgba8();
+    let rgba = dyn_img.into_rgba8();
     let (w, h) = rgba.dimensions();
     let mut bgra = rgba.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let frame = DecodedFrame {
@@ -388,8 +378,8 @@ fn decode_generic_raster(path: &Path, max_edge: u32) -> Result<DecodedFrame, Cod
         source: DecodeSource::Raster,
         color_space: ColorSpaceInfo::Srgb,
     };
-    let oriented = apply_orientation_to_frame(frame, ori);
-    resize_bgra_frame(oriented, max_edge)
+    let frame = resize_bgra_frame(frame, max_edge)?;
+    Ok(apply_orientation_to_frame(frame, ori))
 }
 
 fn read_file_exif_orientation(path: &Path) -> ContainerOrientation {
@@ -397,32 +387,29 @@ fn read_file_exif_orientation(path: &Path) -> ContainerOrientation {
         return ContainerOrientation::Normal;
     };
     let mut reader = std::io::BufReader::new(file);
-    let Ok(exif_data) = exif::Reader::new().read_from_container(&mut reader) else {
-        return ContainerOrientation::Normal;
-    };
-    exif_data
-        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
-        .and_then(|f| f.value.get_uint(0))
-        .map(|v| ContainerOrientation::from_exif(v as u16))
-        .unwrap_or(ContainerOrientation::Normal)
+    exif_orientation_tag(&mut reader).unwrap_or_default()
 }
 
 pub fn read_jpeg_exif_orientation(bytes: &[u8]) -> ContainerOrientation {
-    let mut cursor = Cursor::new(bytes);
-    let Ok(exif_data) = exif::Reader::new().read_from_container(&mut cursor) else {
-        return ContainerOrientation::Normal;
-    };
+    jpeg_orientation_tag(bytes).unwrap_or_default()
+}
+
+pub(crate) fn jpeg_orientation_tag(bytes: &[u8]) -> Option<ContainerOrientation> {
+    exif_orientation_tag(&mut Cursor::new(bytes))
+}
+
+fn exif_orientation_tag(
+    reader: &mut (impl std::io::BufRead + std::io::Seek),
+) -> Option<ContainerOrientation> {
+    let exif_data = exif::Reader::new().read_from_container(reader).ok()?;
     exif_data
         .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
         .and_then(|f| f.value.get_uint(0))
+        .filter(|v| (1..=8).contains(v))
         .map(|v| ContainerOrientation::from_exif(v as u16))
-        .unwrap_or(ContainerOrientation::Normal)
 }
 
-pub fn apply_orientation_to_frame(
-    frame: DecodedFrame,
-    ori: ContainerOrientation,
-) -> DecodedFrame {
+pub fn apply_orientation_to_frame(frame: DecodedFrame, ori: ContainerOrientation) -> DecodedFrame {
     let tr = ori.to_transform();
     if tr.is_identity() {
         return frame;
@@ -443,8 +430,13 @@ pub fn resize_bgra_frame(frame: DecodedFrame, max_edge: u32) -> Result<DecodedFr
     let dst_w = ((frame.width as f64 * scale).round() as u32).max(1);
     let dst_h = ((frame.height as f64 * scale).round() as u32).max(1);
 
-    let src_img = ImageRef::new(frame.width, frame.height, &frame.bgra_pixels, PixelType::U8x4)
-        .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+    let src_img = ImageRef::new(
+        frame.width,
+        frame.height,
+        &frame.bgra_pixels,
+        PixelType::U8x4,
+    )
+    .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
     let mut resizer = Resizer::new();
     let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));

@@ -50,8 +50,10 @@ fn test_disk_cache_redb_persists_thumbnail_and_metadata_with_blake3_invalidation
     let db_path = tmp.path().join("cache.redb");
     let photo_path = tmp.path().join("富士样张.RAF");
 
-    let mut meta = PhotoMetadata::default();
-    meta.camera_model = Some("X-T5".into());
+    let meta = PhotoMetadata {
+        camera_model: Some("X-T5".into()),
+        ..Default::default()
+    };
     let hist = HistogramData::default();
     let thumb_bytes = vec![0xFF, 0xD8, 0xFF, 0xD9];
 
@@ -111,11 +113,10 @@ fn test_rapid_60hz_generation_cancellation_and_vram_eviction_bounds() {
     let mut got_latest = false;
     while start.elapsed() < Duration::from_secs(5) {
         for ev in engine.poll_ready_events() {
-            if let lumaview_cache::CacheEvent::DisplayReady { index, generation, .. } = ev {
-                if index == entries.len() - 1 && generation == last_gen {
+            if let lumaview_cache::CacheEvent::DisplayReady { index, generation, .. } = ev
+                && index == entries.len() - 1 && generation == last_gen {
                     got_latest = true;
                 }
-            }
         }
         if got_latest {
             break;
@@ -167,11 +168,10 @@ fn test_request_layer_updates_generation_and_delivers_uncached_layer() {
     let mut delivered_gen2 = false;
     while start.elapsed() < Duration::from_secs(3) {
         for ev in engine.poll_ready_events() {
-            if let lumaview_cache::CacheEvent::DisplayReady { generation, path, .. } = ev {
-                if generation == 2 && path == alt_path {
+            if let lumaview_cache::CacheEvent::DisplayReady { generation, path, .. } = ev
+                && generation == 2 && path == alt_path {
                     delivered_gen2 = true;
                 }
-            }
         }
         if delivered_gen2 {
             break;

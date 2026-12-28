@@ -12,7 +12,8 @@ use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 const CACHE_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("lumaview_entries_v1");
-const LRU_ORDER_TABLE: TableDefinition<u64, &[u8; 32]> = TableDefinition::new("lumaview_lru_seq_v1");
+const LRU_ORDER_TABLE: TableDefinition<u64, &[u8; 32]> =
+    TableDefinition::new("lumaview_lru_seq_v1");
 const KEY_SEQ_TABLE: TableDefinition<&[u8; 32], u64> = TableDefinition::new("lumaview_key_seq_v1");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -24,25 +25,30 @@ pub struct DiskCachedRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct DiskMetaPayload {
-    metadata: PhotoMetadata,
-    histogram: HistogramData,
+struct DiskMetaPayload<M = PhotoMetadata, H = HistogramData> {
+    metadata: M,
+    histogram: H,
     sharpness: f32,
 }
 
 const BIN_MAGIC: &[u8; 4] = b"LV02";
 
-fn encode_disk_record(rec: &DiskCachedRecord) -> Result<Vec<u8>, String> {
+fn encode_disk_record(
+    thumb_jpeg: &[u8],
+    metadata: &PhotoMetadata,
+    histogram: &HistogramData,
+    sharpness: f32,
+) -> Result<Vec<u8>, String> {
     let meta_json = serde_json::to_vec(&DiskMetaPayload {
-        metadata: rec.metadata.clone(),
-        histogram: rec.histogram.clone(),
-        sharpness: rec.sharpness,
+        metadata,
+        histogram,
+        sharpness,
     })
     .map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(8 + rec.thumb_jpeg.len() + meta_json.len());
+    let mut out = Vec::with_capacity(8 + thumb_jpeg.len() + meta_json.len());
     out.extend_from_slice(BIN_MAGIC);
-    out.extend_from_slice(&(rec.thumb_jpeg.len() as u32).to_le_bytes());
-    out.extend_from_slice(&rec.thumb_jpeg);
+    out.extend_from_slice(&(thumb_jpeg.len() as u32).to_le_bytes());
+    out.extend_from_slice(thumb_jpeg);
     out.extend_from_slice(&meta_json);
     Ok(out)
 }
@@ -69,6 +75,7 @@ fn decode_disk_record(bytes: &[u8]) -> Result<DiskCachedRecord, String> {
 pub struct DiskCache {
     db: Mutex<Database>,
     next_seq: AtomicU64,
+    epoch: AtomicU64,
     max_bytes: u64,
 }
 
@@ -82,7 +89,9 @@ impl DiskCache {
         {
             let write_txn = db.begin_write().map_err(|e| e.to_string())?;
             {
-                let _ = write_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
+                let _ = write_txn
+                    .open_table(CACHE_TABLE)
+                    .map_err(|e| e.to_string())?;
                 let lru = write_txn
                     .open_table(LRU_ORDER_TABLE)
                     .map_err(|e| e.to_string())?;
@@ -98,12 +107,15 @@ impl DiskCache {
         Ok(Self {
             db: Mutex::new(db),
             next_seq: AtomicU64::new(init_seq),
+            epoch: AtomicU64::new(0),
             max_bytes: max_bytes.max(16 * 1024 * 1024),
         })
     }
 
     pub fn fingerprint(path: &Path, size_bytes: u64, mtime_secs: u64) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
+        // Invalidate older thumbnails that may carry the pre-normalization orientation.
+        hasher.update(b"upright-v2");
         hasher.update(path.to_string_lossy().as_bytes());
         hasher.update(&size_bytes.to_le_bytes());
         hasher.update(&mtime_secs.to_le_bytes());
@@ -120,7 +132,9 @@ impl DiskCache {
         let db = self.db.lock();
         let rec = {
             let read_txn = db.begin_read().map_err(|e| e.to_string())?;
-            let table = read_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
+            let table = read_txn
+                .open_table(CACHE_TABLE)
+                .map_err(|e| e.to_string())?;
             let Some(guard) = table.get(&key).map_err(|e| e.to_string())? else {
                 return Ok(None);
             };
@@ -130,7 +144,7 @@ impl DiskCache {
         // Touch recency in LRU index so hot entries survive eviction
         let new_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(write_txn) = db.begin_write() {
-            let ok = (|| -> Result<(), redb::Error> {
+            let ok = (|| -> Result<(), Box<dyn std::error::Error>> {
                 let mut lru = write_txn.open_table(LRU_ORDER_TABLE)?;
                 let mut key_seq = write_txn.open_table(KEY_SEQ_TABLE)?;
                 let old_seq = key_seq.get(&key)?.map(|g| g.value());
@@ -159,20 +173,48 @@ impl DiskCache {
         histogram: &HistogramData,
         sharpness: f32,
     ) -> Result<(), String> {
-        let key = Self::fingerprint(path, size_bytes, mtime_secs);
-        let record = DiskCachedRecord {
-            thumb_jpeg: thumb_jpeg.to_vec(),
-            metadata: metadata.clone(),
-            histogram: histogram.clone(),
+        self.put_if_current(
+            self.epoch(),
+            path,
+            size_bytes,
+            mtime_secs,
+            thumb_jpeg,
+            metadata,
+            histogram,
             sharpness,
-        };
-        let payload = encode_disk_record(&record)?;
-        let new_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        )
+    }
 
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn put_if_current(
+        &self,
+        epoch: u64,
+        path: &Path,
+        size_bytes: u64,
+        mtime_secs: u64,
+        thumb_jpeg: &[u8],
+        metadata: &PhotoMetadata,
+        histogram: &HistogramData,
+        sharpness: f32,
+    ) -> Result<(), String> {
+        let key = Self::fingerprint(path, size_bytes, mtime_secs);
+        let payload = encode_disk_record(thumb_jpeg, metadata, histogram, sharpness)?;
         let db = self.db.lock();
+        // The same mutex serializes clearing and committing. A queued decode
+        // may still satisfy the visible filmstrip but cannot undo a disk clear.
+        if self.epoch() != epoch {
+            return Ok(());
+        }
+        let new_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let write_txn = db.begin_write().map_err(|e| e.to_string())?;
         {
-            let mut table = write_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
+            let mut table = write_txn
+                .open_table(CACHE_TABLE)
+                .map_err(|e| e.to_string())?;
             let mut lru = write_txn
                 .open_table(LRU_ORDER_TABLE)
                 .map_err(|e| e.to_string())?;
@@ -223,8 +265,12 @@ impl DiskCache {
 
     pub fn entry_count(&self) -> u64 {
         let db = self.db.lock();
-        let Ok(read_txn) = db.begin_read() else { return 0 };
-        let Ok(table) = read_txn.open_table(CACHE_TABLE) else { return 0 };
+        let Ok(read_txn) = db.begin_read() else {
+            return 0;
+        };
+        let Ok(table) = read_txn.open_table(CACHE_TABLE) else {
+            return 0;
+        };
         table.len().unwrap_or(0)
     }
 
@@ -232,7 +278,9 @@ impl DiskCache {
         let mut db = self.db.lock();
         let write_txn = db.begin_write().map_err(|e| e.to_string())?;
         {
-            let mut table = write_txn.open_table(CACHE_TABLE).map_err(|e| e.to_string())?;
+            let mut table = write_txn
+                .open_table(CACHE_TABLE)
+                .map_err(|e| e.to_string())?;
             let mut lru = write_txn
                 .open_table(LRU_ORDER_TABLE)
                 .map_err(|e| e.to_string())?;
@@ -261,6 +309,7 @@ impl DiskCache {
             }
         }
         write_txn.commit().map_err(|e| e.to_string())?;
+        self.epoch.fetch_add(1, Ordering::Release);
         let _ = db.compact();
         Ok(())
     }

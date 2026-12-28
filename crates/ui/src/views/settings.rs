@@ -9,7 +9,8 @@ use lumaview_core::config::{
 use lumaview_core::formats::all_supported_extensions;
 
 use crate::app::{AssocPreset, LumaViewApp};
-use crate::components::button::pill_button;
+use crate::components::button::{icon_button, pill_button, primary_button, tab_button};
+use crate::icons;
 use crate::theme::{ThemePalette, with_alpha};
 
 impl LumaViewApp {
@@ -64,7 +65,8 @@ impl LumaViewApp {
                                         pill_button(
                                             "set-drag-p-jpg",
                                             "复制 JPG 成品",
-                                            None,
+                                            (self.config.paired_drag_policy == PairedDragPolicy::PreferJpg)
+                                                .then_some(icons::ICON_CHECK),
                                             None,
                                             self.config.paired_drag_policy == PairedDragPolicy::PreferJpg,
                                             palette,
@@ -79,7 +81,8 @@ impl LumaViewApp {
                                         pill_button(
                                             "set-drag-p-raw",
                                             "复制 RAW 原片",
-                                            None,
+                                            (self.config.paired_drag_policy == PairedDragPolicy::PreferRaw)
+                                                .then_some(icons::ICON_CHECK),
                                             None,
                                             self.config.paired_drag_policy == PairedDragPolicy::PreferRaw,
                                             palette,
@@ -94,7 +97,8 @@ impl LumaViewApp {
                                         pill_button(
                                             "set-drag-p-follow",
                                             "跟随当前预览层",
-                                            None,
+                                            (self.config.paired_drag_policy == PairedDragPolicy::FollowActiveLayer)
+                                                .then_some(icons::ICON_CHECK),
                                             None,
                                             self.config.paired_drag_policy
                                                 == PairedDragPolicy::FollowActiveLayer,
@@ -111,7 +115,8 @@ impl LumaViewApp {
                                         pill_button(
                                             "set-drag-p-both",
                                             "同时复制 RAW + JPG 双文件",
-                                            None,
+                                            (self.config.paired_drag_policy == PairedDragPolicy::BothFiles)
+                                                .then_some(icons::ICON_CHECK),
                                             None,
                                             self.config.paired_drag_policy == PairedDragPolicy::BothFiles,
                                             palette,
@@ -141,7 +146,9 @@ impl LumaViewApp {
                                         pill_button(
                                             "set-drag-s-raw",
                                             "复制原始 RAW 文件",
-                                            None,
+                                            (self.config.standalone_raw_drag_policy
+                                                == StandaloneRawDragPolicy::OriginalRaw)
+                                                .then_some(icons::ICON_CHECK),
                                             None,
                                             self.config.standalone_raw_drag_policy
                                                 == StandaloneRawDragPolicy::OriginalRaw,
@@ -158,7 +165,9 @@ impl LumaViewApp {
                                         pill_button(
                                             "set-drag-s-jpg",
                                             "自动提取并复制内嵌高清 JPG",
-                                            None,
+                                            (self.config.standalone_raw_drag_policy
+                                                == StandaloneRawDragPolicy::ExtractEmbeddedJpg)
+                                                .then_some(icons::ICON_CHECK),
                                             None,
                                             self.config.standalone_raw_drag_policy
                                                 == StandaloneRawDragPolicy::ExtractEmbeddedJpg,
@@ -191,7 +200,7 @@ impl LumaViewApp {
                                             } else {
                                                 "同名自动配对：已关闭"
                                             },
-                                            None,
+                                            self.config.pairing_enabled.then_some(icons::ICON_CHECK),
                                             None,
                                             self.config.pairing_enabled,
                                             palette,
@@ -210,7 +219,9 @@ impl LumaViewApp {
                                                 PairedDeletePolicy::BothFiles => "删除时：同时移入回收站 (RAW+JPG)",
                                                 PairedDeletePolicy::ActiveOnly => "删除时：仅删除当前查看层",
                                             },
-                                            None,
+                                            (self.config.paired_delete_policy
+                                                == PairedDeletePolicy::BothFiles)
+                                                .then_some(icons::ICON_CHECK),
                                             None,
                                             self.config.paired_delete_policy
                                                 == PairedDeletePolicy::BothFiles,
@@ -264,12 +275,16 @@ impl LumaViewApp {
                                             } else {
                                                 format!("{:.1} GB", mb as f32 / 1024.0)
                                             };
+                                            let is_selected = (self.config.cache.ram_budget_mb as i32
+                                                - mb as i32)
+                                                .abs()
+                                                <= 256;
                                             pill_button(
                                                 ("set-ram", mb as usize),
                                                 label,
+                                                is_selected.then_some(icons::ICON_CHECK),
                                                 None,
-                                                None,
-                                                self.config.cache.ram_budget_mb == mb,
+                                                is_selected,
                                                 palette,
                                             )
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -297,9 +312,10 @@ impl LumaViewApp {
                             .child(
                                 pill_button("btn-clear-disk-cache", "清空本地磁盘缓存", None, None, false, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let _ = this.cache.clear_disk_cache();
-                                        this.clear_thumb_atlas();
-                                        this.show_toast("已清空本地磁盘缓存", None, cx);
+                                        match this.cache.clear_disk_cache() {
+                                            Ok(()) => this.show_toast("已清空本地磁盘缓存", None, cx),
+                                            Err(err) => this.show_toast(format!("清空缓存失败：{err}"), None, cx),
+                                        }
                                     })),
                             ),
                     )
@@ -312,7 +328,7 @@ impl LumaViewApp {
                     .gap(px(14.0))
                     .child(section_title("Windows 右键「打开方式」与默认图片查看器"))
                     .child(hint_text(format!(
-                        "共支持 {} 种格式（含尼康 NEF / 索尼 ARW / 佳能 CR3 / 富士 RAF / DNG / JPG 等） · 当前用户已注册 {} 种 · 已设为默认 {} 种",
+                        "共支持 {} 种格式（含 NEF / ARW / CR3 / RAF / DNG / JPG 等） · 已注册 {} 种 · 默认 {} 种",
                         all_supported_extensions().len(),
                         reg_count,
                         def_count
@@ -322,12 +338,10 @@ impl LumaViewApp {
                             .flex()
                             .gap(px(10.0))
                             .child(
-                                pill_button(
+                                primary_button(
                                     "set-assoc-all",
                                     "注册全部 39 种格式并打开系统默认应用",
                                     None,
-                                    None,
-                                    true,
                                     palette,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -349,7 +363,7 @@ impl LumaViewApp {
                             ),
                     )
                     .child(hint_text(
-                        "遵循 Windows 10/11 官方安全规范（HKCU OpenWithProgids + RegisteredApplications），免管理员权限、零杀软误报。".into(),
+                        "遵循 Windows 10/11 官方规范（HKCU OpenWithProgids），免管理员权限、无杀软误报。".into(),
                     ))
             }
             _ => {
@@ -358,7 +372,7 @@ impl LumaViewApp {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .child(section_title("外观与 120Hz 动效"))
+                    .child(section_title("主题配色"))
                     .child(
                         div()
                             .flex()
@@ -368,7 +382,8 @@ impl LumaViewApp {
                                 pill_button(
                                     "set-theme-dark",
                                     "深色暗房主题 (默认)",
-                                    None,
+                                    (self.config.theme == ThemeMode::Dark)
+                                        .then_some(icons::ICON_CHECK),
                                     None,
                                     self.config.theme == ThemeMode::Dark,
                                     palette,
@@ -383,7 +398,8 @@ impl LumaViewApp {
                                 pill_button(
                                     "set-theme-light",
                                     "浅色极简主题",
-                                    None,
+                                    (self.config.theme == ThemeMode::Light)
+                                        .then_some(icons::ICON_CHECK),
                                     None,
                                     self.config.theme == ThemeMode::Light,
                                     palette,
@@ -393,16 +409,23 @@ impl LumaViewApp {
                                     this.persist_config();
                                     cx.notify();
                                 })),
-                            )
+                            ),
+                    )
+                    .child(section_title("界面细节与 120Hz 动效"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
                             .child(
                                 pill_button(
                                     "set-brand-dot",
                                     if self.config.brand_accent_enabled {
-                                        "相机品牌微光点缀：开启"
+                                        "相机品牌微光点缀：已开启"
                                     } else {
-                                        "相机品牌微光点缀：关闭"
+                                        "相机品牌微光点缀：已关闭"
                                     },
-                                    None,
+                                    self.config.brand_accent_enabled.then_some(icons::ICON_CHECK),
                                     None,
                                     self.config.brand_accent_enabled,
                                     palette,
@@ -418,11 +441,11 @@ impl LumaViewApp {
                                 pill_button(
                                     "set-reduced-motion",
                                     if self.config.reduced_motion {
-                                        "减弱动效：开启"
+                                        "减弱动效：已开启"
                                     } else {
-                                        "120Hz 全域弹簧动画：开启"
+                                        "120Hz 全域弹簧动画：已开启"
                                     },
-                                    None,
+                                    (!self.config.reduced_motion).then_some(icons::ICON_CHECK),
                                     None,
                                     !self.config.reduced_motion,
                                     palette,
@@ -456,6 +479,7 @@ impl LumaViewApp {
                 div()
                     .id("settings-modal-card")
                     .w(px(640.0))
+                    .min_h(px(420.0))
                     .mt(px(slide_y))
                     .p(px(22.0))
                     .rounded(px(14.0))
@@ -480,19 +504,36 @@ impl LumaViewApp {
                                     .child("LumaView 偏好设置"),
                             )
                             .child(
-                                pill_button("btn-close-settings", "完成", None, None, true, palette)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings_presence.close();
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        primary_button("btn-close-settings", "完成", None, palette)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings_presence.close();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            "btn-x-settings",
+                                            icons::ICON_WIN_CLOSE,
+                                            false,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings_presence.close();
+                                            cx.notify();
+                                        })),
+                                    ),
                             ),
                     )
-                    // Tab bar
+                    // Sleek underline Tab bar
                     .child(
                         div()
                             .flex()
-                            .gap(px(6.0))
-                            .pb(px(10.0))
+                            .gap(px(4.0))
                             .border_b_1()
                             .border_color(palette.border_subtle)
                             .children(
@@ -500,11 +541,9 @@ impl LumaViewApp {
                                     .into_iter()
                                     .enumerate()
                                     .map(|(idx, title)| {
-                                        pill_button(
+                                        tab_button(
                                             ("set-tab", idx),
                                             title,
-                                            None,
-                                            None,
                                             self.settings_tab == idx,
                                             palette,
                                         )
@@ -531,14 +570,16 @@ impl LumaViewApp {
             .id("first-run-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(with_alpha(palette.backdrop, p))
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("first-run-card")
-                    .w(px(470.0))
+                    .w(px(508.0))
                     .mt(px(slide_y))
                     .p(px(24.0))
                     .rounded(px(14.0))
@@ -558,9 +599,13 @@ impl LumaViewApp {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
                             .text_size(px(12.5))
                             .text_color(palette.text_secondary)
-                            .child("首次在此电脑运行：一键注册右键「打开方式」并直达 Windows 默认应用页，支持尼康 NEF、索尼 ARW、佳能 CR3/CR2、富士 RAF、DNG、JPG 等全系格式。"),
+                            .child("首次在此电脑运行：一键注册右键「打开方式」并直达系统默认应用。")
+                            .child("全面支持尼康 NEF、索尼 ARW、佳能 CR3、富士 RAF、DNG 与 JPG 等格式。"),
                     )
                     .child(
                         div()
@@ -570,7 +615,8 @@ impl LumaViewApp {
                                 pill_button(
                                     "fr-preset-all",
                                     "全部格式 (含相机 RAW)",
-                                    None,
+                                    (self.first_run_preset == AssocPreset::AllWithRaw)
+                                        .then_some(icons::ICON_CHECK),
                                     None,
                                     self.first_run_preset == AssocPreset::AllWithRaw,
                                     palette,
@@ -584,7 +630,8 @@ impl LumaViewApp {
                                 pill_button(
                                     "fr-preset-common",
                                     "仅常用图片格式",
-                                    None,
+                                    (self.first_run_preset == AssocPreset::Common)
+                                        .then_some(icons::ICON_CHECK),
                                     None,
                                     self.first_run_preset == AssocPreset::Common,
                                     palette,
@@ -612,7 +659,7 @@ impl LumaViewApp {
                                     })),
                             )
                             .child(
-                                pill_button("fr-confirm", "立即设置默认应用", None, None, true, palette)
+                                primary_button("fr-confirm", "立即设置默认应用", None, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let preset = this.first_run_preset;
                                         this.register_and_open_default_apps(preset, cx);
@@ -629,7 +676,17 @@ impl LumaViewApp {
     ) -> impl IntoElement {
         let p = self.rename_presence.progress();
         let slide_y = (1.0 - p) * 12.0;
-        let is_paired = self.active_entry().is_some_and(|e| e.is_paired());
+        let active_entry = self.active_entry();
+        let is_paired = active_entry.is_some_and(|e| e.is_paired());
+        let suffix_hint = active_entry
+            .map(|e| {
+                if e.is_paired() {
+                    format!(".{} + .JPG", e.primary_ext_label)
+                } else {
+                    format!(".{}", e.primary_ext_label)
+                }
+            })
+            .unwrap_or_default();
         let focus_handle = self.focus_handle.clone();
         let view_entity = cx.entity();
 
@@ -676,38 +733,58 @@ impl LumaViewApp {
                     )
                     .child(
                         div()
-                            .relative()
-                            .w_full()
-                            .h(px(36.0))
-                            .px(px(10.0))
-                            .rounded(px(7.0))
-                            .bg(palette.canvas_bg)
-                            .border_1()
-                            .border_color(if self.rename_error.is_some() {
-                                palette.danger_hover
-                            } else {
-                                palette.accent
-                            })
                             .flex()
                             .items_center()
-                            .text_size(px(13.0))
-                            .text_color(palette.text_primary)
-                            // Bind native Windows IME / EntityInputHandler onto the rename input field
+                            .gap(px(8.0))
                             .child(
-                                canvas(
-                                    |_, _, _| {},
-                                    move |bounds, _, window, cx| {
-                                        window.handle_input(
-                                            &focus_handle,
-                                            ElementInputHandler::new(bounds, view_entity),
-                                            cx,
-                                        );
-                                    },
-                                )
-                                .absolute()
-                                .inset_0(),
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .h(px(36.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .bg(palette.canvas_bg)
+                                    .border_1()
+                                    .border_color(if self.rename_error.is_some() {
+                                        palette.danger_hover
+                                    } else {
+                                        palette.accent
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text_primary)
+                                    // Bind native Windows IME / EntityInputHandler onto the rename input field
+                                    .child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, window, cx| {
+                                                window.handle_input(
+                                                    &focus_handle,
+                                                    ElementInputHandler::new(bounds, view_entity),
+                                                    cx,
+                                                );
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                    .child(self.rename_buffer.display_with_caret()),
                             )
-                            .child(self.rename_buffer.display_with_caret()),
+                            .when(!suffix_hint.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.pill_bg)
+                                        .border_1()
+                                        .border_color(palette.border_subtle)
+                                        .text_size(px(12.0))
+                                        .text_color(palette.text_secondary)
+                                        .child(suffix_hint),
+                                )
+                            }),
                     )
                     .when_some(self.rename_error.clone(), |el, err| {
                         el.child(
@@ -730,7 +807,7 @@ impl LumaViewApp {
                                     })),
                             )
                             .child(
-                                pill_button("rename-ok", "确认重命名 (Enter)", None, None, true, palette)
+                                primary_button("rename-ok", "确认重命名 (Enter)", None, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_rename(cx);
                                     })),

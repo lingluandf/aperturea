@@ -6,12 +6,12 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{Context, MouseButton, MouseDownEvent, ObjectFit, div, img, px};
 
-use crate::app::LumaViewApp;
+use crate::app::{LumaViewApp, frame_to_render_image};
 use crate::theme::{ThemePalette, with_alpha};
 
 impl LumaViewApp {
     pub(crate) fn render_filmstrip(
-        &self,
+        &mut self,
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -43,7 +43,14 @@ impl LumaViewApp {
                 .state
                 .compare
                 .is_some_and(|c| c.left_index == idx);
-            let thumb_img = self.thumb_images.get(&primary).cloned();
+            // Restore visible textures from RAM even when the atlas was cleared.
+            let thumb_img = self.thumb_images.get(&primary).cloned().or_else(|| {
+                let frame = self.cache.get_thumbnail(&primary)?;
+                let image = frame_to_render_image(&frame);
+                let old = self.thumb_images.insert(primary.clone(), Arc::clone(&image));
+                self.retired_images.retire_opt(old);
+                Some(image)
+            });
             let badge = if entry.is_paired() {
                 "R+J".to_owned()
             } else if entry.has_raw() {
@@ -54,6 +61,11 @@ impl LumaViewApp {
 
             let w = if is_active { 96.0 } else { 90.0 };
             let h = if is_active { 70.0 } else { 66.0 };
+            let border_w = if is_active || is_pinned_left {
+                2.0
+            } else {
+                1.0
+            };
             let border_color = if is_active {
                 palette.accent
             } else if is_pinned_left {
@@ -70,13 +82,12 @@ impl LumaViewApp {
                 .h(px(h))
                 .rounded(px(6.0))
                 .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
                 .bg(palette.surface)
-                .border(if is_active || is_pinned_left {
-                    px(2.0)
-                } else {
-                    px(1.0)
-                })
+                .border(px(border_w))
                 .border_color(border_color)
                 .opacity(if is_active { 1.0 } else { 0.78 })
                 .hover({
@@ -100,10 +111,19 @@ impl LumaViewApp {
                 }));
 
             if let Some(t_img) = thumb_img {
+                let inner_w = (w - border_w * 2.0).max(8.0);
+                let inner_h = (h - border_w * 2.0).max(8.0);
+                let size = t_img.size(0);
+                let fw = size.width.0.max(1) as f32;
+                let fh = size.height.0.max(1) as f32;
+                let scale = (inner_w / fw).min(inner_h / fh);
+                let (draw_w, draw_h) = ((fw * scale).max(1.0), (fh * scale).max(1.0));
                 tile = tile.child(
                     img(Arc::clone(&t_img))
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
+                        .w(px(draw_w))
+                        .h(px(draw_h))
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Fill),
                 );
             } else {
                 tile = tile.child(
@@ -122,14 +142,15 @@ impl LumaViewApp {
                 tile = tile.child(
                     div()
                         .absolute()
-                        .right(px(4.0))
-                        .bottom(px(3.0))
-                        .px(px(4.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
+                        .right(px(5.0))
+                        .bottom(px(5.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
                         .bg(palette.badge_bg)
                         .text_size(px(9.5))
-                        .text_color(palette.text_primary)
+                        .line_height(px(12.0))
+                        .text_color(palette.badge_text)
                         .child(badge),
                 );
             }

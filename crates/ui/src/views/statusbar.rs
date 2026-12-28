@@ -19,22 +19,24 @@ impl LumaViewApp {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let entry = self.active_entry();
-        let format_label = entry
-            .map(|e| e.primary_ext_label.clone())
+        let layer_info = self.active_layer_display_info();
+        let format_label = layer_info
+            .as_ref()
+            .map(|(_, ext, _)| ext.clone())
             .unwrap_or_else(|| "—".into());
         let dims_label = self
             .current_photo
             .as_ref()
             .map(|p| format!("{} x {}", p.display_frame.orig_width, p.display_frame.orig_height))
             .unwrap_or_else(|| "—".into());
-        let size_label = entry
-            .map(|e| format_file_size(e.size_bytes))
+        let size_label = layer_info
+            .as_ref()
+            .map(|(_, _, sz)| format_file_size(*sz))
             .unwrap_or_else(|| "—".into());
         let exif_compact = self
             .current_metadata
             .as_ref()
-            .map(|(m, _, _)| m.compact_telemetry())
+            .map(|a| a.metadata.compact_telemetry())
             .unwrap_or_default();
 
         let zoom_pct = (self.effective_zoom() * 100.0).round() as u32;
@@ -44,10 +46,13 @@ impl LumaViewApp {
         let thumb_x = slider_t * (track_w - 14.0);
         let bounds_sink = Arc::clone(&self.slider_track_bounds);
 
-        // Left telemetry group
+        // Left telemetry group (flex_1 so center_group sits at exact horizontal midpoint W/2)
         let left_group = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
+            .justify_start()
             .gap(px(8.0))
             .pl(px(10.0))
             .child(
@@ -124,10 +129,12 @@ impl LumaViewApp {
                 )
             });
 
-        // Center Info (ⓘ) & Smart Focus/Compare Inspector (⛶) matching screenshot center
+        // Center Info (ⓘ) & Smart Focus/Compare Inspector (⛶) mathematically centered at W/2
         let center_group = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
+            .justify_center()
             .gap(px(6.0))
             .child(
                 icon_button(
@@ -157,10 +164,13 @@ impl LumaViewApp {
                 })),
             );
 
-        // Right Zoom & Fullscreen group matching screenshot bottom-right
+        // Right Zoom & Fullscreen group matching screenshot bottom-right (flex_1 balances left_group)
         let right_group = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
+            .justify_end()
             .gap(px(6.0))
             .pr(px(10.0))
             .child(
@@ -289,6 +299,9 @@ impl LumaViewApp {
             .items_center()
             .justify_between()
             .bg(palette.chrome_bg)
+            .when(!palette.is_dark, |el| {
+                el.border_t_1().border_color(palette.border_subtle)
+            })
             .child(left_group)
             .child(center_group)
             .child(right_group)

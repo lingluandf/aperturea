@@ -13,17 +13,18 @@ use lumaview_core::state::ComparePane;
 use lumaview_platform_win::display::open_ms_store_hevc_page;
 
 use crate::app::{ActiveMenu, LumaViewApp, RenderedPhoto, decode_source_badge};
-use crate::components::button::{pill_button, svg_icon};
+use crate::components::button::{pill_button, primary_button, svg_icon};
 use crate::icons;
 use crate::interaction::exceeds_drag_threshold;
 use crate::theme::{ThemePalette, with_alpha};
 
 impl LumaViewApp {
     pub(crate) fn render_canvas(
-        &self,
+        &mut self,
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let tiles = self.render_zoom_tiles(cx);
         let mut root = div()
             .id("main-canvas")
             .flex_1()
@@ -93,27 +94,6 @@ impl LumaViewApp {
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);
                 this.pointer_pos = (x, y);
-
-                // Edge hover arrows smoothly animate in/out based on pointer proximity
-                let cw = this.canvas_size.0.max(200.0);
-                let show_left = !this.state.entries.is_empty() && x < cw * 0.14;
-                let show_right = !this.state.entries.is_empty() && x > cw * 0.86;
-                if show_left != this.left_arrow_hover.is_open() {
-                    if show_left {
-                        this.left_arrow_hover.open();
-                    } else {
-                        this.left_arrow_hover.close();
-                    }
-                    cx.notify();
-                }
-                if show_right != this.right_arrow_hover.is_open() {
-                    if show_right {
-                        this.right_arrow_hover.open();
-                    } else {
-                        this.right_arrow_hover.close();
-                    }
-                    cx.notify();
-                }
 
                 if this.canvas_dragging
                     && let Some((ox, oy)) = this.drag_origin
@@ -207,7 +187,7 @@ impl LumaViewApp {
         } else if let Some(cmp) = self.state.compare {
             root = root.child(self.render_compare_2up(cmp.focused, palette, cx));
         } else if let Some(photo) = &self.current_photo {
-            root = root.child(self.render_single_photo(photo, palette));
+            root = root.child(self.render_single_photo(photo, palette, tiles));
         } else if self
             .pending_nav_since
             .is_some_and(|t| t.elapsed() > Duration::from_millis(35))
@@ -293,18 +273,24 @@ impl LumaViewApp {
         &self,
         photo: &RenderedPhoto,
         palette: &ThemePalette,
+        tiles: Vec<gpui::AnyElement>,
     ) -> impl IntoElement {
-        let zoom = self.effective_zoom();
-        let pulse = self.rotate_pulse.value().clamp(0.85, 1.05);
-        let flip_sx = self.flip_h_anim.value().clamp(0.05, 1.05);
-        let flip_sy = self.flip_v_anim.value().clamp(0.05, 1.05);
-        let disp_w = (photo.display_frame.width as f32 * zoom * pulse * flip_sx).max(8.0);
-        let disp_h = (photo.display_frame.height as f32 * zoom * pulse * flip_sy).max(8.0);
-        let slide_x = self.page_slide_spring.value();
-        let ox = self.pan_x.value() + slide_x;
-        let oy = self.pan_y.value();
+        let ((disp_w, disp_h), (ox, oy)) = self.single_photo_layout(photo);
 
-        let source_tag = decode_source_badge(photo.display_frame.source);
+        let source_tag = {
+            let raw_tag = decode_source_badge(photo.display_frame.source);
+            if !raw_tag.is_empty() {
+                raw_tag
+            } else if self
+                .state
+                .current_entry()
+                .is_some_and(|e| e.is_paired())
+            {
+                "JPG 成品"
+            } else {
+                ""
+            }
+        };
 
         div()
             .size_full()
@@ -341,12 +327,13 @@ impl LumaViewApp {
                     .w(px(disp_w))
                     .h(px(disp_h))
                     .opacity(self.page_fade)
-                    .child(
+                    .when(tiles.is_empty(), |el| el.child(
                         img(Arc::clone(&photo.render_image))
                             .w(px(disp_w))
                             .h(px(disp_h))
                             .object_fit(ObjectFit::Fill),
-                    )
+                    ))
+                    .children(tiles)
                     .when_some(photo.overlay_image.clone(), |el, ov: Arc<RenderImage>| {
                         el.child(
                             img(ov)
@@ -358,21 +345,21 @@ impl LumaViewApp {
                         )
                     }),
             )
-            // Subtle floating decode-mode badge (RAW / 内嵌预览 / 仅预览) in top-left corner of canvas
+            // Subtle floating decode-mode badge (JPG 成品 / 内嵌预览 / 真 RAW / 仅预览) in top-left corner of canvas
             .when(!source_tag.is_empty(), |el| {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(10.0))
+                        .top(px(12.0))
                         .left(px(14.0))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
                         .bg(palette.badge_bg)
                         .border_1()
-                        .border_color(palette.border_subtle)
-                        .text_size(px(11.0))
-                        .text_color(palette.text_secondary)
+                        .border_color(rgba_white_subtle())
+                        .text_size(px(11.5))
+                        .text_color(palette.badge_text)
                         .child(source_tag),
                 )
             })
@@ -384,8 +371,9 @@ impl LumaViewApp {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let pane_w = ((self.canvas_size.0 - 16.0) * 0.5).max(120.0);
-        let pane_h = (self.canvas_size.1 - 12.0).max(120.0);
+        let pane_w = ((self.canvas_size.0 - 20.0) * 0.5).max(120.0);
+        // Reserve top 48px band for filename pills & centered Swap/Exit action bar so photos never clip behind badges!
+        let pane_h = (self.canvas_size.1 - 62.0).max(120.0);
         let shared_zoom_fit = self.zoom_fit_mode;
         let shared_zoom = self.effective_zoom();
         let shared_ox = self.pan_x.value();
@@ -395,11 +383,14 @@ impl LumaViewApp {
                            label: String,
                            photo: Option<&RenderedPhoto>,
                            is_focused: bool,
+                           badge_right_aligned: bool,
                            sharpness: Option<f32>| {
             div()
                 .id(id)
                 .flex_1()
                 .h_full()
+                .pt(px(44.0))
+                .pb(px(6.0))
                 .relative()
                 .flex()
                 .items_center()
@@ -451,8 +442,9 @@ impl LumaViewApp {
                 .child(
                     div()
                         .absolute()
-                        .top(px(10.0))
-                        .left(px(10.0))
+                        .top(px(8.0))
+                        .when(!badge_right_aligned, |el| el.left(px(10.0)))
+                        .when(badge_right_aligned, |el| el.right(px(10.0)))
                         .px(px(9.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
@@ -464,7 +456,7 @@ impl LumaViewApp {
                             palette.border_subtle
                         })
                         .text_size(px(11.5))
-                        .text_color(palette.text_primary)
+                        .text_color(palette.badge_text)
                         .child(match sharpness {
                             Some(s) => format!("{label} · 锐度 {s:.1}"),
                             None => label,
@@ -497,7 +489,8 @@ impl LumaViewApp {
                     left_name,
                     self.compare_left_photo.as_ref(),
                     focused == ComparePane::Left,
-                    self.compare_left_metadata.as_ref().map(|m| m.2),
+                    false,
+                    self.compare_left_metadata.as_ref().map(|m| m.sharpness),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(c) = &mut this.state.compare {
@@ -512,7 +505,8 @@ impl LumaViewApp {
                     right_name,
                     self.current_photo.as_ref(),
                     focused == ComparePane::Right,
-                    self.current_metadata.as_ref().map(|m| m.2),
+                    true,
+                    self.current_metadata.as_ref().map(|m| m.sharpness),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(c) = &mut this.state.compare {
@@ -521,11 +515,11 @@ impl LumaViewApp {
                     }
                 })),
             )
-            // Floating 2-Up action bar at top-center
+            // Floating 2-Up action bar at top-center (cleanly between top-left & top-right badges!)
             .child(
                 div()
                     .absolute()
-                    .top(px(10.0))
+                    .top(px(6.0))
                     .left_0()
                     .right_0()
                     .flex()
@@ -533,7 +527,7 @@ impl LumaViewApp {
                     .child(
                         div()
                             .px(px(8.0))
-                            .py(px(4.0))
+                            .py(px(3.0))
                             .rounded(px(8.0))
                             .bg(palette.surface_elevated)
                             .border_1()
@@ -593,12 +587,10 @@ impl LumaViewApp {
                     .gap(px(10.0))
                     .mt(px(6.0))
                     .child(
-                        pill_button(
+                        primary_button(
                             "empty-open-file",
                             "打开图片 / RAW 文件 (Ctrl+O)",
                             Some(icons::ICON_FOLDER),
-                            None,
-                            true,
                             palette,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open_file_picker(cx))),
@@ -616,4 +608,8 @@ impl LumaViewApp {
                     ),
             )
     }
+}
+
+fn rgba_white_subtle() -> gpui::Rgba {
+    gpui::rgba(0xFFFFFF2A)
 }

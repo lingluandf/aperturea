@@ -54,13 +54,41 @@ impl ContainerOrientation {
         use lumaview_core::state::TransformState;
         match self {
             Self::Normal => TransformState::default(),
-            Self::FlipH => TransformState { quarter_turns: 0, flip_h: true, flip_v: false },
-            Self::Rotate180 => TransformState { quarter_turns: 2, flip_h: false, flip_v: false },
-            Self::FlipV => TransformState { quarter_turns: 0, flip_h: false, flip_v: true },
-            Self::Transpose => TransformState { quarter_turns: 1, flip_h: true, flip_v: false },
-            Self::Rotate90 => TransformState { quarter_turns: 1, flip_h: false, flip_v: false },
-            Self::Transverse => TransformState { quarter_turns: 3, flip_h: true, flip_v: false },
-            Self::Rotate270 => TransformState { quarter_turns: 3, flip_h: false, flip_v: false },
+            Self::FlipH => TransformState {
+                quarter_turns: 0,
+                flip_h: true,
+                flip_v: false,
+            },
+            Self::Rotate180 => TransformState {
+                quarter_turns: 2,
+                flip_h: false,
+                flip_v: false,
+            },
+            Self::FlipV => TransformState {
+                quarter_turns: 0,
+                flip_h: false,
+                flip_v: true,
+            },
+            Self::Transpose => TransformState {
+                quarter_turns: 1,
+                flip_h: true,
+                flip_v: false,
+            },
+            Self::Rotate90 => TransformState {
+                quarter_turns: 1,
+                flip_h: false,
+                flip_v: false,
+            },
+            Self::Transverse => TransformState {
+                quarter_turns: 3,
+                flip_h: true,
+                flip_v: false,
+            },
+            Self::Rotate270 => TransformState {
+                quarter_turns: 3,
+                flip_h: false,
+                flip_v: false,
+            },
         }
     }
 }
@@ -79,6 +107,34 @@ struct JpegCandidate {
     len: usize,
     width: u32,
     height: u32,
+}
+
+/// A sensor frame can have a valid orientation even when there is no usable preview.
+/// An explicit Orientation=1 takes precedence over a conflicting JPEG tag.
+struct RawLayout {
+    preview: Option<JpegCandidate>,
+    orientation: Option<ContainerOrientation>,
+}
+
+impl JpegCandidate {
+    fn bytes(self, data: &[u8]) -> &[u8] {
+        &data[self.offset..self.offset + self.len]
+    }
+}
+
+pub(crate) fn sensor_orientation(data: &[u8], ext: &str, fallback: u16) -> ContainerOrientation {
+    // Reuse rawler's mapping. Do not copy or decode a multi-megabyte preview for its EXIF.
+    let fallback = ContainerOrientation::from_exif(fallback);
+    if let Some(orientation) = parse_tiff_orientation_only(data) {
+        return orientation;
+    }
+    let Ok(layout) = inspect_raw(data, ext) else {
+        return fallback;
+    };
+    layout
+        .orientation
+        .or_else(|| crate::raster::jpeg_orientation_tag(layout.preview?.bytes(data)))
+        .unwrap_or(fallback)
 }
 
 pub fn extract_embedded_preview(path: &Path) -> Result<RawPreviewExtraction, CodecError> {
@@ -101,6 +157,17 @@ pub fn extract_embedded_preview_bytes(
     data: &[u8],
     ext: &str,
 ) -> Result<RawPreviewExtraction, CodecError> {
+    let layout = inspect_raw(data, ext)?;
+    let preview = layout.preview.ok_or(CodecError::NoEmbeddedPreview)?;
+    Ok(RawPreviewExtraction {
+        jpeg_bytes: preview.bytes(data).to_vec(),
+        jpeg_dims: (preview.width, preview.height),
+        orientation: layout.orientation.unwrap_or_default(),
+        exif_in_jpeg: layout.orientation.is_none(),
+    })
+}
+
+fn inspect_raw(data: &[u8], ext: &str) -> Result<RawLayout, CodecError> {
     if data.len() < 16 {
         return Err(CodecError::MalformedContainer("容器头部被截断".into()));
     }
@@ -112,7 +179,8 @@ pub fn extract_embedded_preview_bytes(
     }
 
     // 2. Canon CR3 (ISOBMFF)
-    if ext_lower == "cr3" || (data.len() >= 12 && &data[4..8] == b"ftyp" && &data[8..11] == b"crx") {
+    if ext_lower == "cr3" || (data.len() >= 12 && &data[4..8] == b"ftyp" && &data[8..11] == b"crx")
+    {
         return parse_cr3(data);
     }
 
@@ -120,9 +188,11 @@ pub fn extract_embedded_preview_bytes(
     parse_tiff_container(data)
 }
 
-fn parse_raf(data: &[u8]) -> Result<RawPreviewExtraction, CodecError> {
+fn parse_raf(data: &[u8]) -> Result<RawLayout, CodecError> {
     if data.len() < 0x60 || !data.starts_with(b"FUJIFILMCCD-RAW ") {
-        return Err(CodecError::MalformedContainer("无效的富士 RAF 文件头".into()));
+        return Err(CodecError::MalformedContainer(
+            "无效的富士 RAF 文件头".into(),
+        ));
     }
     let offset = u32::from_be_bytes(data[0x54..0x58].try_into().unwrap()) as usize;
     let len = u32::from_be_bytes(data[0x58..0x5C].try_into().unwrap()) as usize;
@@ -133,20 +203,22 @@ fn parse_raf(data: &[u8]) -> Result<RawPreviewExtraction, CodecError> {
         return Err(CodecError::MalformedContainer("RAF JPEG 范围越界".into()));
     }
     let slice = &data[offset..end];
-    let dims = parse_jpeg_dimensions(slice)
+    let (width, height) = parse_jpeg_dimensions(slice)
         .ok_or_else(|| CodecError::MalformedContainer("RAF 内嵌数据不是有效 JPEG".into()))?;
-    Ok(RawPreviewExtraction {
-        jpeg_bytes: slice.to_vec(),
-        jpeg_dims: dims,
-        // RAF's embedded JPEG carries its own complete EXIF + Orientation block!
-        orientation: ContainerOrientation::Normal,
-        exif_in_jpeg: true,
+    Ok(RawLayout {
+        preview: Some(JpegCandidate {
+            offset,
+            len,
+            width,
+            height,
+        }),
+        orientation: None, // RAF carries orientation in the embedded JPEG.
     })
 }
 
-fn parse_cr3(data: &[u8]) -> Result<RawPreviewExtraction, CodecError> {
+fn parse_cr3(data: &[u8]) -> Result<RawLayout, CodecError> {
     let mut candidates = Vec::new();
-    let mut orientation = ContainerOrientation::Normal;
+    let mut orientation = None;
     let mut box_count = 0usize;
     let mut cmt_blocks = Vec::new();
 
@@ -161,12 +233,9 @@ fn parse_cr3(data: &[u8]) -> Result<RawPreviewExtraction, CodecError> {
         &mut cmt_blocks,
     )?;
 
-    let best = pick_best_candidate(&candidates).ok_or(CodecError::NoEmbeddedPreview)?;
-    Ok(RawPreviewExtraction {
-        jpeg_bytes: data[best.offset..best.offset + best.len].to_vec(),
-        jpeg_dims: (best.width, best.height),
+    Ok(RawLayout {
+        preview: pick_best_candidate(&candidates),
         orientation,
-        exif_in_jpeg: false,
     })
 }
 
@@ -189,7 +258,7 @@ pub fn extract_cr3_cmt_blocks(path: &Path) -> Vec<Vec<u8>> {
         return Vec::new();
     }
     let mut candidates = Vec::new();
-    let mut orientation = ContainerOrientation::Normal;
+    let mut orientation = None;
     let mut box_count = 0usize;
     let mut cmt_blocks = Vec::new();
     let _ = walk_isobmff_boxes(
@@ -220,7 +289,7 @@ fn walk_isobmff_boxes(
     depth: usize,
     box_count: &mut usize,
     candidates: &mut Vec<JpegCandidate>,
-    orientation: &mut ContainerOrientation,
+    orientation: &mut Option<ContainerOrientation>,
     cmt_blocks: &mut Vec<Vec<u8>>,
 ) -> Result<(), CodecError> {
     if depth > MAX_IFD_DEPTH {
@@ -230,7 +299,9 @@ fn walk_isobmff_boxes(
     while pos + 8 <= end {
         *box_count += 1;
         if *box_count > MAX_BOX_COUNT {
-            return Err(CodecError::MalformedContainer("CR3 Box 数量超出安全限制".into()));
+            return Err(CodecError::MalformedContainer(
+                "CR3 Box 数量超出安全限制".into(),
+            ));
         }
         let size32 = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as u64;
         let box_type = &data[pos + 4..pos + 8];
@@ -242,7 +313,9 @@ fn walk_isobmff_boxes(
             (size64 as usize, 16usize)
         } else if size32 == 0 {
             if pos == start && box_type == b"ftyp" {
-                return Err(CodecError::MalformedContainer("无效的 CR3 ftyp Box 长度 0".into()));
+                return Err(CodecError::MalformedContainer(
+                    "无效的 CR3 ftyp Box 长度 0".into(),
+                ));
             }
             (end - pos, 8usize)
         } else {
@@ -316,7 +389,7 @@ fn walk_isobmff_boxes(
             b"CMT1" => {
                 let slice = &data[payload_start..box_end];
                 if let Some(ori) = parse_tiff_orientation_only(slice) {
-                    *orientation = ori;
+                    *orientation = Some(ori);
                 }
                 if slice.len() <= 256 * 1024 {
                     cmt_blocks.push(slice.to_vec());
@@ -338,7 +411,8 @@ fn walk_isobmff_boxes(
 
 fn find_jpeg_soi(slice: &[u8], max_scan: usize) -> Option<usize> {
     let limit = slice.len().min(max_scan);
-    (0..limit.saturating_sub(2)).find(|&i| slice[i] == 0xFF && slice[i + 1] == 0xD8 && slice[i + 2] == 0xFF)
+    (0..limit.saturating_sub(2))
+        .find(|&i| slice[i] == 0xFF && slice[i + 1] == 0xD8 && slice[i + 2] == 0xFF)
 }
 
 #[derive(Clone, Copy)]
@@ -384,6 +458,20 @@ fn parse_tiff_header(data: &[u8]) -> Option<(Endian, usize)> {
     Some((endian, ifd0))
 }
 
+fn orientation_entry(endian: Endian, entry: &[u8]) -> Option<ContainerOrientation> {
+    if endian.u32(&entry[4..8]) != 1 {
+        return None;
+    }
+    let value = match endian.u16(&entry[2..4]) {
+        3 => endian.u16(&entry[8..10]),
+        4 => u16::try_from(endian.u32(&entry[8..12])).ok()?,
+        _ => return None,
+    };
+    (1..=8)
+        .contains(&value)
+        .then(|| ContainerOrientation::from_exif(value))
+}
+
 fn parse_tiff_orientation_only(data: &[u8]) -> Option<ContainerOrientation> {
     let (endian, ifd0) = parse_tiff_header(data)?;
     if ifd0 + 2 > data.len() {
@@ -396,23 +484,23 @@ fn parse_tiff_orientation_only(data: &[u8]) -> Option<ContainerOrientation> {
             break;
         }
         let tag = endian.u16(&data[off..off + 2]);
-        if tag == 0x0112 {
-            let val = endian.u16(&data[off + 8..off + 10]);
-            return Some(ContainerOrientation::from_exif(val));
+        if tag == 0x0112
+            && let Some(ori) = orientation_entry(endian, &data[off..off + 12])
+        {
+            return Some(ori);
         }
     }
     None
 }
 
-fn parse_tiff_container(data: &[u8]) -> Result<RawPreviewExtraction, CodecError> {
+fn parse_tiff_container(data: &[u8]) -> Result<RawLayout, CodecError> {
     let (endian, first_ifd) = parse_tiff_header(data)
         .ok_or_else(|| CodecError::MalformedContainer("无法识别 TIFF/RAW 文件头".into()))?;
 
     let mut visited = HashSet::new();
     let mut total_visits = 0usize;
     let mut candidates = Vec::new();
-    let mut orientation = ContainerOrientation::Normal;
-    let mut found_orientation = false;
+    let mut orientation = None;
 
     walk_ifd_chain(
         data,
@@ -424,16 +512,11 @@ fn parse_tiff_container(data: &[u8]) -> Result<RawPreviewExtraction, CodecError>
         &mut total_visits,
         &mut candidates,
         &mut orientation,
-        &mut found_orientation,
     )?;
 
-    // Also scan Panasonic RW2 JpgFromRaw tag (0x002E) which may live in IFD0 (handled inside walk_ifd)
-    let best = pick_best_candidate(&candidates).ok_or(CodecError::NoEmbeddedPreview)?;
-    Ok(RawPreviewExtraction {
-        jpeg_bytes: data[best.offset..best.offset + best.len].to_vec(),
-        jpeg_dims: (best.width, best.height),
+    Ok(RawLayout {
+        preview: pick_best_candidate(&candidates),
         orientation,
-        exif_in_jpeg: false,
     })
 }
 
@@ -447,8 +530,7 @@ fn walk_ifd_chain(
     visited: &mut HashSet<usize>,
     total_visits: &mut usize,
     candidates: &mut Vec<JpegCandidate>,
-    orientation: &mut ContainerOrientation,
-    found_orientation: &mut bool,
+    orientation: &mut Option<ContainerOrientation>,
 ) -> Result<(), CodecError> {
     if depth > MAX_IFD_DEPTH {
         return Ok(());
@@ -459,7 +541,9 @@ fn walk_ifd_chain(
     while current >= 8 && current + 2 <= data.len() {
         *total_visits += 1;
         if *total_visits > MAX_TOTAL_IFDS {
-            return Err(CodecError::MalformedContainer("TIFF IFD 访问总数超出安全限制".into()));
+            return Err(CodecError::MalformedContainer(
+                "TIFF IFD 访问总数超出安全限制".into(),
+            ));
         }
         chain_steps += 1;
         if chain_steps > MAX_IFD_CHAIN {
@@ -467,7 +551,9 @@ fn walk_ifd_chain(
         }
         let global_off = base_offset.saturating_add(current);
         if !visited.insert(global_off) {
-            return Err(CodecError::MalformedContainer("检测到循环 TIFF IFD 偏移".into()));
+            return Err(CodecError::MalformedContainer(
+                "检测到循环 TIFF IFD 偏移".into(),
+            ));
         }
 
         let entry_count = endian.u16(&data[current..current + 2]) as usize;
@@ -488,19 +574,12 @@ fn walk_ifd_chain(
         for i in 0..entry_count {
             let e = current + 2 + i * 12;
             let tag = endian.u16(&data[e..e + 2]);
-            let ty = endian.u16(&data[e + 2..e + 4]);
             let count = endian.u32(&data[e + 4..e + 8]) as usize;
             let val_off = endian.u32(&data[e + 8..e + 12]) as usize;
 
             match tag {
-                0x0112 if !*found_orientation => {
-                    let v = if ty == 3 {
-                        endian.u16(&data[e + 8..e + 10])
-                    } else {
-                        val_off as u16
-                    };
-                    *orientation = ContainerOrientation::from_exif(v);
-                    *found_orientation = true;
+                0x0112 if orientation.is_none() => {
+                    *orientation = orientation_entry(endian, &data[e..e + 12]);
                 }
                 0x0201 => jpg_offset = Some(val_off),
                 0x0202 => jpg_len = Some(val_off),
@@ -516,7 +595,8 @@ fn walk_ifd_chain(
                         sub_ifds.push(val_off);
                     } else if count <= 16 && val_off.saturating_add(count * 4) <= data.len() {
                         for k in 0..count {
-                            let s = endian.u32(&data[val_off + k * 4..val_off + k * 4 + 4]) as usize;
+                            let s =
+                                endian.u32(&data[val_off + k * 4..val_off + k * 4 + 4]) as usize;
                             sub_ifds.push(s);
                         }
                     }
@@ -533,8 +613,7 @@ fn walk_ifd_chain(
                         let inner_base = base_offset.saturating_add(val_off).saturating_add(10);
                         if let Some((n_endian, n_ifd)) = parse_tiff_header(inner) {
                             let mut n_candidates = Vec::new();
-                            let mut dummy_ori = ContainerOrientation::Normal;
-                            let mut dummy_found = true;
+                            let mut dummy_ori = Some(ContainerOrientation::Normal);
                             walk_ifd_chain(
                                 inner,
                                 inner_base,
@@ -545,7 +624,6 @@ fn walk_ifd_chain(
                                 total_visits,
                                 &mut n_candidates,
                                 &mut dummy_ori,
-                                &mut dummy_found,
                             )?;
                             for c in n_candidates {
                                 candidates.push(JpegCandidate {
@@ -586,7 +664,6 @@ fn walk_ifd_chain(
                     total_visits,
                     candidates,
                     orientation,
-                    found_orientation,
                 ) {
                     Ok(()) => {}
                     Err(e) if *total_visits > MAX_TOTAL_IFDS => return Err(e),
@@ -605,13 +682,10 @@ fn walk_ifd_chain(
     Ok(())
 }
 
-fn maybe_push_jpeg(
-    data: &[u8],
-    offset: usize,
-    len: usize,
-    candidates: &mut Vec<JpegCandidate>,
-) {
-    let Some(end) = offset.checked_add(len) else { return };
+fn maybe_push_jpeg(data: &[u8], offset: usize, len: usize, candidates: &mut Vec<JpegCandidate>) {
+    let Some(end) = offset.checked_add(len) else {
+        return;
+    };
     if len < 32 || end > data.len() {
         return;
     }
@@ -698,7 +772,10 @@ fn pick_best_candidate(candidates: &[JpegCandidate]) -> Option<JpegCandidate> {
 /// Extract embedded high-res JPEG from a standalone RAW file into a unique per-export
 /// subdirectory `<temp_dir>/exp_<pid>_<nanos>_<seq>/<stem>.jpg` using atomic write+rename,
 /// preventing same-stem collisions while Explorer performs asynchronous `CF_HDROP` copies.
-pub fn export_embedded_jpg_to_temp(raw_path: &Path, temp_dir: &Path) -> Result<PathBuf, CodecError> {
+pub fn export_embedded_jpg_to_temp(
+    raw_path: &Path,
+    temp_dir: &Path,
+) -> Result<PathBuf, CodecError> {
     let seq = EXPORT_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -715,15 +792,20 @@ pub fn export_embedded_jpg_to_temp(raw_path: &Path, temp_dir: &Path) -> Result<P
     let dest = unique_dir.join(format!("{stem}.jpg"));
     let part = unique_dir.join(format!("{stem}.jpg.part"));
 
-    if extracted.orientation == ContainerOrientation::Normal {
+    if extracted.exif_in_jpeg
+        || (extracted.orientation == ContainerOrientation::Normal
+            && crate::raster::read_jpeg_exif_orientation(&extracted.jpeg_bytes)
+                == ContainerOrientation::Normal)
+    {
         fs::write(&part, &extracted.jpeg_bytes)?;
         fs::rename(&part, &dest)?;
         return Ok(dest);
     }
 
     // Apply outer RAW container orientation and re-encode high-quality JPEG (q=95) atomically
-    let dyn_img = image::load_from_memory_with_format(&extracted.jpeg_bytes, image::ImageFormat::Jpeg)
-        .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+    let dyn_img =
+        image::load_from_memory_with_format(&extracted.jpeg_bytes, image::ImageFormat::Jpeg)
+            .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
     let oriented = match extracted.orientation {
         ContainerOrientation::Normal => dyn_img,
         ContainerOrientation::FlipH => dyn_img.fliph(),
@@ -734,7 +816,7 @@ pub fn export_embedded_jpg_to_temp(raw_path: &Path, temp_dir: &Path) -> Result<P
         ContainerOrientation::Transverse => dyn_img.rotate270().fliph(),
         ContainerOrientation::Rotate270 => dyn_img.rotate270(),
     };
-    let rgb = oriented.to_rgb8();
+    let rgb = oriented.into_rgb8();
     {
         let mut out = File::create(&part)?;
         let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
@@ -752,4 +834,59 @@ pub fn export_embedded_jpg_to_temp(raw_path: &Path, temp_dir: &Path) -> Result<P
     }
     fs::rename(&part, &dest)?;
     Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensor_reads_ifd0_even_without_preview_and_keeps_decoder_fallback() {
+        // Orientation=8 in a big-endian TIFF with no JPEG.
+        let mut tiff = *b"MM\x00\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x08\0\0\0\0\0\0";
+        assert_eq!(
+            sensor_orientation(&tiff, "nef", 1),
+            ContainerOrientation::Rotate270
+        );
+        let mut cr3 = (8 + tiff.len() as u32).to_be_bytes().to_vec();
+        cr3.extend_from_slice(b"CMT1");
+        cr3.extend_from_slice(&tiff);
+        assert_eq!(
+            sensor_orientation(&cr3, "cr3", 1),
+            ContainerOrientation::Rotate270
+        );
+        tiff[19] = 1;
+        assert_eq!(
+            sensor_orientation(&tiff, "dng", 6),
+            ContainerOrientation::Normal
+        );
+        tiff[19] = 0;
+        assert_eq!(
+            sensor_orientation(&tiff, "dng", 6),
+            ContainerOrientation::Rotate90
+        );
+        assert_eq!(
+            sensor_orientation(&[], "raf", 3),
+            ContainerOrientation::Rotate180
+        );
+    }
+
+    #[test]
+    fn sensor_reads_raf_jpeg_exif_without_decoding_pixels() {
+        // A header-only JPEG. APP1 contains Orientation=6. No entropy-coded image data.
+        let mut jpg = b"\xff\xd8\xff\xe1\x00\x22Exif\0\0".to_vec();
+        jpg.extend_from_slice(
+            b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0",
+        );
+        jpg.extend_from_slice(b"\xff\xc0\0\x0b\x08\0\x18\0\x20\x01\x01\x11\0\xff\xd9");
+        let mut raf = vec![0u8; 0x94];
+        raf[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        raf[0x54..0x58].copy_from_slice(&0x94u32.to_be_bytes());
+        raf[0x58..0x5c].copy_from_slice(&(jpg.len() as u32).to_be_bytes());
+        raf.extend_from_slice(&jpg);
+        assert_eq!(
+            sensor_orientation(&raf, "RAF", 1),
+            ContainerOrientation::Rotate90
+        );
+    }
 }

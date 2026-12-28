@@ -22,7 +22,7 @@ fn test_hdrop_payload_encodes_utf16_chinese_and_multi_file_paths_with_double_nul
     assert_eq!(f_wide, 1);
 
     let wide_slice: Vec<u16> = payload[20..]
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     // Must end with double null terminator (0, 0)

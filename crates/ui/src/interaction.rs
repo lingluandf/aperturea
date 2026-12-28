@@ -94,6 +94,12 @@ impl<T> BoundedThumbAtlas<T> {
         self.entries.get(path)
     }
 
+    pub fn remove(&mut self, path: &PathBuf) -> Option<Arc<T>> {
+        let handle = self.entries.remove(path)?;
+        self.order.retain(|p| p != path);
+        Some(handle)
+    }
+
     /// Inserts a thumbnail texture and returns any replaced or LRU-evicted handle for safe GPU retirement.
     pub fn insert(&mut self, path: PathBuf, handle: Arc<T>) -> Option<Arc<T>> {
         let mut evicted = self.entries.insert(path.clone(), handle);

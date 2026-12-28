@@ -102,13 +102,80 @@ pub fn pill_button(
         .active(move |s| s.bg(active_bg).pt(px(1.0)));
 
     if let Some(ic) = leading_icon {
-        el = el.child(svg_icon(ic, 14.5, fg));
+        el = el.child(svg_icon(ic, 15.5, fg));
     }
     el = el.child(label.into());
     if let Some(ic) = trailing_icon {
-        el = el.child(svg_icon(ic, 12.0, palette.text_secondary));
+        el = el.child(svg_icon(ic, 12.5, palette.text_secondary));
     }
     el
+}
+
+/// Solid high-contrast accent CTA button for modal primary confirmation actions.
+pub fn primary_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    leading_icon: Option<&'static [u8]>,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    let white = gpui::rgb(0xFFFFFF);
+    let hover_bg = if palette.is_dark {
+        gpui::rgb(0x5E9AFF)
+    } else {
+        gpui::rgb(0x1565C0)
+    };
+    let mut el = div()
+        .id(id.into())
+        .h(px(32.0))
+        .px(px(14.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .bg(palette.accent)
+        .text_size(px(12.5))
+        .text_color(white)
+        .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.opacity(0.9).pt(px(1.0)));
+
+    if let Some(ic) = leading_icon {
+        el = el.child(svg_icon(ic, 15.0, white));
+    }
+    el = el.child(label.into());
+    el
+}
+
+/// Sleek Fluent bottom-underline tab button for Settings navigation.
+pub fn tab_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    let fg = if active {
+        palette.accent
+    } else {
+        palette.text_secondary
+    };
+    let hover_fg = palette.text_primary;
+    div()
+        .id(id.into())
+        .h(px(32.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .border_b_2()
+        .border_color(if active {
+            palette.accent
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .text_size(px(13.0))
+        .text_color(fg)
+        .hover(move |s| s.text_color(hover_fg))
+        .child(label.into())
 }
 
 pub fn menu_item_row(
@@ -119,10 +186,35 @@ pub fn menu_item_row(
     has_submenu: bool,
     palette: &ThemePalette,
 ) -> Stateful<Div> {
+    menu_item_row_colored(id, label, shortcut, checked, has_submenu, palette.text_primary, palette)
+}
+
+pub fn menu_item_row_danger(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    let red = if palette.is_dark {
+        gpui::rgb(0xFF6B6B)
+    } else {
+        gpui::rgb(0xDC2626)
+    };
+    menu_item_row_colored(id, label, shortcut, false, false, red, palette)
+}
+
+fn menu_item_row_colored(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    checked: bool,
+    has_submenu: bool,
+    text_color: Rgba,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
     let hover_bg = palette.pill_hover;
     let active_bg = palette.pill_active;
-    let text_primary = palette.text_primary;
-    let text_muted = palette.text_muted;
+    let text_secondary = palette.text_secondary;
     let accent = palette.accent;
 
     let mut row = div()
@@ -135,27 +227,39 @@ pub fn menu_item_row(
         .items_center()
         .justify_between()
         .gap(px(12.0))
+        .overflow_hidden()
         .cursor_pointer()
         .text_size(px(12.5))
-        .text_color(text_primary)
+        .text_color(text_color)
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg));
 
-    let mut left = div().flex().items_center().gap(px(8.0));
+    let mut left = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap();
     if checked {
         left = left.child(svg_icon(crate::icons::ICON_CHECK, 13.0, accent));
     } else {
-        left = left.child(div().w(px(13.0)));
+        left = left.child(div().w(px(13.0)).flex_shrink_0());
     }
     left = left.child(label.into());
     row = row.child(left);
 
-    let mut right = div().flex().items_center().gap(px(6.0));
+    let mut right = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .flex_shrink_0()
+        .whitespace_nowrap();
     if let Some(sc) = shortcut {
-        right = right.child(div().text_size(px(11.0)).text_color(text_muted).child(sc));
+        right = right.child(div().text_size(px(11.0)).text_color(text_secondary).child(sc));
     }
     if has_submenu {
-        right = right.child(svg_icon(crate::icons::ICON_CHEVRON_RIGHT, 12.0, text_muted));
+        right = right.child(svg_icon(crate::icons::ICON_CHEVRON_RIGHT, 13.0, text_secondary));
     }
     row = row.child(right);
     row

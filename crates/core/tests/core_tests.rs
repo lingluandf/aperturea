@@ -10,7 +10,7 @@ use lumaview_core::formats::{
 };
 use lumaview_core::scanner::{ActiveLayer, SortKey, SortOrder, find_entry_index, scan_directory};
 use lumaview_core::state::{
-    CompareModeState, RenameValidationError, ResolvedDragTarget, TransformState,
+    CompareModeState, RenameValidationError, ResolvedDragTarget, TransformState, ViewerState,
     resolve_delete_targets, resolve_drag_targets, resolve_open_with_target, resolve_rename_targets,
 };
 
@@ -103,8 +103,10 @@ fn test_drag_target_resolution_decoupled_from_preview() {
     let paired = &entries[0];
 
     // Even when previewing CompanionJpg, user policy controls what gets copied!
-    let mut cfg = AppConfig::default();
-    cfg.paired_drag_policy = PairedDragPolicy::PreferRaw;
+    let mut cfg = AppConfig {
+        paired_drag_policy: PairedDragPolicy::PreferRaw,
+        ..Default::default()
+    };
     assert_eq!(
         resolve_drag_targets(paired, ActiveLayer::CompanionJpg, &cfg),
         ResolvedDragTarget::PhysicalFiles(vec![raw.clone()])
@@ -229,6 +231,40 @@ fn test_2up_pin_left_browse_right_and_transform_state() {
 }
 
 #[test]
+fn viewer_steps_keep_wrap_direction_and_compare_layers_in_sync() {
+    let mut state = ViewerState::default();
+    assert_eq!(state.step(1, false), None);
+    assert_eq!(state.current_path(), None);
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.png", "b.jpg", "b.nef", "c.png"] {
+        fs::write(dir.path().join(name), b"stub").unwrap();
+    }
+    state.entries = scan_directory(dir.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    assert_eq!(state.step(-1, false), Some(1));
+    assert_eq!((state.current_index, state.last_direction), (2, -1));
+    assert_eq!(state.step(1, false), Some(2));
+    assert_eq!((state.current_index, state.last_direction), (0, 1));
+
+    state.compare = Some(CompareModeState::enter(0, 3));
+    assert_eq!(state.navigate_to(2, false), 3);
+    assert_eq!(state.compare.unwrap().right_index, 2);
+    // A filmstrip click on the pinned photo must not overwrite the right selection.
+    assert_eq!(state.navigate_to(0, true), 3);
+    assert_eq!(state.current_index, 2);
+    assert_eq!(state.step(1, true), Some(4));
+    assert_eq!(state.current_index, state.compare.unwrap().right_index);
+    assert_eq!((state.current_index, state.last_direction), (1, 1));
+    assert_eq!(state.active_layer, ActiveLayer::RawTrueSensor);
+    assert_eq!(state.current_path().unwrap(), dir.path().join("b.nef"));
+    assert_eq!(state.step(-1, true), Some(5));
+    assert_eq!((state.current_index, state.last_direction), (2, -1));
+    assert_eq!(state.active_layer, ActiveLayer::StandaloneRaster);
+    assert_eq!(state.step(1, false), Some(6));
+    assert_eq!(state.active_layer, ActiveLayer::CompanionJpg);
+    assert_eq!(state.current_path().unwrap(), dir.path().join("b.jpg"));
+}
+
+#[test]
 fn test_config_roundtrip_toml() {
     let mut cfg = AppConfig::default();
     assert_eq!(cfg.theme, ThemeMode::Dark);
@@ -279,4 +315,22 @@ fn test_compare_mode_entry_removal_updates_indices_and_exits_when_under_two() {
     };
     let out3 = cmp3.on_entry_removed(1, 1);
     assert_eq!(out3, CompareRemovalOutcome::ExitCompare { remaining_index: 0 });
+}
+
+#[test]
+fn paired_layers_use_independent_versions_without_changing_sort_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("one.NEF");
+    fs::write(&raw, b"raw123").unwrap();
+    fs::write(dir.path().join("one.JPG"), b"jpg").unwrap();
+    let scan = || scan_directory(dir.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap().remove(0);
+    let entry = scan();
+    let jpg = entry.version_for_layer(ActiveLayer::CompanionJpg);
+    assert_eq!(entry.size_bytes, 9);
+    assert_eq!(jpg.size_bytes, 3);
+    assert_eq!(entry.version_for_layer(ActiveLayer::RawTrueSensor).size_bytes, 6);
+    fs::write(raw, b"replacement").unwrap();
+    let next = scan();
+    assert_eq!(next.version_for_layer(next.default_layer()), jpg);
+    assert_ne!(entry.version_for_layer(ActiveLayer::RawEmbeddedPreview), next.version_for_layer(ActiveLayer::RawEmbeddedPreview));
 }

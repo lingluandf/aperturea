@@ -15,14 +15,15 @@ pub fn apply_transform_bgra(frame: &DecodedFrame, tr: TransformState) -> Decoded
     if tr.is_identity() {
         return frame.clone();
     }
-    let mut cur = frame.bgra_pixels.as_ref().clone();
+    let src = frame.bgra_pixels.as_slice();
     let mut w = frame.width as usize;
     let mut h = frame.height as usize;
 
-    // 1. Apply 90° clockwise turns
-    match tr.quarter_turns % 4 {
+    // Read rotations straight from the shared frame. Only a flip without rotation
+    // needs a writable copy of the original pixels.
+    let mut cur = match tr.quarter_turns % 4 {
         1 => {
-            let mut dst = vec![0u8; cur.len()];
+            let mut dst = vec![0u8; src.len()];
             let new_w = h;
             let new_h = w;
             dst.par_chunks_mut(new_w * 4)
@@ -33,28 +34,28 @@ pub fn apply_transform_bgra(frame: &DecodedFrame, tr: TransformState) -> Decoded
                         let oy = h - 1 - nx;
                         let si = (oy * w + ox) * 4;
                         let di = nx * 4;
-                        row[di..di + 4].copy_from_slice(&cur[si..si + 4]);
+                        row[di..di + 4].copy_from_slice(&src[si..si + 4]);
                     }
                 });
-            cur = dst;
             w = new_w;
             h = new_h;
+            dst
         }
         2 => {
-            let mut dst = vec![0u8; cur.len()];
+            let mut dst = vec![0u8; src.len()];
             dst.par_chunks_mut(w * 4).enumerate().for_each(|(ny, row)| {
                 let oy = h - 1 - ny;
                 for nx in 0..w {
                     let ox = w - 1 - nx;
                     let si = (oy * w + ox) * 4;
                     let di = nx * 4;
-                    row[di..di + 4].copy_from_slice(&cur[si..si + 4]);
+                    row[di..di + 4].copy_from_slice(&src[si..si + 4]);
                 }
             });
-            cur = dst;
+            dst
         }
         3 => {
-            let mut dst = vec![0u8; cur.len()];
+            let mut dst = vec![0u8; src.len()];
             let new_w = h;
             let new_h = w;
             dst.par_chunks_mut(new_w * 4)
@@ -65,15 +66,15 @@ pub fn apply_transform_bgra(frame: &DecodedFrame, tr: TransformState) -> Decoded
                         let oy = nx;
                         let si = (oy * w + ox) * 4;
                         let di = nx * 4;
-                        row[di..di + 4].copy_from_slice(&cur[si..si + 4]);
+                        row[di..di + 4].copy_from_slice(&src[si..si + 4]);
                     }
                 });
-            cur = dst;
             w = new_w;
             h = new_h;
+            dst
         }
-        _ => {}
-    }
+        _ => src.to_vec(),
+    };
 
     // 2. Apply horizontal mirror
     if tr.flip_h {
@@ -185,7 +186,7 @@ pub fn crop_roi_bgra(
 /// Atomically save the transformed visible frame to PNG/JPG/WebP/BMP/TIFF without touching the original file.
 pub fn save_visible_image(frame: &DecodedFrame, dest: &Path) -> Result<(), CodecError> {
     let mut rgba = frame.bgra_pixels.as_ref().clone();
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let img = image::RgbaImage::from_raw(frame.width, frame.height, rgba)

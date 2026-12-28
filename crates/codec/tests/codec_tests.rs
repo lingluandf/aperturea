@@ -5,11 +5,12 @@ use image::{ImageBuffer, ImageFormat, Rgb};
 use lumaview_codec::analyze::{
     build_clipping_overlay, build_focus_peaking_overlay, compute_histogram, compute_sharpness_score,
 };
+use lumaview_codec::raster::{apply_orientation_to_frame, decode_display_frame, decode_thumbnail};
 use lumaview_codec::raw_preview::{
     ContainerOrientation, export_embedded_jpg_to_temp, extract_embedded_preview_bytes,
 };
 use lumaview_codec::transform::{apply_transform_bgra, crop_roi_bgra};
-use lumaview_codec::{CodecError, ColorSpaceInfo, DecodeSource, DecodedFrame};
+use lumaview_codec::{CodecError, ColorSpaceInfo, DecodeMode, DecodeSource, DecodedFrame};
 use lumaview_core::state::TransformState;
 
 fn make_jpeg_bytes(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
@@ -57,8 +58,12 @@ fn inject_jpeg_exif_orientation(jpeg: &[u8], orientation: u16) -> Vec<u8> {
 /// Build a synthetic little-endian TIFF/NEF-like container with a tiny 160x120 thumbnail in IFD0
 /// and a high-res 1600x1200 preview JPEG in IFD1, plus outer Orientation=6 (90° CW).
 fn make_synthetic_nef(orientation: u16) -> Vec<u8> {
-    let small_jpg = make_jpeg_bytes(160, 120, [20, 20, 20]);
     let large_jpg = make_jpeg_bytes(1600, 1200, [40, 120, 200]);
+    nef_with_preview(orientation, &large_jpg)
+}
+
+fn nef_with_preview(orientation: u16, large_jpg: &[u8]) -> Vec<u8> {
+    let small_jpg = make_jpeg_bytes(160, 120, [20, 20, 20]);
 
     // Header (8) + IFD0 (2 + 3*12 + 4 = 42) + IFD1 (2 + 2*12 + 4 = 30) = 80
     let ifd0_off: u32 = 8;
@@ -92,7 +97,7 @@ fn make_synthetic_nef(orientation: u16) -> Vec<u8> {
 
     assert_eq!(out.len(), small_off as usize);
     out.extend_from_slice(&small_jpg);
-    out.extend_from_slice(&large_jpg);
+    out.extend_from_slice(large_jpg);
     out
 }
 
@@ -151,6 +156,68 @@ fn make_synthetic_raf(inner_orientation: u16) -> Vec<u8> {
 }
 
 #[test]
+fn exif_transforms_preserve_pixel_order_and_oriented_original_dimensions() {
+    let frame = DecodedFrame {
+        width: 2,
+        height: 3,
+        orig_width: 20,
+        orig_height: 30,
+        bgra_pixels: Arc::new((1..=6).flat_map(|n| [n, 0, 0, 255]).collect()),
+        source: DecodeSource::RawFullSensor,
+        color_space: ColorSpaceInfo::Srgb,
+    };
+    for (tag, pixels) in [
+        (1, [1, 2, 3, 4, 5, 6]),
+        (2, [2, 1, 4, 3, 6, 5]),
+        (3, [6, 5, 4, 3, 2, 1]),
+        (4, [5, 6, 3, 4, 1, 2]),
+        (5, [1, 3, 5, 2, 4, 6]),
+        (6, [5, 3, 1, 6, 4, 2]),
+        (7, [6, 4, 2, 5, 3, 1]),
+        (8, [2, 4, 6, 1, 3, 5]),
+    ] {
+        let result =
+            apply_orientation_to_frame(frame.clone(), ContainerOrientation::from_exif(tag));
+        let expected = if tag < 5 { (2, 3) } else { (3, 2) };
+        assert_eq!((result.width, result.height), expected);
+        assert_eq!(
+            (result.orig_width, result.orig_height),
+            (expected.0 * 10, expected.1 * 10)
+        );
+        assert!(
+            result.bgra_pixels.iter().step_by(4).copied().eq(pixels),
+            "tag {tag}"
+        );
+    }
+}
+
+#[test]
+fn raw_thumbnail_matches_display_with_inner_and_outer_orientation_tags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("portrait.NEF");
+    let jpg = inject_jpeg_exif_orientation(&make_jpeg_bytes(320, 200, [25, 75, 125]), 6);
+    // Invalid/missing outer tag falls back to JPEG. Valid outer tags win, including Normal.
+    for (outer, expected, small) in [
+        (0, (200, 320), (50, 80)),
+        (1, (320, 200), (80, 50)),
+        (6, (200, 320), (50, 80)),
+        (8, (200, 320), (50, 80)),
+    ] {
+        std::fs::write(&path, nef_with_preview(outer, &jpg)).unwrap();
+        let display = decode_display_frame(&path, 0, None, DecodeMode::FastPreview).unwrap();
+        let thumb = decode_thumbnail(&path, 80).unwrap();
+        assert_eq!((display.width, display.height), expected);
+        assert_eq!((thumb.orig_width, thumb.orig_height), expected);
+        assert_eq!((thumb.width, thumb.height), small);
+        assert_eq!(thumb.source, DecodeSource::RawEmbeddedJpg);
+        let exported = export_embedded_jpg_to_temp(&path, tmp.path()).unwrap();
+        let exported_frame =
+            decode_display_frame(&exported, 0, None, DecodeMode::FastPreview).unwrap();
+        assert_eq!((exported_frame.width, exported_frame.height), expected);
+    }
+}
+
+#[test]
 fn test_tiff_container_skips_160px_thumb_and_picks_highres_preview_with_outer_orientation() {
     let nef = make_synthetic_nef(6);
     let extracted = extract_embedded_preview_bytes(&nef, "nef").unwrap();
@@ -185,6 +252,9 @@ fn test_raf_container_uses_inner_jpeg_orientation_without_double_rotation() {
         lumaview_codec::DecodeMode::FastPreview,
     )
     .unwrap();
+    let thumb = decode_thumbnail(&raf_path, 240).unwrap();
+    assert_eq!((thumb.width, thumb.height), (160, 240));
+    assert_eq!((thumb.orig_width, thumb.orig_height), (1066, 1600));
     // 1600x1066 rotated 90° ONCE => portrait (width < height)
     assert!(
         frame.width < frame.height,
@@ -204,7 +274,10 @@ fn test_malformed_and_cyclic_containers_return_error_without_panic_or_hang() {
     cyclic.extend_from_slice(&0u16.to_le_bytes()); // 0 entries
     cyclic.extend_from_slice(&8u32.to_le_bytes()); // cyclic next_ifd = 8!
     let res = extract_embedded_preview_bytes(&cyclic, "nef");
-    assert!(matches!(res, Err(CodecError::NoEmbeddedPreview | CodecError::MalformedContainer(_))));
+    assert!(matches!(
+        res,
+        Err(CodecError::NoEmbeddedPreview | CodecError::MalformedContainer(_))
+    ));
 
     // Truncated CR3 box
     let bad_cr3 = b"\x00\x00\x00\x00ftypcrx ";
@@ -294,16 +367,19 @@ fn test_histogram_sharpness_focus_peaking_and_clipping_overlays() {
 
     let s1 = compute_sharpness_score(&sharp_frame);
     let s2 = compute_sharpness_score(&flat_frame);
-    assert!(s1 > s2 + 10.0, "checkerboard sharpness {s1} must far exceed flat {s2}");
+    assert!(
+        s1 > s2 + 10.0,
+        "checkerboard sharpness {s1} must far exceed flat {s2}"
+    );
 
     let hist = compute_histogram(&sharp_frame);
     assert!(hist.luma[0] > 0 && hist.luma[255] > 0);
 
     let peak = build_focus_peaking_overlay(&sharp_frame, 0.5, [0, 255, 0, 200]);
-    assert!(peak.chunks_exact(4).any(|px| px[3] > 0));
+    assert!(peak.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
 
     let clip = build_clipping_overlay(&sharp_frame);
-    assert!(clip.chunks_exact(4).any(|px| px[3] > 0));
+    assert!(clip.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
 }
 
 #[test]
