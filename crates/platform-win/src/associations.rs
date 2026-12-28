@@ -1,0 +1,472 @@
+//! Compliant Windows 10/11 Open With & Default Apps registration (`HKCU` / `HKLM`).
+//! Never tampers with Windows cryptographic `UserChoice` hashes.
+
+use std::path::Path;
+
+use crate::PlatformError;
+
+pub const DEFAULT_APP_ID: &str = "LumaView";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssociationScope {
+    CurrentUser,
+    AllUsers,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionAssocStatus {
+    pub ext: String,
+    pub registered: bool,
+    pub is_default: bool,
+    pub current_handler: String,
+}
+
+pub fn register_file_associations(
+    exe_path: &Path,
+    exts: &[&str],
+    scope: AssociationScope,
+) -> Result<usize, PlatformError> {
+    register_file_associations_with_app_id(DEFAULT_APP_ID, exe_path, exts, scope)
+}
+
+pub fn unregister_file_associations(
+    exts: &[&str],
+    scope: AssociationScope,
+) -> Result<(), PlatformError> {
+    unregister_file_associations_with_app_id(DEFAULT_APP_ID, exts, scope)
+}
+
+#[cfg(windows)]
+pub fn register_file_associations_with_app_id(
+    app_id: &str,
+    exe_path: &Path,
+    exts: &[&str],
+    scope: AssociationScope,
+) -> Result<usize, PlatformError> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+
+    let root = match scope {
+        AssociationScope::CurrentUser => HKEY_CURRENT_USER,
+        AssociationScope::AllUsers => HKEY_LOCAL_MACHINE,
+    };
+
+    let exe_str = exe_path.to_string_lossy().to_string();
+    let prog_id = format!("{app_id}.Image");
+    let icon_val = format!("{exe_str},0");
+    let open_cmd = format!("\"{exe_str}\" \"%1\"");
+
+    // 1. Register shared ProgID under Software\Classes\<AppId>.Image
+    set_reg_sz(root, &format!(r"Software\Classes\{prog_id}"), "", &format!("{app_id} 图像"))?;
+    set_reg_sz(
+        root,
+        &format!(r"Software\Classes\{prog_id}\DefaultIcon"),
+        "",
+        &icon_val,
+    )?;
+    set_reg_sz(
+        root,
+        &format!(r"Software\Classes\{prog_id}\shell\open"),
+        "FriendlyAppName",
+        app_id,
+    )?;
+    set_reg_sz(
+        root,
+        &format!(r"Software\Classes\{prog_id}\shell\open\command"),
+        "",
+        &open_cmd,
+    )?;
+
+    // 2. Register Capabilities & RegisteredApplications
+    let cap_key = format!(r"Software\{app_id}\Capabilities");
+    set_reg_sz(root, &cap_key, "ApplicationName", app_id)?;
+    set_reg_sz(
+        root,
+        &cap_key,
+        "ApplicationDescription",
+        "极速纯原生相机 RAW 与专业图片查看器",
+    )?;
+    set_reg_sz(root, &cap_key, "ApplicationIcon", &icon_val)?;
+    set_reg_sz(root, r"Software\RegisteredApplications", app_id, &cap_key)?;
+
+    // 3. Register each extension in OpenWithProgids + Capabilities\FileAssociations
+    let assoc_key = format!(r"{cap_key}\FileAssociations");
+    let mut count = 0usize;
+    for ext in exts {
+        let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            continue;
+        }
+        let dot_ext = format!(".{clean}");
+        set_reg_none(
+            root,
+            &format!(r"Software\Classes\{dot_ext}\OpenWithProgids"),
+            &prog_id,
+        )?;
+        set_reg_sz(root, &assoc_key, &dot_ext, &prog_id)?;
+        count += 1;
+    }
+
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+
+    Ok(count)
+}
+
+#[cfg(windows)]
+pub fn unregister_file_associations_with_app_id(
+    app_id: &str,
+    exts: &[&str],
+    scope: AssociationScope,
+) -> Result<(), PlatformError> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+
+    let root = match scope {
+        AssociationScope::CurrentUser => HKEY_CURRENT_USER,
+        AssociationScope::AllUsers => HKEY_LOCAL_MACHINE,
+    };
+    let prog_id = format!("{app_id}.Image");
+
+    for ext in exts {
+        let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+        if clean.is_empty() {
+            continue;
+        }
+        let _ = delete_reg_value(
+            root,
+            &format!(r"Software\Classes\.{clean}\OpenWithProgids"),
+            &prog_id,
+        );
+    }
+    let _ = delete_reg_value(root, r"Software\RegisteredApplications", app_id);
+    let _ = delete_reg_tree(root, &format!(r"Software\{app_id}"));
+    let _ = delete_reg_tree(root, &format!(r"Software\Classes\{prog_id}"));
+
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn query_association_status(exts: &[&str]) -> Vec<ExtensionAssocStatus> {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    let prog_id = format!("{DEFAULT_APP_ID}.Image");
+    let mut out = Vec::with_capacity(exts.len());
+    for ext in exts {
+        let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+        let dot = format!(".{clean}");
+        let registered = read_reg_sz(
+            HKEY_CURRENT_USER,
+            &format!(r"Software\{DEFAULT_APP_ID}\Capabilities\FileAssociations"),
+            &dot,
+        )
+        .is_some();
+
+        let current_prog = read_reg_sz(
+            HKEY_CURRENT_USER,
+            &format!(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{dot}\UserChoice"
+            ),
+            "ProgId",
+        )
+        .unwrap_or_else(|| "未设置".into());
+
+        let is_default = current_prog.eq_ignore_ascii_case(&prog_id);
+        let current_handler = if is_default {
+            "LumaView".into()
+        } else {
+            current_prog
+        };
+
+        out.push(ExtensionAssocStatus {
+            ext: clean,
+            registered,
+            is_default,
+            current_handler,
+        });
+    }
+    out
+}
+
+#[cfg(windows)]
+pub fn open_windows_default_apps_page(scope: AssociationScope) -> Result<(), PlatformError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    let uri = match scope {
+        AssociationScope::CurrentUser => {
+            format!("ms-settings:defaultapps?registeredAppUser={DEFAULT_APP_ID}")
+        }
+        AssociationScope::AllUsers => {
+            format!("ms-settings:defaultapps?registeredAppMachine={DEFAULT_APP_ID}")
+        }
+    };
+    let wide_op: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_uri: Vec<u16> = std::ffi::OsStr::new(&uri)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let h = ShellExecuteW(
+            None,
+            PCWSTR(wide_op.as_ptr()),
+            PCWSTR(wide_uri.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if (h.0 as isize) <= 32 {
+            return Err(PlatformError::Win32(format!(
+                "打开 Windows 默认应用设置页失败 (code={})",
+                h.0 as isize
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn set_reg_sz(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    name: &str,
+    value: &str,
+) -> Result<(), PlatformError> {
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+        RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    let sub_w = to_wide(subkey);
+    let name_w = to_wide(name);
+    let val_w = to_wide(value);
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2) };
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let st = RegCreateKeyExW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if st.is_err() {
+            return Err(PlatformError::Win32(format!(
+                "RegCreateKeyExW({subkey}) failed: {st:?}"
+            )));
+        }
+        let name_ptr = if name.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(name_w.as_ptr())
+        };
+        let st2 = RegSetValueExW(hkey, name_ptr, Some(0), REG_SZ, Some(bytes));
+        let _ = RegCloseKey(hkey);
+        if st2.is_err() {
+            return Err(PlatformError::Win32(format!(
+                "RegSetValueExW({subkey}\\{name}) failed: {st2:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_reg_none(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    name: &str,
+) -> Result<(), PlatformError> {
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_WRITE, REG_NONE, REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW,
+        RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    let sub_w = to_wide(subkey);
+    let name_w = to_wide(name);
+    unsafe {
+        let mut hkey = HKEY::default();
+        let st = RegCreateKeyExW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if st.is_err() {
+            return Err(PlatformError::Win32(format!(
+                "RegCreateKeyExW({subkey}) failed: {st:?}"
+            )));
+        }
+        let st2 = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), Some(0), REG_NONE, Some(&[]));
+        let _ = RegCloseKey(hkey);
+        if st2.is_err() {
+            return Err(PlatformError::Win32(format!(
+                "RegSetValueExW({subkey}\\{name}) failed: {st2:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_reg_sz(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    name: &str,
+) -> Option<String> {
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW,
+    };
+    use windows::core::PCWSTR;
+
+    let sub_w = to_wide(subkey);
+    let name_w = to_wide(name);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut buf_bytes = 0u32;
+        let name_ptr = if name.is_empty() {
+            PCWSTR::null()
+        } else {
+            PCWSTR(name_w.as_ptr())
+        };
+        if RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            name_ptr,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut buf_bytes),
+        )
+        .is_err()
+            || buf_bytes < 2
+        {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut wide = vec![0u16; (buf_bytes as usize + 1) / 2];
+        let ok = RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            name_ptr,
+            RRF_RT_REG_SZ,
+            None,
+            Some(wide.as_mut_ptr() as *mut _),
+            Some(&mut buf_bytes),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok {
+            return None;
+        }
+        while wide.last() == Some(&0) {
+            wide.pop();
+        }
+        String::from_utf16(&wide).ok()
+    }
+}
+
+#[cfg(windows)]
+fn delete_reg_value(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    name: &str,
+) -> Result<(), PlatformError> {
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_WRITE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    };
+    use windows::core::PCWSTR;
+
+    let sub_w = to_wide(subkey);
+    let name_w = to_wide(name);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_WRITE, &mut hkey).is_ok() {
+            let _ = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_reg_tree(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+) -> Result<(), PlatformError> {
+    use windows::Win32::System::Registry::RegDeleteTreeW;
+    use windows::core::PCWSTR;
+
+    let sub_w = to_wide(subkey);
+    unsafe {
+        let _ = RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn register_file_associations_with_app_id(
+    _app_id: &str,
+    _exe_path: &Path,
+    exts: &[&str],
+    _scope: AssociationScope,
+) -> Result<usize, PlatformError> {
+    Ok(exts.len())
+}
+
+#[cfg(not(windows))]
+pub fn unregister_file_associations_with_app_id(
+    _app_id: &str,
+    _exts: &[&str],
+    _scope: AssociationScope,
+) -> Result<(), PlatformError> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn query_association_status(exts: &[&str]) -> Vec<ExtensionAssocStatus> {
+    exts.iter()
+        .map(|e| ExtensionAssocStatus {
+            ext: (*e).to_owned(),
+            registered: false,
+            is_default: false,
+            current_handler: "未设置".into(),
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+pub fn open_windows_default_apps_page(_scope: AssociationScope) -> Result<(), PlatformError> {
+    Ok(())
+}

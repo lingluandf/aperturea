@@ -1,0 +1,254 @@
+//! Windows native OLE COM drag-out copy (`CF_HDROP` + `DROPEFFECT_COPY` only).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::PlatformError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragOutcome {
+    Copied,
+    Cancelled,
+}
+
+/// Build the raw `DROPFILES` + UTF-16 double-null-terminated payload for Windows `CF_HDROP`.
+/// Header layout (20 bytes):
+/// - `pFiles: u32` = 20
+/// - `pt.x: i32` = 0
+/// - `pt.y: i32` = 0
+/// - `fNC: u32` = 0
+/// - `fWide: u32` = 1 (UTF-16LE Unicode paths)
+pub fn build_hdrop_payload(paths: &[PathBuf]) -> Vec<u8> {
+    let mut wide_units: Vec<u16> = Vec::new();
+    for p in paths {
+        let s = p.to_string_lossy();
+        wide_units.extend(s.encode_utf16());
+        wide_units.push(0);
+    }
+    wide_units.push(0); // final double-null terminator
+
+    let header_len = 20u32;
+    let mut buf = Vec::with_capacity(header_len as usize + wide_units.len() * 2);
+    buf.extend_from_slice(&header_len.to_le_bytes()); // pFiles
+    buf.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    buf.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    buf.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    buf.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE
+    for u in wide_units {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf
+}
+
+/// Remove stale temporary embedded-JPG drag exports older than `max_age`
+/// (called at startup/exit so Explorer always finishes async copies cleanly).
+pub fn cleanup_stale_drag_exports(temp_dir: &Path, max_age: Duration) {
+    let Ok(rd) = fs::read_dir(temp_dir) else { return };
+    let now = SystemTime::now();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or_default() > max_age
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn start_copy_drag(paths: Vec<PathBuf>) -> Result<DragOutcome, PlatformError> {
+    if paths.is_empty() {
+        return Err(PlatformError::EmptyTargets);
+    }
+    let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
+        return Err(PlatformError::EmptyTargets);
+    }
+
+    let payload = build_hdrop_payload(&existing);
+
+    // Run native OLE DoDragDrop on a dedicated STA thread so GPUI render loop doesn't freeze.
+    let handle = std::thread::spawn(move || unsafe { run_ole_copy_drag(payload) });
+    match handle.join() {
+        Ok(res) => res,
+        Err(_) => Err(PlatformError::Win32("OLE 拖拽线程异常终止".into())),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn start_copy_drag(paths: Vec<PathBuf>) -> Result<DragOutcome, PlatformError> {
+    if paths.is_empty() {
+        return Err(PlatformError::EmptyTargets);
+    }
+    Ok(DragOutcome::Cancelled)
+}
+
+#[cfg(windows)]
+unsafe fn run_ole_copy_drag(payload: Vec<u8>) -> Result<DragOutcome, PlatformError> {
+    use windows::Win32::Foundation::{
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_NOTIMPL,
+        HGLOBAL, S_OK,
+    };
+    use windows::Win32::System::Com::{
+        DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+        IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    };
+    use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::{
+        CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource,
+        IDropSource_Impl, OleInitialize, OleUninitialize,
+    };
+    use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+    use windows::core::{BOOL, Error, HRESULT, Ref, implement};
+
+    #[implement(IDropSource)]
+    struct CopyDropSource;
+
+    impl IDropSource_Impl for CopyDropSource_Impl {
+        fn QueryContinueDrag(
+            &self,
+            fescapepressed: BOOL,
+            grfkeystate: MODIFIERKEYS_FLAGS,
+        ) -> HRESULT {
+            if fescapepressed.as_bool() {
+                return DRAGDROP_S_CANCEL;
+            }
+            if (grfkeystate.0 & MK_LBUTTON.0) == 0 {
+                return DRAGDROP_S_DROP;
+            }
+            S_OK
+        }
+
+        fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+
+    #[implement(IDataObject)]
+    struct HdropDataObject {
+        payload: Vec<u8>,
+    }
+
+    impl HdropDataObject {
+        fn is_hdrop(fmt: *const FORMATETC) -> bool {
+            if fmt.is_null() {
+                return false;
+            }
+            let f = unsafe { &*fmt };
+            f.cfFormat == CF_HDROP.0 && (f.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
+        }
+    }
+
+    impl IDataObject_Impl for HdropDataObject_Impl {
+        fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+            if !HdropDataObject::is_hdrop(pformatetcin) {
+                return Err(Error::from(DV_E_FORMATETC));
+            }
+            unsafe {
+                let hglobal: HGLOBAL = GlobalAlloc(GHND, self.payload.len())?;
+                let ptr = GlobalLock(hglobal) as *mut u8;
+                if ptr.is_null() {
+                    return Err(Error::from_win32());
+                }
+                std::ptr::copy_nonoverlapping(self.payload.as_ptr(), ptr, self.payload.len());
+                let _ = GlobalUnlock(hglobal);
+
+                Ok(STGMEDIUM {
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    u: STGMEDIUM_0 { hGlobal: hglobal },
+                    pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                })
+            }
+        }
+
+        fn GetDataHere(
+            &self,
+            _pformatetc: *const FORMATETC,
+            _pmedium: *mut STGMEDIUM,
+        ) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+            if HdropDataObject::is_hdrop(pformatetc) {
+                S_OK
+            } else {
+                DV_E_FORMATETC
+            }
+        }
+
+        fn GetCanonicalFormatEtc(
+            &self,
+            _pformatectin: *const FORMATETC,
+            pformatetcout: *mut FORMATETC,
+        ) -> HRESULT {
+            if !pformatetcout.is_null() {
+                unsafe {
+                    (*pformatetcout).ptd = std::ptr::null_mut();
+                }
+            }
+            E_NOTIMPL
+        }
+
+        fn SetData(
+            &self,
+            _pformatetc: *const FORMATETC,
+            _pmedium: *const STGMEDIUM,
+            _frelease: BOOL,
+        ) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+            if dwdirection != DATADIR_GET.0 as u32 {
+                return Err(Error::from(E_NOTIMPL));
+            }
+            let fmt = FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            unsafe {
+                windows::Win32::UI::Shell::SHCreateStdEnumFmtEtc(&[fmt])
+            }
+        }
+
+        fn DAdvise(
+            &self,
+            _pformatetc: *const FORMATETC,
+            _advf: u32,
+            _padvsink: Ref<'_, IAdviseSink>,
+        ) -> windows::core::Result<u32> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn DUnadvise(&self, _dwconnection: u32) -> windows::core::Result<()> {
+            Err(Error::from(E_NOTIMPL))
+        }
+
+        fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+            Err(Error::from(E_NOTIMPL))
+        }
+    }
+
+    unsafe {
+        let _ = OleInitialize(None);
+        let data_obj: IDataObject = HdropDataObject { payload }.into();
+        let drop_src: IDropSource = CopyDropSource.into();
+        let mut effect = DROPEFFECT_NONE;
+        // Strictly DROPEFFECT_COPY only — never MOVE!
+        let hr = DoDragDrop(&data_obj, &drop_src, DROPEFFECT_COPY, &mut effect);
+        OleUninitialize();
+
+        if hr == DRAGDROP_S_DROP && (effect.0 & DROPEFFECT_COPY.0) != 0 {
+            Ok(DragOutcome::Copied)
+        } else {
+            Ok(DragOutcome::Cancelled)
+        }
+    }
+}

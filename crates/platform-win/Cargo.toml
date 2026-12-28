@@ -6,13 +6,13 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-lumaview-core.workspace = true
 log.workspace = true
 thiserror.workspace = true
 trash.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+windows-core.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
