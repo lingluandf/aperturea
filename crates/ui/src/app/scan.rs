@@ -1,10 +1,11 @@
-//! Asynchronous directory scanning so opening folders with thousands of photos
-//! never blocks the GPUI UI thread, with request-ID superseding for rapid switches.
+//! Asynchronous directory scanning with instant single-file seed decoding
+//! so opening a photo inside a folder of thousands of images starts decoding immediately,
+//! then seamlessly merges the full sorted album & prefetch window without flickering.
 
 use std::path::{Path, PathBuf};
 
 use gpui::{AppContext, Context};
-use lumaview_core::scanner::{PhotoEntry, scan_directory};
+use lumaview_core::scanner::{ActiveLayer, PhotoEntry, scan_directory, single_photo_entry};
 
 use super::LumaViewApp;
 
@@ -41,13 +42,52 @@ fn find_target_index(entries: &[PhotoEntry], target: Option<&Path>) -> usize {
         .unwrap_or(0)
 }
 
+fn target_layer_for_entry(entry: &PhotoEntry, sticky_true_raw: bool) -> ActiveLayer {
+    if sticky_true_raw && entry.has_raw() {
+        ActiveLayer::RawTrueSensor
+    } else {
+        entry.default_layer()
+    }
+}
+
+fn can_merge_seeded_scan(
+    seeded: bool,
+    in_compare: bool,
+    current_layer: ActiveLayer,
+    current_path: Option<&Path>,
+    target_entry: &PhotoEntry,
+    sticky_true_raw: bool,
+) -> bool {
+    if !seeded || in_compare {
+        return false;
+    }
+    let target_layer = target_layer_for_entry(target_entry, sticky_true_raw);
+    current_layer == target_layer
+        && current_path == Some(target_entry.path_for_layer(target_layer))
+}
+
 impl LumaViewApp {
     pub fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some((dir, target_file)) = resolve_scan_root(path) else {
             self.show_toast("无法解析目标目录", None, cx);
             return;
         };
-        self.start_async_scan(dir, target_file, cx);
+
+        // Speculatively seed the target photo with one stat() call so large directories
+        // begin decoding and displaying the first frame immediately before enumeration finishes.
+        let seeded = if let Some(file) = target_file.as_deref()
+            && let Some(seed_entry) = single_photo_entry(file)
+        {
+            self.clear_thumb_atlas();
+            self.clear_navigation();
+            self.state.entries = vec![seed_entry];
+            self.navigate_to(0, false, cx);
+            true
+        } else {
+            false
+        };
+
+        self.start_async_scan(dir, target_file, seeded, cx);
     }
 
     pub fn rescan_current_dir(&mut self, cx: &mut Context<Self>) {
@@ -57,13 +97,14 @@ impl LumaViewApp {
         let target_file = self
             .active_entry()
             .map(|entry| entry.path_for_layer(self.state.active_layer).to_path_buf());
-        self.start_async_scan(dir, target_file, cx);
+        self.start_async_scan(dir, target_file, false, cx);
     }
 
     fn start_async_scan(
         &mut self,
         dir: PathBuf,
         target_file: Option<PathBuf>,
+        seeded: bool,
         cx: &mut Context<Self>,
     ) {
         self.current_dir = Some(dir.clone());
@@ -81,14 +122,42 @@ impl LumaViewApp {
                 app.scan.scanning = false;
                 match result {
                     Ok(entries) => {
-                        app.clear_thumb_atlas();
-                        app.clear_navigation();
                         if entries.is_empty() {
+                            app.clear_thumb_atlas();
+                            app.clear_navigation();
                             app.show_toast("当前目录未找到支持的图片或 RAW 文件", None, cx);
                             cx.notify();
                             return;
                         }
                         let initial_index = find_target_index(&entries, target_file.as_deref());
+                        if can_merge_seeded_scan(
+                            seeded,
+                            app.state.compare.is_some(),
+                            app.state.active_layer,
+                            app.state.current_path(),
+                            &entries[initial_index],
+                            app.config.sticky_true_raw,
+                        ) {
+                            // Keep current_photo and in-flight decode intact; atomically promote
+                            // the full album list, update index/scroll, and launch neighbor prefetch.
+                            app.state.entries = entries;
+                            app.state.current_index = initial_index;
+                            app.filmstrip_scroll_x
+                                .snap_to(initial_index as f32 * 98.0);
+                            app.cache.update_navigation(
+                                app.state.current_index,
+                                app.state.last_direction,
+                                &app.state.entries,
+                                app.state.generation,
+                                app.display_max_edge(),
+                                app.state.active_layer == ActiveLayer::RawTrueSensor,
+                            );
+                            cx.notify();
+                            return;
+                        }
+
+                        app.clear_thumb_atlas();
+                        app.clear_navigation();
                         app.state.entries = entries;
                         app.navigate_to(initial_index, false, cx);
                     }
@@ -136,5 +205,41 @@ mod tests {
         let entries = scan_directory(&root_dir, true, (SortKey::Name, SortOrder::Asc)).unwrap();
         assert_eq!(find_target_index(&entries, target.as_deref()), 1);
         assert_eq!(find_target_index(&entries, None), 0);
+    }
+
+    #[test]
+    fn single_file_seed_merges_only_when_resolved_layer_and_path_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("IMG_100.NEF");
+        let jpg = dir.path().join("IMG_100.JPG");
+        let solo = dir.path().join("IMG_200.JPG");
+        std::fs::write(&raw, b"raw").unwrap();
+        std::fs::write(&jpg, b"jpg").unwrap();
+        std::fs::write(&solo, b"solo").unwrap();
+
+        let seed_solo = single_photo_entry(&solo).unwrap();
+        let entries = scan_directory(dir.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+        let solo_idx = find_target_index(&entries, Some(&solo));
+        assert!(can_merge_seeded_scan(
+            true,
+            false,
+            seed_solo.default_layer(),
+            Some(seed_solo.primary_path()),
+            &entries[solo_idx],
+            false,
+        ));
+
+        // Opening a paired RAW directly seeds RawEmbeddedPreview, whereas full paired scan
+        // defaults to CompanionJpg, so merge must yield to a clean layer switch.
+        let seed_raw = single_photo_entry(&raw).unwrap();
+        let paired_idx = find_target_index(&entries, Some(&raw));
+        assert!(!can_merge_seeded_scan(
+            true,
+            false,
+            seed_raw.default_layer(),
+            Some(seed_raw.primary_path()),
+            &entries[paired_idx],
+            false,
+        ));
     }
 }

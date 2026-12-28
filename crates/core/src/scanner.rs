@@ -193,6 +193,39 @@ struct ScannedFile {
 }
 
 impl ScannedFile {
+    fn from_path_and_meta(path: PathBuf, meta: &fs::Metadata) -> Option<Self> {
+        if !meta.is_file() {
+            return None;
+        }
+        let info = classify_path(&path)?;
+        let stem = path.file_stem()?.to_str()?.to_owned();
+        if stem.is_empty() {
+            return None;
+        }
+        let is_jpg = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_jpeg_extension);
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        Some(Self {
+            path,
+            stem_key: stem.to_lowercase(),
+            stem,
+            ext_label: info.label.to_owned(),
+            is_raw: info.kind == FormatKind::CameraRaw,
+            is_jpg,
+            brand: info.brand,
+            size_bytes: meta.len(),
+            mtime_secs,
+        })
+    }
+
     fn version(&self) -> FileVersion {
         FileVersion {
             size_bytes: self.size_bytes,
@@ -222,6 +255,13 @@ impl ScannedFile {
     }
 }
 
+/// Build an immediate single-file `PhotoEntry` with one `stat()` call so large directories
+/// can start decoding and displaying the target photo before full directory enumeration finishes.
+pub fn single_photo_entry(path: &Path) -> Option<PhotoEntry> {
+    let meta = fs::metadata(path).ok()?;
+    ScannedFile::from_path_and_meta(path.to_path_buf(), &meta).map(ScannedFile::into_entry)
+}
+
 pub fn scan_directory(
     dir: &Path,
     pairing_enabled: bool,
@@ -232,42 +272,9 @@ pub fn scan_directory(
         let Ok(entry) = entry else { continue };
         let path = entry.path();
         let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
+        if let Some(scanned) = ScannedFile::from_path_and_meta(path, &meta) {
+            files.push(scanned);
         }
-        let Some(info) = classify_path(&path) else {
-            continue;
-        };
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_owned();
-        if stem.is_empty() {
-            continue;
-        }
-        let is_jpg = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(is_jpeg_extension);
-        let mtime_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        files.push(ScannedFile {
-            path,
-            stem_key: stem.to_lowercase(),
-            stem,
-            ext_label: info.label.to_owned(),
-            is_raw: info.kind == FormatKind::CameraRaw,
-            is_jpg,
-            brand: info.brand,
-            size_bytes: meta.len(),
-            mtime_secs,
-        });
     }
 
     let mut entries: Vec<PhotoEntry> = if pairing_enabled {
