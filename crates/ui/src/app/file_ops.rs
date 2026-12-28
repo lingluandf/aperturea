@@ -478,6 +478,26 @@ impl LumaViewApp {
         })
         .detach();
     }
+
+    pub fn open_logs_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = lumaview_core::config::logs_dir();
+        let job = cx.background_spawn(async move {
+            let _ = std::fs::create_dir_all(&dir);
+            std::process::Command::new("explorer.exe")
+                .arg(&dir)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = job.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.show_toast(format!("打开日志目录失败: {err}"), None, cx);
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,9 @@
 ; and clean uninstallation.
 
 #define MyAppName "LumaView"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "LumaView Contributors"
 #define MyAppExeName "lumaview.exe"
 #define MyAppId "LumaView"

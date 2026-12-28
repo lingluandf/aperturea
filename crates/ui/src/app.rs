@@ -187,6 +187,7 @@ pub struct LumaViewApp {
     pub is_fullscreen: bool,
     pub(super) delete_in_flight: bool,
     pending_activate_window: bool,
+    window_bounds_dirty_since: Option<Instant>,
 }
 
 impl LumaViewApp {
@@ -323,6 +324,7 @@ impl LumaViewApp {
             is_fullscreen: false,
             delete_in_flight: false,
             pending_activate_window: false,
+            window_bounds_dirty_since: None,
         };
 
         if let Some(path) = launch.initial_path {
@@ -636,6 +638,13 @@ impl LumaViewApp {
             if let Err(e) = res {
                 log::warn!("background embedded JPG export failed: {e}");
             }
+        }
+
+        if let Some(since) = self.window_bounds_dirty_since
+            && since.elapsed() >= Duration::from_millis(500)
+        {
+            self.window_bounds_dirty_since = None;
+            self.persist_config();
         }
 
         dirty |= self.drain_cache_events(cx);
@@ -1063,6 +1072,28 @@ impl Render for LumaViewApp {
             window.activate_window();
         }
         self.tick_animations(window, cx);
+        match window.window_bounds() {
+            gpui::WindowBounds::Windowed(b) => {
+                let w = (f32::from(b.size.width).round() as u32).clamp(680, 7680);
+                let h = (f32::from(b.size.height).round() as u32).clamp(460, 4320);
+                if self.config.window_maximized
+                    || self.config.window_width != w
+                    || self.config.window_height != h
+                {
+                    self.config.window_maximized = false;
+                    self.config.window_width = w;
+                    self.config.window_height = h;
+                    self.window_bounds_dirty_since = Some(Instant::now());
+                }
+            }
+            gpui::WindowBounds::Maximized(_) => {
+                if !self.config.window_maximized {
+                    self.config.window_maximized = true;
+                    self.window_bounds_dirty_since = Some(Instant::now());
+                }
+            }
+            gpui::WindowBounds::Fullscreen(_) => {}
+        }
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width).max(320.0);
         let vp_h = f32::from(vp.height).max(240.0);
@@ -1204,6 +1235,14 @@ impl Render for LumaViewApp {
             .when(self.rename_presence.should_render(), |el| {
                 el.child(self.render_rename_modal(&palette, cx))
             })
+    }
+}
+
+impl Drop for LumaViewApp {
+    fn drop(&mut self) {
+        if self.window_bounds_dirty_since.take().is_some() {
+            self.persist_config();
+        }
     }
 }
 

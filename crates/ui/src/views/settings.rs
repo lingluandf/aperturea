@@ -457,6 +457,41 @@ impl LumaViewApp {
                                 })),
                             ),
                     )
+                    .child(section_title("诊断与帮助"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                pill_button(
+                                    "set-open-logs",
+                                    "打开日志目录",
+                                    None,
+                                    None,
+                                    false,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_logs_folder(cx);
+                                })),
+                            )
+                            .child(
+                                pill_button(
+                                    "set-open-shortcuts",
+                                    "快捷键速查 (F1)",
+                                    None,
+                                    None,
+                                    false,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_presence.close();
+                                    this.shortcuts_presence.open();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
             }
         };
 
@@ -499,9 +534,21 @@ impl LumaViewApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(16.0))
-                                    .text_color(palette.text_primary)
-                                    .child("LumaView 偏好设置"),
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .text_color(palette.text_primary)
+                                            .child("LumaView 偏好设置"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_secondary)
+                                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                    ),
                             )
                             .child(
                                 div()

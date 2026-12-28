@@ -80,6 +80,9 @@ pub struct AppConfig {
     pub sort_order: SortOrder,
     pub slideshow_interval_secs: u32,
     pub custom_external_editor: Option<PathBuf>,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub window_maximized: bool,
     pub cache: CacheBudgetConfig,
 }
 
@@ -101,8 +104,20 @@ impl Default for AppConfig {
             sort_order: SortOrder::Asc,
             slideshow_interval_secs: 3,
             custom_external_editor: None,
+            window_width: 1280,
+            window_height: 820,
+            window_maximized: false,
             cache: CacheBudgetConfig::default(),
         }
+    }
+}
+
+impl AppConfig {
+    pub fn clamped_window_size(&self) -> (u32, u32) {
+        (
+            self.window_width.clamp(680, 7680),
+            self.window_height.clamp(460, 4320),
+        )
     }
 }
 
@@ -151,4 +166,23 @@ pub fn save_config(cfg: &AppConfig) -> io::Result<()> {
     fs::write(&tmp, text)?;
     fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_toml_defaults_window_bounds_and_clamps() {
+        let cfg: AppConfig = toml::from_str("theme = \"Light\"\n").expect("parse legacy toml");
+        assert_eq!(cfg.clamped_window_size(), (1280, 820));
+        assert!(!cfg.window_maximized);
+
+        let tiny = AppConfig {
+            window_width: 100,
+            window_height: 99999,
+            ..AppConfig::default()
+        };
+        assert_eq!(tiny.clamped_window_size(), (680, 4320));
+    }
 }

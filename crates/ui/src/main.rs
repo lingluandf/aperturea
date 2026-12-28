@@ -97,9 +97,15 @@ fn main() {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let (win_w, win_h) = cfg.clamped_window_size();
+        let bounds = Bounds::centered(None, size(px(win_w as f32), px(win_h as f32)), cx);
+        let window_bounds = if cfg.window_maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(window_bounds),
             titlebar: Some(TitlebarOptions {
                 title: Some("LumaView".into()),
                 appears_transparent: true,
