@@ -1,0 +1,21 @@
+[package]
+name = "lumaview-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+lumaview-core.workspace = true
+lumaview-codec.workspace = true
+blake3.workspace = true
+image.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

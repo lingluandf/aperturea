@@ -1,0 +1,84 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/codec",
+    "crates/cache",
+    "crates/platform-win",
+    "crates/ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["LumaView Contributors"]
+
+[workspace.dependencies]
+lumaview-core = { path = "crates/core" }
+lumaview-codec = { path = "crates/codec" }
+lumaview-cache = { path = "crates/cache" }
+lumaview-platform-win = { path = "crates/platform-win" }
+
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+
+mimalloc = { version = "0.1", default-features = false }
+memmap2 = "0.9"
+image = { version = "0.25", default-features = false, features = [
+    "bmp", "gif", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp",
+] }
+zune-jpeg = "0.5"
+jpeg-decoder = { version = "0.3", default-features = false }
+fast_image_resize = "6"
+rawler = "0.8"
+moxcms = "0.9"
+kamadak-exif = "0.6"
+jxl-oxide = { version = "0.12", default-features = false, features = ["image", "rayon"] }
+resvg = "0.45"
+rayon = "1.10"
+redb = "2.4"
+blake3 = "1.8"
+parking_lot = "0.12"
+smallvec = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+alphanumeric-sort = "1.5"
+dirs = "6"
+sysinfo = "0.33"
+rfd = "0.15"
+trash = "5"
+arboard = "3"
+tempfile = "3"
+winresource = "0.1"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_ColorSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

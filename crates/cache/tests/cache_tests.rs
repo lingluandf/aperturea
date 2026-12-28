@@ -1,0 +1,135 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use image::{ImageBuffer, ImageFormat, Rgb};
+use lumaview_cache::disk::DiskCache;
+use lumaview_cache::memory::MemoryCache;
+use lumaview_cache::scheduler::compute_directional_prefetch_indices;
+use lumaview_cache::vram::VramWindow;
+use lumaview_cache::{CacheEngine, CacheKey, ResolutionTier};
+use lumaview_codec::analyze::HistogramData;
+use lumaview_codec::metadata::PhotoMetadata;
+use lumaview_codec::{ColorSpaceInfo, DecodeSource, DecodedFrame};
+use lumaview_core::scanner::{SortKey, SortOrder, scan_directory};
+
+fn dummy_frame(w: u32, h: u32) -> Arc<DecodedFrame> {
+    Arc::new(DecodedFrame {
+        width: w,
+        height: h,
+        orig_width: w,
+        orig_height: h,
+        bgra_pixels: Arc::new(vec![128u8; (w * h * 4) as usize]),
+        source: DecodeSource::Raster,
+        color_space: ColorSpaceInfo::Srgb,
+    })
+}
+
+#[test]
+fn test_memory_cache_enforces_byte_budget_and_lru_eviction() {
+    // 100x100 BGRA = 40,000 bytes per frame; budget = 100,000 bytes -> holds at most 2 frames
+    let mut cache = MemoryCache::new(100_000);
+    let k1 = CacheKey::new("a.jpg".into(), 1, 10, ResolutionTier::DisplayProxy(100), false);
+    let k2 = CacheKey::new("b.jpg".into(), 1, 10, ResolutionTier::DisplayProxy(100), false);
+    let k3 = CacheKey::new("c.jpg".into(), 1, 10, ResolutionTier::DisplayProxy(100), false);
+
+    cache.insert(k1.clone(), dummy_frame(100, 100));
+    cache.insert(k2.clone(), dummy_frame(100, 100));
+    // Touch k1 so k2 becomes LRU
+    assert!(cache.get(&k1).is_some());
+    cache.insert(k3.clone(), dummy_frame(100, 100));
+
+    assert!(cache.get(&k1).is_some(), "recently touched k1 must stay");
+    assert!(cache.get(&k3).is_some(), "newly inserted k3 must stay");
+    assert!(cache.get(&k2).is_none(), "LRU k2 must be evicted under budget");
+    assert!(cache.stats().used_bytes <= 100_000);
+}
+
+#[test]
+fn test_disk_cache_redb_persists_thumbnail_and_metadata_with_blake3_invalidation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("cache.redb");
+    let photo_path = tmp.path().join("富士样张.RAF");
+
+    let mut meta = PhotoMetadata::default();
+    meta.camera_model = Some("X-T5".into());
+    let hist = HistogramData::default();
+    let thumb_bytes = vec![0xFF, 0xD8, 0xFF, 0xD9];
+
+    {
+        let disk = DiskCache::open(&db_path, 64 * 1024 * 1024).unwrap();
+        disk.put_entry(&photo_path, 1000, 42, &thumb_bytes, &meta, &hist, 88.5)
+            .unwrap();
+    }
+
+    // Reopen persisted DB -> hit with same (size, mtime), miss if mtime changed
+    let disk = DiskCache::open(&db_path, 64 * 1024 * 1024).unwrap();
+    let hit = disk.get_entry(&photo_path, 1000, 42).unwrap();
+    assert!(hit.is_some());
+    assert_eq!(hit.unwrap().metadata.camera_model.as_deref(), Some("X-T5"));
+
+    let stale = disk.get_entry(&photo_path, 1000, 99).unwrap();
+    assert!(stale.is_none(), "changed mtime must invalidate cache key");
+}
+
+#[test]
+fn test_directional_prefetch_prioritizes_forward_then_reverses_on_left_arrow() {
+    let fwd = compute_directional_prefetch_indices(10, 1, 30, 8, 2);
+    assert_eq!(fwd[0], 11);
+    assert_eq!(fwd[1], 12);
+    assert!(fwd.contains(&18));
+    assert!(fwd.contains(&9));
+
+    let bwd = compute_directional_prefetch_indices(10, -1, 30, 8, 2);
+    assert_eq!(bwd[0], 9);
+    assert_eq!(bwd[1], 8);
+    assert!(bwd.contains(&2));
+    assert!(bwd.contains(&11));
+}
+
+#[test]
+fn test_rapid_60hz_generation_cancellation_and_vram_eviction_bounds() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..12 {
+        let mut img = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(320, 240);
+        for px in img.pixels_mut() {
+            *px = Rgb([(i * 20) as u8, 80, 160]);
+        }
+        img.save_with_format(tmp.path().join(format!("img_{i:02}.jpg")), ImageFormat::Jpeg)
+            .unwrap();
+    }
+    let entries = scan_directory(tmp.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    let engine = CacheEngine::new(tmp.path().join("disk.redb"), 64 * 1024 * 1024, 32 * 1024 * 1024).unwrap();
+
+    // Fire rapid navigation advances simulating 60Hz arrow-key hold
+    let mut last_gen = 0u64;
+    for i in 0..entries.len() {
+        last_gen += 1;
+        engine.update_navigation(i, 1, &entries, last_gen, 1920, false);
+    }
+
+    let start = Instant::now();
+    let mut got_latest = false;
+    while start.elapsed() < Duration::from_secs(5) {
+        for ev in engine.poll_ready_events() {
+            if let lumaview_cache::CacheEvent::DisplayReady { index, generation, .. } = ev {
+                if index == entries.len() - 1 && generation == last_gen {
+                    got_latest = true;
+                }
+            }
+        }
+        if got_latest {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_latest, "latest generation must complete cleanly after rapid scrubbing");
+
+    // VRAM window eviction queue stays strictly bounded
+    let mut vram: VramWindow<u32> = VramWindow::new(6);
+    for idx in 0..100u32 {
+        vram.insert(idx as usize, idx);
+    }
+    assert!(vram.len() <= 6);
+    let evicted = vram.drain_evicted();
+    assert!(evicted.len() <= 64);
+}

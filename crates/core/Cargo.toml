@@ -1,0 +1,17 @@
+[package]
+name = "lumaview-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+alphanumeric-sort.workspace = true
+dirs.workspace = true
+serde.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

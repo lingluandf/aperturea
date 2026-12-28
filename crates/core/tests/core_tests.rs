@@ -1,0 +1,246 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use lumaview_core::config::{
+    AppConfig, PairedDeletePolicy, PairedDragPolicy, StandaloneRawDragPolicy, ThemeMode,
+};
+use lumaview_core::formats::{
+    CameraBrandHint, FormatKind, all_supported_extensions, classify_extension,
+    common_image_extensions, raw_extensions,
+};
+use lumaview_core::scanner::{ActiveLayer, SortKey, SortOrder, find_entry_index, scan_directory};
+use lumaview_core::state::{
+    CompareModeState, RenameValidationError, ResolvedDragTarget, TransformState,
+    resolve_delete_targets, resolve_drag_targets, resolve_open_with_target, resolve_rename_targets,
+};
+
+#[test]
+fn test_format_registry_covers_all_23_raw_and_13_standard_extensions() {
+    let expected_raw = [
+        "nef", "nrw", "arw", "sr2", "srf", "cr3", "cr2", "crw", "raf", "dng", "raw", "rwl",
+        "orf", "ori", "rw2", "pef", "3fr", "fff", "iiq", "srw", "kdc", "erf", "mrw", "x3f",
+    ];
+    for ext in expected_raw {
+        let info = classify_extension(ext).unwrap_or_else(|| panic!("missing RAW ext: {ext}"));
+        assert_eq!(info.kind, FormatKind::CameraRaw, "ext {ext} must be CameraRaw");
+    }
+    assert!(raw_extensions().len() >= 23);
+
+    let expected_std = [
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "qoi", "tga", "jxl",
+        "svg", "heic", "hif",
+    ];
+    for ext in expected_std {
+        let info = classify_extension(ext).unwrap_or_else(|| panic!("missing std ext: {ext}"));
+        assert_ne!(info.kind, FormatKind::CameraRaw, "ext {ext} must not be CameraRaw");
+    }
+    assert!(all_supported_extensions().len() >= 36);
+    assert!(common_image_extensions().contains(&"jpg"));
+    assert!(classify_extension("CR3").is_some());
+    assert_eq!(classify_extension("nef").unwrap().brand, CameraBrandHint::Nikon);
+    assert_eq!(classify_extension("arw").unwrap().brand, CameraBrandHint::Sony);
+    assert_eq!(classify_extension("cr3").unwrap().brand, CameraBrandHint::Canon);
+    assert_eq!(classify_extension("raf").unwrap().brand, CameraBrandHint::Fujifilm);
+    assert!(classify_extension("mp4").is_none());
+    assert!(classify_extension("mov").is_none());
+    assert!(classify_extension("txt").is_none());
+}
+
+#[test]
+fn test_scanner_natural_sort_and_raw_jpg_pairing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = [
+        "IMG_10.JPG",
+        "IMG_2.JPG",
+        "DSC001.ARW",
+        "DSC001.JPG",
+        "DSC002.NEF",
+        "clip.mp4",
+        "notes.txt",
+        "中文照片_1.CR3",
+        "中文照片_1.jpg",
+    ];
+    for f in files {
+        fs::write(tmp.path().join(f), b"stub").unwrap();
+    }
+
+    let entries = scan_directory(tmp.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    // 5 photo entries: DSC001 (paired), DSC002 (standalone NEF), IMG_2, IMG_10, 中文照片_1 (paired)
+    assert_eq!(entries.len(), 5);
+
+    let names: Vec<String> = entries.iter().map(|e| e.display_name().to_owned()).collect();
+    let idx_2 = names.iter().position(|n| n == "IMG_2.JPG").unwrap();
+    let idx_10 = names.iter().position(|n| n == "IMG_10.JPG").unwrap();
+    assert!(idx_2 < idx_10, "natural sort must put IMG_2 before IMG_10");
+
+    let dsc1 = entries.iter().find(|e| e.stem == "DSC001").unwrap();
+    assert!(dsc1.is_paired());
+    assert_eq!(dsc1.default_layer(), ActiveLayer::CompanionJpg);
+    assert!(dsc1.raw_path.as_ref().unwrap().ends_with("DSC001.ARW"));
+    assert!(dsc1.jpg_path.as_ref().unwrap().ends_with("DSC001.JPG"));
+
+    let dsc2 = entries.iter().find(|e| e.stem == "DSC002").unwrap();
+    assert!(!dsc2.is_paired());
+    assert_eq!(dsc2.default_layer(), ActiveLayer::RawEmbeddedPreview);
+
+    let cn_idx = find_entry_index(&entries, &tmp.path().join("中文照片_1.CR3")).unwrap();
+    assert_eq!(entries[cn_idx].stem, "中文照片_1");
+
+    // Pairing disabled separates RAW and JPG
+    let unpaired = scan_directory(tmp.path(), false, (SortKey::Name, SortOrder::Asc)).unwrap();
+    assert_eq!(unpaired.len(), 7);
+}
+
+#[test]
+fn test_drag_target_resolution_decoupled_from_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = tmp.path().join("787A0051.CR3");
+    let jpg = tmp.path().join("787A0051.JPG");
+    fs::write(&raw, b"raw").unwrap();
+    fs::write(&jpg, b"jpg").unwrap();
+
+    let entries = scan_directory(tmp.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    let paired = &entries[0];
+
+    // Even when previewing CompanionJpg, user policy controls what gets copied!
+    let mut cfg = AppConfig::default();
+    cfg.paired_drag_policy = PairedDragPolicy::PreferRaw;
+    assert_eq!(
+        resolve_drag_targets(paired, ActiveLayer::CompanionJpg, &cfg),
+        ResolvedDragTarget::PhysicalFiles(vec![raw.clone()])
+    );
+
+    cfg.paired_drag_policy = PairedDragPolicy::PreferJpg;
+    assert_eq!(
+        resolve_drag_targets(paired, ActiveLayer::RawEmbeddedPreview, &cfg),
+        ResolvedDragTarget::PhysicalFiles(vec![jpg.clone()])
+    );
+
+    cfg.paired_drag_policy = PairedDragPolicy::FollowActiveLayer;
+    assert_eq!(
+        resolve_drag_targets(paired, ActiveLayer::CompanionJpg, &cfg),
+        ResolvedDragTarget::PhysicalFiles(vec![jpg.clone()])
+    );
+    assert_eq!(
+        resolve_drag_targets(paired, ActiveLayer::RawTrueSensor, &cfg),
+        ResolvedDragTarget::PhysicalFiles(vec![raw.clone()])
+    );
+
+    cfg.paired_drag_policy = PairedDragPolicy::BothFiles;
+    assert_eq!(
+        resolve_drag_targets(paired, ActiveLayer::CompanionJpg, &cfg),
+        ResolvedDragTarget::PhysicalFiles(vec![raw.clone(), jpg.clone()])
+    );
+
+    // Standalone RAW (no companion JPG)
+    let tmp2 = tempfile::tempdir().unwrap();
+    let solo_raw = tmp2.path().join("DSC_9999.NEF");
+    fs::write(&solo_raw, b"nef").unwrap();
+    let solo_entries = scan_directory(tmp2.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    let solo = &solo_entries[0];
+
+    cfg.standalone_raw_drag_policy = StandaloneRawDragPolicy::OriginalRaw;
+    assert_eq!(
+        resolve_drag_targets(solo, ActiveLayer::RawEmbeddedPreview, &cfg),
+        ResolvedDragTarget::PhysicalFiles(vec![solo_raw.clone()])
+    );
+
+    cfg.standalone_raw_drag_policy = StandaloneRawDragPolicy::ExtractEmbeddedJpg;
+    assert_eq!(
+        resolve_drag_targets(solo, ActiveLayer::RawEmbeddedPreview, &cfg),
+        ResolvedDragTarget::ExtractEmbeddedJpgFromRaw(solo_raw.clone())
+    );
+}
+
+#[test]
+fn test_paired_delete_rename_and_open_with_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = tmp.path().join("A7M4_001.ARW");
+    let jpg = tmp.path().join("A7M4_001.JPG");
+    fs::write(&raw, b"r").unwrap();
+    fs::write(&jpg, b"j").unwrap();
+    let entries = scan_directory(tmp.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    let entry = &entries[0];
+
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.paired_delete_policy, PairedDeletePolicy::BothFiles);
+    assert_eq!(
+        resolve_delete_targets(entry, ActiveLayer::CompanionJpg, &cfg),
+        vec![raw.clone(), jpg.clone()]
+    );
+
+    cfg.paired_delete_policy = PairedDeletePolicy::ActiveOnly;
+    assert_eq!(
+        resolve_delete_targets(entry, ActiveLayer::CompanionJpg, &cfg),
+        vec![jpg.clone()]
+    );
+
+    // Open With prioritizes RAW for pro editors even when previewing JPG
+    assert_eq!(resolve_open_with_target(entry, ActiveLayer::CompanionJpg, true), raw);
+    assert_eq!(resolve_open_with_target(entry, ActiveLayer::CompanionJpg, false), jpg);
+
+    // Paired rename keeps both extensions intact and rejects Windows reserved names
+    let renamed = resolve_rename_targets(entry, "北京夜景_01").unwrap();
+    assert_eq!(renamed.len(), 2);
+    assert_eq!(renamed[0].1, tmp.path().join("北京夜景_01.ARW"));
+    assert_eq!(renamed[1].1, tmp.path().join("北京夜景_01.JPG"));
+
+    assert_eq!(
+        resolve_rename_targets(entry, "CON"),
+        Err(RenameValidationError::ReservedWindowsName)
+    );
+    assert_eq!(
+        resolve_rename_targets(entry, "bad:name"),
+        Err(RenameValidationError::IllegalCharacter)
+    );
+    assert_eq!(
+        resolve_rename_targets(entry, "trailing."),
+        Err(RenameValidationError::TrailingDotOrSpace)
+    );
+}
+
+#[test]
+fn test_2up_pin_left_browse_right_and_transform_state() {
+    let mut cmp = CompareModeState::enter(2, 5);
+    assert_eq!(cmp.left_index, 2);
+    assert_eq!(cmp.right_index, 3);
+    cmp.advance_right(1, 5);
+    assert_eq!(cmp.right_index, 4);
+    cmp.advance_right(1, 5);
+    assert_eq!(cmp.right_index, 0);
+    cmp.advance_right(1, 5);
+    assert_eq!(cmp.right_index, 1);
+    // Skipping pinned left_index = 2
+    cmp.advance_right(1, 5);
+    assert_eq!(cmp.right_index, 3);
+    cmp.swap_panes();
+    assert_eq!(cmp.left_index, 3);
+    assert_eq!(cmp.right_index, 2);
+
+    let mut tr = TransformState::default();
+    assert!(tr.is_identity());
+    tr.rotate_cw();
+    tr.toggle_flip_h();
+    assert!(!tr.is_identity());
+    assert_eq!(tr.quarter_turns, 1);
+    assert!(tr.flip_h);
+    tr.reset();
+    assert!(tr.is_identity());
+}
+
+#[test]
+fn test_config_roundtrip_toml() {
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.theme, ThemeMode::Dark);
+    assert!(!cfg.first_run_prompt_completed);
+    cfg.first_run_prompt_completed = true;
+    cfg.paired_drag_policy = PairedDragPolicy::PreferRaw;
+    cfg.standalone_raw_drag_policy = StandaloneRawDragPolicy::ExtractEmbeddedJpg;
+    cfg.cache.ram_budget_mb = 4096;
+
+    let raw_toml = toml::to_string_pretty(&cfg).unwrap();
+    let parsed: AppConfig = toml::from_str(&raw_toml).unwrap();
+    assert_eq!(parsed, cfg);
+    let _ = Path::new("ok");
+    let _ = PathBuf::from("ok");
+}

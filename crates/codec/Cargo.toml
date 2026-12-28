@@ -1,0 +1,29 @@
+[package]
+name = "lumaview-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+lumaview-core.workspace = true
+fast_image_resize.workspace = true
+image.workspace = true
+jpeg-decoder.workspace = true
+jxl-oxide.workspace = true
+kamadak-exif.workspace = true
+log.workspace = true
+memmap2.workspace = true
+moxcms.workspace = true
+rawler.workspace = true
+rayon.workspace = true
+resvg.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zune-jpeg.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
