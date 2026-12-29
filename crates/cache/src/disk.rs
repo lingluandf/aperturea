@@ -2,7 +2,7 @@
 //! and true timestamp/sequence-ordered LRU eviction.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,17 @@ fn expired(now: u64, last: Option<u64>) -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiskCachedRecord {
+    pub thumb_jpeg: Vec<u8>,
+    pub metadata: PhotoMetadata,
+    pub histogram: HistogramData,
+    pub sharpness: f32,
+}
+
+pub(super) struct PendingDiskWrite {
+    pub epoch: u64,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub mtime_secs: u64,
     pub thumb_jpeg: Vec<u8>,
     pub metadata: PhotoMetadata,
     pub histogram: HistogramData,
@@ -417,6 +428,88 @@ impl DiskCache {
         Ok(())
     }
 
+    /// Commits a batch of thumbnail/metadata records in a single `redb` write transaction
+    /// so heavy album scrubbing incurs 1 fsync per batch instead of 1 per thumbnail.
+    pub(super) fn put_batch_if_current(&self, batch: &[PendingDiskWrite]) -> Result<(), String> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut encoded = Vec::with_capacity(batch.len());
+        for item in batch {
+            if self.epoch() != item.epoch {
+                continue;
+            }
+            let key = Self::fingerprint(&item.path, item.size_bytes, item.mtime_secs);
+            let payload = encode_disk_record(
+                &item.thumb_jpeg,
+                &item.metadata,
+                &item.histogram,
+                item.sharpness,
+            )?;
+            encoded.push((item.epoch, key, payload));
+        }
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        let _write_guard = self.write_lock.lock();
+        let current_epoch = self.epoch();
+        encoded.retain(|(ep, _, _)| *ep == current_epoch);
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        let db = self.db.read();
+        let now = self.now();
+        let mut bytes = self.stored_bytes.load(Ordering::Relaxed);
+        let write_txn = db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = write_txn
+                .open_table(CACHE_TABLE)
+                .map_err(|e| e.to_string())?;
+            let mut lru = write_txn
+                .open_table(LRU_ORDER_TABLE)
+                .map_err(|e| e.to_string())?;
+            let mut key_seq = write_txn
+                .open_table(KEY_SEQ_TABLE)
+                .map_err(|e| e.to_string())?;
+            let mut times = write_txn.open_table(ACCESSED).map_err(|e| e.to_string())?;
+
+            for (_, key, payload) in &encoded {
+                let new_seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+                let old_seq = key_seq
+                    .get(key)
+                    .map_err(|e| e.to_string())?
+                    .map(|g| g.value());
+                if let Some(os) = old_seq {
+                    lru.remove(os).map_err(|e| e.to_string())?;
+                    times.remove(os).map_err(|e| e.to_string())?;
+                }
+                if let Some(old) = table
+                    .insert(key, payload.as_slice())
+                    .map_err(|e| e.to_string())?
+                {
+                    bytes = bytes.saturating_sub(32 + old.value().len() as u64);
+                }
+                bytes += 32 + payload.len() as u64;
+                lru.insert(new_seq, key).map_err(|e| e.to_string())?;
+                key_seq.insert(key, new_seq).map_err(|e| e.to_string())?;
+                times.insert(new_seq, now).map_err(|e| e.to_string())?;
+            }
+            while bytes > self.max_bytes && table.len().map_err(|e| e.to_string())? > 1 {
+                let Some((seq, victim)) = lru.pop_first().map_err(|e| e.to_string())? else {
+                    break;
+                };
+                times.remove(seq.value()).map_err(|e| e.to_string())?;
+                key_seq.remove(victim.value()).map_err(|e| e.to_string())?;
+                if let Some(old) = table.remove(victim.value()).map_err(|e| e.to_string())? {
+                    bytes = bytes.saturating_sub(32 + old.value().len() as u64);
+                }
+            }
+        }
+        write_txn.commit().map_err(|e| e.to_string())?;
+        self.stored_bytes.store(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
     pub fn entry_count(&self) -> u64 {
         let db = self.db.read();
         let Ok(read_txn) = db.begin_read() else {
@@ -566,5 +659,31 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn batch_commit_persists_all_current_epoch_entries_in_one_txn() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(&dir.path().join("batch.redb"), 0).unwrap();
+        let epoch = cache.epoch();
+        let items: Vec<PendingDiskWrite> = (0..12)
+            .map(|i| PendingDiskWrite {
+                epoch,
+                path: PathBuf::from(format!("batch_{i}.jpg")),
+                size_bytes: 100 + i,
+                mtime_secs: 200 + i,
+                thumb_jpeg: b"jpeg-thumb".to_vec(),
+                metadata: PhotoMetadata::default(),
+                histogram: HistogramData::default(),
+                sharpness: i as f32,
+            })
+            .collect();
+        cache.put_batch_if_current(&items).unwrap();
+        counts(&cache, 12);
+        let (rec, _) = cache
+            .get_entry_readonly(Path::new("batch_7.jpg"), 107, 207)
+            .unwrap()
+            .expect("batch entry present");
+        assert_eq!(rec.sharpness, 7.0);
     }
 }

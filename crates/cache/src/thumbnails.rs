@@ -1,6 +1,6 @@
 //! Path-versioned thumbnail, EXIF and analysis pipeline. Decoding and disk
 //! access happen outside the RAM state lock.
-use crate::{CacheEngine, CacheEvent, PhotoAnalysis, disk::DiskCache};
+use crate::{CacheEngine, CacheEvent, PhotoAnalysis, disk::{DiskCache, PendingDiskWrite}};
 use lumaview_codec::analyze::{compute_histogram, compute_sharpness_score};
 use lumaview_codec::metadata::extract_metadata;
 use lumaview_codec::raster::{decode_jpeg_bytes_bgra, decode_thumbnail};
@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 const EDGE: u32 = 256;
 const MAX_THUMBS_RAM: usize = 512;
@@ -200,11 +200,12 @@ impl CacheEngine {
         };
         let state = Arc::clone(&self.thumbnails);
         let disk = self.disk.clone();
+        let disk_write_tx = self.disk_write_tx.clone();
         let tx = self.tx.clone();
         if notify {
             // Foreground active photo: keep `preview_pool` strictly for ultra-fast lock-free
             // L3 read or reduced-IDCT thumbnail decode + immediate `ThumbnailReady` publish,
-            // then hand off EXIF/histogram/sharpness/disk-commit directly to `thumb_pool`
+            // then hand off EXIF/histogram/sharpness/batched-disk-enqueue directly to `thumb_pool`
             // so rapid scrubbing can NEVER starve previews behind disk fsync writes.
             let thumb_pool = Arc::clone(&self.thumb_pool);
             self.preview_pool.spawn(move || {
@@ -239,8 +240,14 @@ impl CacheEngine {
                         }
                     }
                     PreviewResult::Decoded(frame) => {
-                        let data =
-                            finalize_decoded(&path, version, frame.as_deref(), disk.as_deref(), epoch);
+                        let data = finalize_decoded(
+                            &path,
+                            version,
+                            frame.as_deref(),
+                            disk.as_deref(),
+                            disk_write_tx.as_ref(),
+                            epoch,
+                        );
                         let mut guard = state.lock();
                         if let Some(should_notify) = guard.finish(&path, id, None, &data)
                             && should_notify
@@ -258,19 +265,26 @@ impl CacheEngine {
                 if !state.lock().claim(&path, id) {
                     return;
                 }
-                let (_, data) = load(&path, version, disk.as_deref(), epoch, |frame| {
-                    // Publish before EXIF extraction, analysis, JPEG encoding and the disk commit.
-                    let mut state = state.lock();
-                    if state.pending.get(&path).is_some_and(|job| job.id == id) {
-                        state
-                            .frames
-                            .insert(path.clone(), (version, Arc::clone(&frame)));
-                        let _ = tx.send(CacheEvent::ThumbnailReady {
-                            path: path.clone(),
-                            frame,
-                        });
-                    }
-                });
+                let (_, data) = load_with_writer(
+                    &path,
+                    version,
+                    disk.as_deref(),
+                    disk_write_tx.as_ref(),
+                    epoch,
+                    |frame| {
+                        // Publish before EXIF extraction, analysis, JPEG encoding and batched disk enqueue.
+                        let mut state = state.lock();
+                        if state.pending.get(&path).is_some_and(|job| job.id == id) {
+                            state
+                                .frames
+                                .insert(path.clone(), (version, Arc::clone(&frame)));
+                            let _ = tx.send(CacheEvent::ThumbnailReady {
+                                path: path.clone(),
+                                frame,
+                            });
+                        }
+                    },
+                );
                 let mut state = state.lock();
                 let Some(notify) = state.finish(&path, id, None, &data) else {
                     return;
@@ -328,6 +342,7 @@ fn finalize_decoded(
     v: Version,
     frame: Option<&DecodedFrame>,
     disk: Option<&DiskCache>,
+    disk_write_tx: Option<&mpsc::SyncSender<PendingDiskWrite>>,
     epoch: u64,
 ) -> Analysis {
     let metadata = extract_metadata(path);
@@ -339,12 +354,27 @@ fn finalize_decoded(
     };
     let hist = compute_histogram(frame);
     let sharpness = compute_sharpness_score(frame);
-    if let Some(disk) = disk {
+    if disk.is_some() {
         let jpeg = encode_thumb_jpeg(frame);
         if !jpeg.is_empty() {
-            let _ = disk.put_if_current(
-                epoch, path, v.size, v.mtime, &jpeg, &metadata, &hist, sharpness,
-            );
+            if let Some(tx) = disk_write_tx {
+                // Non-blocking enqueue to batched disk writer; drop gracefully under extreme burst
+                // rather than stalling thumbnail workers.
+                let _ = tx.try_send(PendingDiskWrite {
+                    epoch,
+                    path: path.to_path_buf(),
+                    size_bytes: v.size,
+                    mtime_secs: v.mtime,
+                    thumb_jpeg: jpeg,
+                    metadata: metadata.clone(),
+                    histogram: hist.clone(),
+                    sharpness,
+                });
+            } else if let Some(disk) = disk {
+                let _ = disk.put_if_current(
+                    epoch, path, v.size, v.mtime, &jpeg, &metadata, &hist, sharpness,
+                );
+            }
         }
     }
     Arc::new(PhotoAnalysis {
@@ -354,10 +384,22 @@ fn finalize_decoded(
     })
 }
 
+#[cfg(test)]
 fn load(
     path: &Path,
     v: Version,
     disk: Option<&DiskCache>,
+    epoch: u64,
+    publish: impl FnOnce(Arc<DecodedFrame>),
+) -> (Option<Arc<DecodedFrame>>, Analysis) {
+    load_with_writer(path, v, disk, None, epoch, publish)
+}
+
+fn load_with_writer(
+    path: &Path,
+    v: Version,
+    disk: Option<&DiskCache>,
+    disk_write_tx: Option<&mpsc::SyncSender<PendingDiskWrite>>,
     epoch: u64,
     publish: impl FnOnce(Arc<DecodedFrame>),
 ) -> (Option<Arc<DecodedFrame>>, Analysis) {
@@ -391,7 +433,7 @@ fn load(
     };
     let frame = Arc::new(frame);
     publish(Arc::clone(&frame));
-    let analysis = finalize_decoded(path, v, Some(&frame), disk, epoch);
+    let analysis = finalize_decoded(path, v, Some(&frame), disk, disk_write_tx, epoch);
     (Some(frame), analysis)
 }
 

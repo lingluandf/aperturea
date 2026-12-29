@@ -89,6 +89,9 @@ impl LumaViewApp {
     }
 
     pub fn trigger_drag_out_for_entry(&mut self, entry: &PhotoEntry, cx: &mut Context<Self>) {
+        if self.outbound_drag_active {
+            return;
+        }
         let layer = if self.active_entry().is_some_and(|e| e == entry) {
             self.state.active_layer
         } else {
@@ -120,25 +123,41 @@ impl LumaViewApp {
             }
         };
 
+        self.outbound_drag_active = true;
+        self.canvas_dragging = false;
+        self.drag_origin = None;
+        self.pending_drag_out = None;
+        log::info!("Starting outbound OLE copy drag ({label})");
+
         // Defer the native drag until this GPUI mouse callback has returned, then run
         // DoDragDrop on the same UI/input thread that received WM_LBUTTONDOWN.  Moving
         // it to a worker thread makes QueryContinueDrag observe MK_LBUTTON=0 and causes
         // Windows to finish the drag immediately, which also removes the copy cursor.
         cx.spawn(async move |this, cx| {
             let result = start_copy_drag(paths).map_err(|e| e.to_string());
-            let _ = this.update(cx, |app, cx| match result {
-                Ok(DragOutcome::Copied) => {
-                    app.show_toast(
-                        format!("已复制至目标文件夹：{label}"),
-                        Some(app.palette().accent),
-                        cx,
-                    );
-                }
-                Ok(DragOutcome::Cancelled) => {
-                    app.show_toast("已取消拖拽复制", None, cx);
-                }
-                Err(e) => {
-                    app.show_toast(format!("拖拽复制失败: {e}"), None, cx);
+            let _ = this.update(cx, |app, cx| {
+                app.outbound_drag_active = false;
+                app.outbound_drag_finished_at = Some(std::time::Instant::now());
+                app.canvas_dragging = false;
+                app.drag_origin = None;
+                app.pending_drag_out = None;
+                match result {
+                    Ok(DragOutcome::Copied) => {
+                        log::info!("Outbound OLE copy drag completed: {label}");
+                        app.show_toast(
+                            format!("已复制至目标文件夹：{label}"),
+                            Some(app.palette().accent),
+                            cx,
+                        );
+                    }
+                    Ok(DragOutcome::Cancelled) => {
+                        log::info!("Outbound OLE copy drag cancelled");
+                        app.show_toast("已取消拖拽复制", None, cx);
+                    }
+                    Err(e) => {
+                        log::warn!("Outbound OLE copy drag failed: {e}");
+                        app.show_toast(format!("拖拽复制失败: {e}"), None, cx);
+                    }
                 }
             });
         })

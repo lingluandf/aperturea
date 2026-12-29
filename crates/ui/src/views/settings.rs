@@ -245,7 +245,19 @@ impl LumaViewApp {
                     )
             }
             1 => {
-                // Tab 1: High-capacity RAM + Disk Cache Settings
+                // Tab 1: High-capacity RAM + Disk Cache Settings (clamped to hardware-safe ceiling)
+                let effective_mb = self.config.cache.ram_budget_mb.clamp(512, self.safe_ram_cap_mb);
+                let safe_cap = self.safe_ram_cap_mb;
+                let sys_gb = self.system_ram_mb as f32 / 1024.0;
+                let cap_note = if self.config.cache.ram_budget_mb > safe_cap {
+                    format!(
+                        "（本机内存 {:.1} GB，已自动安全限流至 {:.1} GB 防卡死）",
+                        sys_gb,
+                        safe_cap as f32 / 1024.0
+                    )
+                } else {
+                    format!("（本机 {:.1} GB 内存，安全上限 {:.1} GB）", sys_gb, safe_cap as f32 / 1024.0)
+                };
                 div()
                     .flex()
                     .flex_col()
@@ -257,28 +269,28 @@ impl LumaViewApp {
                             .gap(px(8.0))
                             .child(section_title("L2 高容量内存缓存上限（防连翻马赛克核心）"))
                             .child(hint_text(format!(
-                                "当前已占用 {:.0} MB / {} MB（已缓 {} 张高清帧，命中率 {:.0}%）",
+                                "当前已占用 {:.0} MB / {} MB（已缓 {} 张高清帧，命中率 {:.0}%）{}",
                                 stats.used_bytes as f64 / (1024.0 * 1024.0),
-                                self.config.cache.ram_budget_mb,
+                                effective_mb,
                                 stats.entry_count,
-                                stats.hit_rate_percent()
+                                stats.hit_rate_percent(),
+                                cap_note,
                             )))
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(8.0))
-                                    .children([1536u32, 2048, 4096, 8192, 16384].into_iter().map(
+                                    .children([1536u32, 2048, 3072, 4096, 8192, 12288].into_iter().map(
                                         |mb| {
                                             let label = if mb >= 1024 && mb % 1024 == 0 {
                                                 format!("{} GB", mb / 1024)
                                             } else {
                                                 format!("{:.1} GB", mb as f32 / 1024.0)
                                             };
-                                            let is_selected = (self.config.cache.ram_budget_mb as i32
-                                                - mb as i32)
-                                                .abs()
-                                                <= 256;
+                                            let exceeds_cap = mb > safe_cap + 128;
+                                            let is_selected = !exceeds_cap
+                                                && (effective_mb as i32 - mb as i32).abs() <= 256;
                                             pill_button(
                                                 ("set-ram", mb as usize),
                                                 label,
@@ -287,12 +299,24 @@ impl LumaViewApp {
                                                 is_selected,
                                                 palette,
                                             )
+                                            .when(exceeds_cap, |el| el.opacity(0.45))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.config.cache.ram_budget_mb = mb;
+                                                let clamped = mb.clamp(512, this.safe_ram_cap_mb);
+                                                this.config.cache.ram_budget_mb = clamped;
                                                 this.cache.set_ram_budget_bytes(
-                                                    (mb as usize) * 1024 * 1024,
+                                                    (clamped as usize) * 1024 * 1024,
                                                 );
                                                 this.persist_config();
+                                                if mb > this.safe_ram_cap_mb + 128 {
+                                                    this.show_toast(
+                                                        format!(
+                                                            "为防内存耗尽卡死，本机已自动限流为 {:.1} GB",
+                                                            clamped as f32 / 1024.0
+                                                        ),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                }
                                                 cx.notify();
                                             }))
                                         },

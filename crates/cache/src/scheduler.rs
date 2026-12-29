@@ -32,6 +32,19 @@ pub fn compute_directional_prefetch_indices(
     out
 }
 
+/// Computes indices biased in the active scroll direction for rapid thumbnail pre-warming
+/// (`+1, +2, ..., +ahead, -1, ..., -behind` without wrapping past album ends unless needed)
+/// so thumbnails are already decoded in RAM ahead of a held arrow key.
+pub fn compute_directional_thumbnail_indices(
+    current: usize,
+    direction: isize,
+    total: usize,
+    ahead: usize,
+    behind: usize,
+) -> Vec<usize> {
+    compute_directional_prefetch_indices(current, direction, total, ahead, behind)
+}
+
 /// Computes indices radiating outward from `current` (`current, +1, -1, +2, -2, ...`)
 /// so the filmstrip fills immediately around the visible viewport first.
 pub fn compute_radial_thumbnail_indices(

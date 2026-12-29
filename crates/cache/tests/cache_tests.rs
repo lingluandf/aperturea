@@ -290,3 +290,65 @@ fn test_high_intensity_scrubbing_delivers_thumbnail_and_display_without_starvati
         "final active photo must deliver display frame after heavy cold scrubbing"
     );
 }
+
+#[test]
+fn test_rapid_scrub_mode_warms_ahead_thumbnails_and_deferred_prefetch_fills_l2() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..24 {
+        let mut img = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(640, 480);
+        for px in img.pixels_mut() {
+            *px = Rgb([(i * 10) as u8, 120, 200]);
+        }
+        img.save_with_format(
+            tmp.path().join(format!("scrub_{i:02}.jpg")),
+            ImageFormat::Jpeg,
+        )
+        .unwrap();
+    }
+    let entries = scan_directory(tmp.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    let engine = CacheEngine::new(
+        tmp.path().join("scrub.redb"),
+        64 * 1024 * 1024,
+        32 * 1024 * 1024,
+    )
+    .unwrap();
+
+    // Rapid scrub steps 0..10 with defer_heavy_prefetch = true
+    let mut g = 0u64;
+    for i in 0..=10 {
+        g += 1;
+        engine.update_navigation_with_mode(i, 1, &entries, g, 1920, false, true);
+    }
+
+    // Ahead neighbor #11 thumbnail should warm up rapidly in RAM even during rapid scrub mode
+    let ahead_path = entries[11].primary_path().to_path_buf();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) && engine.get_thumbnail(&ahead_path).is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        engine.get_thumbnail(&ahead_path).is_some(),
+        "ahead thumbnail must warm in RAM during rapid scrub mode"
+    );
+
+    // Once scrubbing settles, deferred prefetch populates L2 HD frames for #11
+    engine.schedule_deferred_prefetch(10, 1, &entries, g, 1920);
+    let ahead_ver = entries[11].version_for_layer(entries[11].default_layer());
+    let ahead_key = CacheKey::new(
+        ahead_path,
+        ahead_ver.mtime_secs,
+        ahead_ver.size_bytes,
+        ResolutionTier::DisplayProxy(1920),
+        false,
+    );
+    let start2 = Instant::now();
+    while start2.elapsed() < Duration::from_secs(3)
+        && engine.get_cached_display(&ahead_key).is_none()
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        engine.get_cached_display(&ahead_key).is_some(),
+        "deferred prefetch must populate L2 HD display cache after scrubbing settles"
+    );
+}

@@ -24,7 +24,10 @@ use lumaview_cache::vram::VramWindow;
 use lumaview_cache::{CacheEngine, PhotoAnalysis};
 use lumaview_codec::analyze::{build_focus_peaking_overlay, paint_clipping};
 use lumaview_codec::{DecodeSource, DecodedFrame};
-use lumaview_core::config::{AppConfig, ThemeMode, disk_cache_db_path, save_config};
+use lumaview_core::config::{
+    AppConfig, ThemeMode, disk_cache_db_path, safe_ram_budget_cap_mb_for_total, save_config,
+    total_system_ram_mb,
+};
 use lumaview_core::formats::{CameraBrandHint, all_supported_extensions};
 use lumaview_core::scanner::{ActiveLayer, PhotoEntry};
 use lumaview_core::state::{ComparePane, TransformState, ViewerState, validate_windows_stem};
@@ -187,6 +190,12 @@ pub struct LumaViewApp {
     pub smoke_exit_ms: Option<u64>,
     pub is_fullscreen: bool,
     pub(super) delete_in_flight: bool,
+    pub(super) outbound_drag_active: bool,
+    pub(super) outbound_drag_finished_at: Option<Instant>,
+    pub(super) last_nav_at: Option<Instant>,
+    pub(super) prefetch_deferred_gen: Option<u64>,
+    pub(crate) system_ram_mb: u32,
+    pub(crate) safe_ram_cap_mb: u32,
     pending_activate_window: bool,
     window_bounds_dirty_since: Option<Instant>,
 }
@@ -199,7 +208,18 @@ impl LumaViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let ram_bytes = (config.cache.ram_budget_mb as usize) * 1024 * 1024;
+        let system_ram_mb = total_system_ram_mb();
+        let safe_ram_cap_mb = safe_ram_budget_cap_mb_for_total(system_ram_mb);
+        let requested_ram_mb = config.cache.ram_budget_mb;
+        let effective_ram_mb = requested_ram_mb.clamp(512, safe_ram_cap_mb);
+        log::info!(
+            "Cache init: requested={}MB, effective={}MB (system_ram={}MB, safe_cap={}MB)",
+            requested_ram_mb,
+            effective_ram_mb,
+            system_ram_mb,
+            safe_ram_cap_mb
+        );
+        let ram_bytes = (effective_ram_mb as usize) * 1024 * 1024;
         let disk_bytes = (config.cache.disk_cache_mb as u64) * 1024 * 1024;
         let mut engine = CacheEngine::new(disk_cache_db_path(), ram_bytes, disk_bytes)
             .or_else(|err| {
@@ -325,6 +345,12 @@ impl LumaViewApp {
             smoke_exit_ms: launch.smoke_exit_ms,
             is_fullscreen: false,
             delete_in_flight: false,
+            outbound_drag_active: false,
+            outbound_drag_finished_at: None,
+            last_nav_at: None,
+            prefetch_deferred_gen: None,
+            system_ram_mb,
+            safe_ram_cap_mb,
             pending_activate_window: false,
             window_bounds_dirty_since: None,
         };
@@ -427,8 +453,9 @@ impl LumaViewApp {
     }
 
     pub fn display_max_edge(&self) -> u32 {
-        // Screen-matched sharp proxy (up to 4K 3840px) — zero blurry mosaic, fast SIMD decode!
-        3840
+        // Screen-matched 2.5K QHD+ proxy (~17.5 MB vs 39.3 MB at 4K) — 2.25x less RAM/VRAM
+        // and 2.25x faster GPU upload while zooming past 70% seamlessly loads FullRes 1:1 tiles.
+        2560
     }
 
     pub fn apply_transform_action(
@@ -649,6 +676,24 @@ impl LumaViewApp {
             self.persist_config();
         }
 
+        // Once rapid arrow-key scrubbing settles for >= 120ms, launch the full +10/-3 HD
+        // prefetch & filmstrip pre-warming window.
+        if let Some(deferred_gen) = self.prefetch_deferred_gen
+            && deferred_gen == self.state.generation
+            && self
+                .last_nav_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(120))
+        {
+            self.prefetch_deferred_gen = None;
+            self.cache.schedule_deferred_prefetch(
+                self.state.current_index,
+                self.state.last_direction,
+                &self.state.entries,
+                self.state.generation,
+                self.display_max_edge(),
+            );
+        }
+
         dirty |= self.drain_cache_events(cx);
         dirty |= self.update_loading_preview(dirty);
         if dirty {
@@ -735,7 +780,7 @@ impl LumaViewApp {
             self.active_submenu = ActiveSubmenu::None;
         }
 
-        if animating {
+        if animating && !self.outbound_drag_active {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
     }
@@ -1174,6 +1219,16 @@ impl Render for LumaViewApp {
                 }),
             )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                // Ignore drops triggered when releasing our own outbound OLE drag back over
+                // LumaView's window — prevents clearing the canvas or rescanning the folder!
+                let recent_self_drag = this.outbound_drag_active
+                    || this
+                        .outbound_drag_finished_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(450));
+                if recent_self_drag {
+                    log::info!("Ignoring self-drop back onto LumaView window");
+                    return;
+                }
                 if let Some(first) = paths.paths().first() {
                     this.open_path(first, cx);
                 }

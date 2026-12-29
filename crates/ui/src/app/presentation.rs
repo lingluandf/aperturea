@@ -350,6 +350,7 @@ impl LumaViewApp {
                         && index == self.state.current_index
                         && self.state.current_path() == Some(path.as_path())
                     {
+                        log::warn!("DecodeFailed (tier={tier:?}): {error}");
                         if tier == ResolutionTier::FullRes {
                             if self.accepts_full_res(generation, &path) {
                                 self.full_res_requested_for = None;
@@ -371,7 +372,7 @@ impl LumaViewApp {
 }
 
 fn should_show_loading_badge(elapsed_ms: u128, preview_ready: bool) -> bool {
-    preview_ready || elapsed_ms >= 80
+    preview_ready || elapsed_ms >= 25
 }
 
 #[cfg(test)]
@@ -381,8 +382,8 @@ mod tests {
     fn thumbnail_preview_renders_immediately_at_zero_ms_without_delay() {
         // When THIS photo's thumbnail is ready, render it immediately at 0ms (zero black screen).
         assert!(should_show_loading_badge(0, true));
-        // When even the thumbnail is still decoding, avoid flashing text during <80ms fast decodes.
-        assert!(!should_show_loading_badge(35, false));
-        assert!(should_show_loading_badge(80, false));
+        // When even the thumbnail is still decoding, show a crisp card after 25ms instead of black void.
+        assert!(!should_show_loading_badge(15, false));
+        assert!(should_show_loading_badge(25, false));
     }
 }

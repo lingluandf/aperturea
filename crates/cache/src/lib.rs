@@ -8,16 +8,20 @@ pub mod vram;
 mod display;
 mod thumbnails;
 
-use crate::disk::DiskCache;
+use crate::disk::{DiskCache, PendingDiskWrite};
 use crate::display::DisplayState;
 use crate::memory::MemoryCacheStats;
-use crate::scheduler::{compute_directional_prefetch_indices, compute_radial_thumbnail_indices};
+use crate::scheduler::{
+    compute_directional_prefetch_indices, compute_directional_thumbnail_indices,
+    compute_radial_thumbnail_indices,
+};
 use crate::thumbnails::ThumbnailState;
 use lumaview_codec::{DecodedFrame, analyze::HistogramData, metadata::PhotoMetadata};
 use lumaview_core::scanner::{ActiveLayer, PhotoEntry};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResolutionTier {
@@ -95,6 +99,7 @@ pub struct CacheEngine {
     display: Arc<Mutex<DisplayState>>,
     thumbnails: Arc<Mutex<ThumbnailState>>,
     disk: Option<Arc<DiskCache>>,
+    disk_write_tx: Option<mpsc::SyncSender<PendingDiskWrite>>,
     tx: mpsc::Sender<CacheEvent>,
     rx: Mutex<mpsc::Receiver<CacheEvent>>,
     active_pool: rayon::ThreadPool,
@@ -118,9 +123,11 @@ impl CacheEngine {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let active_threads = (cpus / 2).clamp(2, 4);
-        let prefetch_threads = (cpus.saturating_sub(2)).clamp(2, 6);
-        let thumb_threads = (cpus / 3).clamp(1, 2);
+        // Keep total background decoder threads <= logical core count so rapid scrubbing
+        // never starves the 120Hz GPUI/D3D11 UI thread or foreground preview decoders.
+        let active_threads = 2usize;
+        let prefetch_threads = (cpus / 4).clamp(1, 2);
+        let thumb_threads = 1usize;
 
         let active_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(active_threads)
@@ -147,13 +154,48 @@ impl CacheEngine {
             .thread_name(|i| format!("lumaview-preview-{i}"))
             .build()
             .map_err(|e| e.to_string())?;
-        if let Some(cache) = &disk {
+
+        // Dedicated batched L3 disk writer: drains up to 32 encoded thumbnails per single
+        // `redb` transaction (or after 250ms idle) so `thumb_pool` never blocks on NTFS fsync.
+        let disk_write_tx = if let Some(cache) = &disk {
+            let (w_tx, w_rx) = mpsc::sync_channel::<PendingDiskWrite>(512);
+            let weak_writer = Arc::downgrade(cache);
+            std::thread::Builder::new()
+                .name("lumaview-disk-writer".into())
+                .spawn(move || {
+                    const MAX_BATCH: usize = 32;
+                    let mut batch = Vec::with_capacity(MAX_BATCH);
+                    while let Ok(first) = w_rx.recv() {
+                        batch.push(first);
+                        let deadline = Instant::now() + Duration::from_millis(250);
+                        while batch.len() < MAX_BATCH {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            match w_rx.recv_timeout(rem) {
+                                Ok(item) => batch.push(item),
+                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        let Some(cache) = weak_writer.upgrade() else {
+                            break;
+                        };
+                        if let Err(err) = cache.put_batch_if_current(&batch) {
+                            log::warn!("L3 batch commit failed: {err}");
+                        }
+                        batch.clear();
+                    }
+                })
+                .map_err(|err| err.to_string())?;
+
             let weak = Arc::downgrade(cache);
             std::thread::Builder::new()
                 .name("lumaview-expiry".into())
                 .spawn(move || {
                     loop {
-                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        std::thread::sleep(Duration::from_secs(60));
                         let Some(cache) = weak.upgrade() else { break };
                         if let Err(err) = cache.prune_expired() {
                             log::warn!("L3 cleanup failed: {err}");
@@ -161,12 +203,16 @@ impl CacheEngine {
                     }
                 })
                 .map_err(|err| err.to_string())?;
-        }
+            Some(w_tx)
+        } else {
+            None
+        };
         Ok(Self {
             preview_pool,
             display: Arc::new(Mutex::new(DisplayState::new(ram_budget_bytes))),
             thumbnails: Arc::new(Mutex::new(ThumbnailState::default())),
             disk,
+            disk_write_tx,
             tx,
             rx: Mutex::new(rx),
             active_pool,
@@ -235,7 +281,7 @@ impl CacheEngine {
     }
 
     /// Primary navigation entry point: updates generation guard, serves L2 hit or schedules high-priority decode,
-    /// triggers direction-biased background prefetch (+10 / -3), and triggers radial filmstrip thumbnail filling.
+    /// triggers direction-biased background prefetch (+10 / -3), and triggers directional/radial thumbnail filling.
     pub fn update_navigation(
         &self,
         index: usize,
@@ -244,6 +290,32 @@ impl CacheEngine {
         generation: u64,
         max_edge: u32,
         true_raw: bool,
+    ) {
+        self.update_navigation_with_mode(
+            index,
+            direction,
+            entries,
+            generation,
+            max_edge,
+            true_raw,
+            false,
+        );
+    }
+
+    /// Navigation entry point supporting rapid-scrub throttling: when `defer_heavy_prefetch` is
+    /// true (arrow key held down rapidly), schedules only the active display + active thumbnail +
+    /// fast ahead-biased RAM thumbnails (`+1..+12`) and defers heavy `+10/-3` HD prefetch until
+    /// scrubbing settles, preventing CPU saturation and black-screen starvation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_navigation_with_mode(
+        &self,
+        index: usize,
+        direction: isize,
+        entries: &[PhotoEntry],
+        generation: u64,
+        max_edge: u32,
+        true_raw: bool,
+        defer_heavy_prefetch: bool,
     ) {
         if entries.is_empty() || index >= entries.len() {
             return;
@@ -270,10 +342,43 @@ impl CacheEngine {
         );
         self.schedule_display_decode(index, generation, active_key, true);
 
-        // 2. Active metadata + histogram
+        // 2. Active metadata + fast foreground thumbnail preview
         self.schedule_metadata_and_thumb(active_path, version.size_bytes, version.mtime_secs, true);
 
-        // 3. Medium-priority direction-biased prefetch
+        if defer_heavy_prefetch {
+            // While scrubbing rapidly, pre-warm fast ahead thumbnails in scroll direction so
+            // upcoming photos already have 0ms thumbnails in RAM without saturating CPU with HD decodes.
+            let ahead_thumbs =
+                compute_directional_thumbnail_indices(index, direction, entries.len(), 12, 2);
+            for r_idx in ahead_thumbs {
+                let entry = &entries[r_idx];
+                let version = entry.version_for_layer(entry.default_layer());
+                let p = entry.primary_path().to_path_buf();
+                self.schedule_metadata_and_thumb(p, version.size_bytes, version.mtime_secs, false);
+            }
+            return;
+        }
+
+        self.schedule_deferred_prefetch(index, direction, entries, generation, max_edge);
+    }
+
+    /// Triggers full directional HD display prefetch (`+10/-3`) and directional+radial filmstrip
+    /// thumbnail pre-warming once rapid scrubbing settles.
+    pub fn schedule_deferred_prefetch(
+        &self,
+        index: usize,
+        direction: isize,
+        entries: &[PhotoEntry],
+        generation: u64,
+        max_edge: u32,
+    ) {
+        if entries.is_empty() || index >= entries.len() {
+            return;
+        }
+        if self.display.lock().generation() != generation {
+            return;
+        }
+        // 3. Medium-priority direction-biased HD display prefetch
         let neighbors = compute_directional_prefetch_indices(
             index,
             direction,
@@ -295,8 +400,16 @@ impl CacheEngine {
             self.schedule_display_decode(n_idx, generation, k, false);
         }
 
-        // 4. Low-priority radial thumbnails for filmstrip
-        let radial = compute_radial_thumbnail_indices(index, entries.len(), 64);
+        // 4. Ahead-biased + radial thumbnails for instant zero-black-screen scrubbing & filmstrip
+        let ahead_thumbs =
+            compute_directional_thumbnail_indices(index, direction, entries.len(), 20, 4);
+        for r_idx in ahead_thumbs {
+            let entry = &entries[r_idx];
+            let version = entry.version_for_layer(entry.default_layer());
+            let p = entry.primary_path().to_path_buf();
+            self.schedule_metadata_and_thumb(p, version.size_bytes, version.mtime_secs, false);
+        }
+        let radial = compute_radial_thumbnail_indices(index, entries.len(), 48);
         for r_idx in radial {
             let entry = &entries[r_idx];
             let version = entry.version_for_layer(entry.default_layer());

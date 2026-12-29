@@ -14,7 +14,7 @@ use lumaview_core::state::TransformState;
 use super::{LumaViewApp, RenderedPhoto, frame_to_render_image};
 use crate::interaction::{clamp_pan_offset, compute_cursor_zoom_pan};
 
-const DETAIL_ZOOM: f32 = 0.95;
+const DETAIL_ZOOM: f32 = 0.70;
 const TILE: u32 = 768;
 
 #[derive(Default)]

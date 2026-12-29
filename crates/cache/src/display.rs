@@ -204,8 +204,23 @@ impl CacheEngine {
             } else {
                 DecodeMode::FastPreview
             };
+            let started = std::time::Instant::now();
             let result = decode_display_frame(&key.path, key.tier.edge(), icc.as_deref(), mode)
                 .map(Arc::new);
+            let elapsed_ms = started.elapsed().as_millis();
+            if elapsed_ms >= 500 {
+                let ext = key
+                    .path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("?");
+                log::warn!(
+                    "Slow display decode ({elapsed_ms}ms, ext={ext}, tier={:?}, true_raw={}, ok={})",
+                    key.tier,
+                    key.true_raw,
+                    result.is_ok()
+                );
+            }
             let event = state.lock().finish(key, result);
             if let Some(event) = event {
                 let _ = tx.send(event);

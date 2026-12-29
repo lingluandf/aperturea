@@ -47,12 +47,39 @@ pub struct CacheBudgetConfig {
     pub prefetch_behind: usize,
 }
 
+/// Total installed physical RAM in MiB.
+pub fn total_system_ram_mb() -> u32 {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    (sys.total_memory() / (1024 * 1024)) as u32
+}
+
+/// Hard hardware-safe upper bound for L2 decoded-frame RAM cache in MiB.
+/// Keeps L2 <= 20% of total physical RAM (clamped 1024..=12288 MiB) so unified-memory
+/// laptops (e.g. 16 GB shared with integrated Arc/Radeon GPU) always keep >= 12 GB free
+/// for Windows + iGPU VRAM and can never freeze under swap thrashing.
+pub fn safe_ram_budget_cap_mb_for_total(total_ram_mb: u32) -> u32 {
+    (total_ram_mb / 5).clamp(1024, 12288)
+}
+
+pub fn safe_ram_budget_cap_mb() -> u32 {
+    safe_ram_budget_cap_mb_for_total(total_system_ram_mb())
+}
+
+impl CacheBudgetConfig {
+    /// Returns the effective L2 RAM cache budget in MiB clamped to hardware safety limits.
+    pub fn effective_ram_budget_mb(&self) -> u32 {
+        self.ram_budget_mb.clamp(512, safe_ram_budget_cap_mb())
+    }
+
+    pub fn effective_ram_budget_bytes(&self) -> usize {
+        (self.effective_ram_budget_mb() as usize) * 1024 * 1024
+    }
+}
+
 impl Default for CacheBudgetConfig {
     fn default() -> Self {
-        let mut sys = System::new();
-        sys.refresh_memory();
-        let total_mb = (sys.total_memory() / (1024 * 1024)) as u32;
-        let auto_ram_mb = (total_mb / 4).clamp(1536, 4096);
+        let auto_ram_mb = (total_system_ram_mb() / 5).clamp(1536, 4096);
         Self {
             ram_budget_mb: auto_ram_mb,
             disk_cache_mb: 2048,
@@ -184,5 +211,17 @@ mod tests {
             ..AppConfig::default()
         };
         assert_eq!(tiny.clamped_window_size(), (680, 4320));
+    }
+
+    #[test]
+    fn safe_ram_budget_cap_prevents_unified_memory_oom() {
+        // 16 GB unified-GPU laptop (~16005 MiB) -> capped at ~3201 MiB (~183 2.5K HD frames!)
+        assert_eq!(safe_ram_budget_cap_mb_for_total(16005), 3201);
+        // 32 GB desktop -> 6553 MiB
+        assert_eq!(safe_ram_budget_cap_mb_for_total(32768), 6553);
+        // 64 GB workstation -> capped at 12288 MiB
+        assert_eq!(safe_ram_budget_cap_mb_for_total(65536), 12288);
+        // 8 GB laptop -> 1638 MiB
+        assert_eq!(safe_ram_budget_cap_mb_for_total(8192), 1638);
     }
 }

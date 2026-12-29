@@ -1,7 +1,7 @@
 //! Keep UI work after a selection change separate from ViewerState's index and layer rules.
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::Context;
 use lumaview_core::scanner::ActiveLayer;
@@ -28,6 +28,12 @@ impl LumaViewApp {
     }
 
     fn finish_navigation(&mut self, animate_slide: bool, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let rapid_scrub = self
+            .last_nav_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(120));
+        self.last_nav_at = Some(now);
+
         self.trigger_page_transition(self.state.last_direction, animate_slide);
         // Both panes share the zoom and pan while browsing candidates.
         if self.state.compare.is_none() {
@@ -37,14 +43,16 @@ impl LumaViewApp {
         self.begin_display_request();
         self.filmstrip_scroll_x
             .set_target(self.state.current_index as f32 * 98.0);
-        self.cache.update_navigation(
+        self.cache.update_navigation_with_mode(
             self.state.current_index,
             self.state.last_direction,
             &self.state.entries,
             self.state.generation,
             self.display_max_edge(),
             self.state.active_layer == ActiveLayer::RawTrueSensor,
+            rapid_scrub,
         );
+        self.prefetch_deferred_gen = rapid_scrub.then_some(self.state.generation);
         self.request_missing_left();
         // Immediately consume any synchronous L2 RAM hit or attach THIS photo's thumbnail
         // on Frame 0 so rapid flipping never flashes a black frame or old photo.

@@ -237,6 +237,18 @@ unsafe fn run_ole_copy_drag(payload: Vec<u8>) -> Result<DragOutcome, PlatformErr
     }
 
     unsafe {
+        unsafe extern "system" {
+            fn GetAsyncKeyState(vkey: i32) -> i16;
+        }
+        const VK_LBUTTON: i32 = 0x01;
+        // If the user already released the left mouse button before the deferred async
+        // task ran, do NOT enter DoDragDrop's modal loop (which would stall keyboard input
+        // until the next mouse event or Escape).
+        if (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 {
+            log::info!("Skipping OLE DoDragDrop: left mouse button already released");
+            return Ok(DragOutcome::Cancelled);
+        }
+
         let ole_inited = OleInitialize(None).is_ok();
         let data_obj: IDataObject = HdropDataObject { payload }.into();
         let drop_src: IDropSource = CopyDropSource.into();

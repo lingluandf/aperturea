@@ -317,11 +317,16 @@ impl LumaViewApp {
         avail_h: f32,
     ) -> impl IntoElement {
         let preview = self.loading_preview.clone();
-        let label = if preview.is_some() {
+        let has_preview = preview.is_some();
+        let label = if has_preview {
             "预览 · 正在加载高清图"
         } else {
-            "正在加载图片…"
+            "正在快速生成缩略图…"
         };
+        let filename = self
+            .active_layer_display_info()
+            .map(|(name, _, _)| name)
+            .unwrap_or_default();
         div()
             .size_full()
             .relative()
@@ -345,19 +350,51 @@ impl LumaViewApp {
                         .object_fit(ObjectFit::Fill),
                 )
             })
-            .child(
-                div()
-                    .absolute()
-                    .top(px(12.0))
-                    .right(px(14.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(palette.badge_bg)
-                    .text_size(px(12.0))
-                    .text_color(palette.badge_text)
-                    .child(label),
-            )
+            .when(!has_preview, |el| {
+                el.child(
+                    div()
+                        .px(px(22.0))
+                        .py(px(16.0))
+                        .rounded(px(12.0))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(svg_icon(icons::ICON_IMAGE_DIM, 28.0, palette.accent))
+                        .when(!filename.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text_primary)
+                                    .child(filename),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_secondary)
+                                .child("正在快速加载当前照片缩略图…"),
+                        ),
+                )
+            })
+            .when(has_preview, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(12.0))
+                        .right(px(14.0))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(palette.badge_bg)
+                        .text_size(px(12.0))
+                        .text_color(palette.badge_text)
+                        .child(label),
+                )
+            })
     }
 
     fn render_single_photo(
