@@ -95,21 +95,20 @@ impl LumaViewApp {
         self.current_metadata = None;
     }
 
-    fn trigger_page_transition(&mut self, direction: isize, animate: bool) {
+    fn trigger_page_transition(&mut self, _direction: isize, animate: bool) {
+        // Never kick the image sideways (eliminates visual twitching / jitter while browsing).
+        self.page_slide_spring.snap_to(0.0);
         if !animate || self.config.reduced_motion {
-            self.page_slide_spring.snap_to(0.0);
             self.page_fade = 1.0;
             return;
         }
         let dur = self.flip_timer.record_flip();
         if dur.is_zero() {
-            self.page_slide_spring.snap_to(0.0);
+            // Continuous / fast flipping -> 100% instant crisp frame swap, zero animation.
             self.page_fade = 1.0;
         } else {
-            let shift = if direction >= 0 { 16.0 } else { -16.0 };
-            self.page_slide_spring.snap_to(shift);
-            self.page_slide_spring.set_target(0.0);
-            self.page_fade = 0.88;
+            // Isolated slow browsing -> subtle, calm optical clarity fade-in (no position shift).
+            self.page_fade = 0.90;
         }
     }
 

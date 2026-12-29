@@ -12,7 +12,10 @@ use lumaview_core::scanner::ActiveLayer;
 use lumaview_core::state::TransformState;
 
 use super::{LumaViewApp, RenderedPhoto, frame_to_render_image};
-use crate::interaction::{clamp_pan_offset, compute_cursor_zoom_pan};
+use crate::interaction::{
+    MAX_ZOOM_FACTOR, clamp_pan_offset, compute_clamped_pan_drag, compute_cursor_zoom_pan,
+    compute_wheel_zoom_target,
+};
 
 const DETAIL_ZOOM: f32 = 0.70;
 const TILE: u32 = 768;
@@ -227,7 +230,9 @@ impl LumaViewApp {
     }
 
     pub fn set_zoom_target(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let clamped = factor.clamp(0.05, 8.0);
+        let fit = self.compute_fit_zoom();
+        let min_zoom = (fit * 0.5).clamp(0.05, 0.25);
+        let clamped = factor.clamp(min_zoom, MAX_ZOOM_FACTOR);
         self.zoom_fit_mode = false;
         if self.config.reduced_motion {
             self.zoom_spring.snap_to(clamped);
@@ -239,6 +244,47 @@ impl LumaViewApp {
         cx.notify();
     }
 
+    /// Reference-grade mouse-wheel & precision-touchpad zoom:
+    /// - Accumulates cleanly on `target_zoom()` (rapid wheel spins never swallow ticks)
+    /// - Continuous exponential scaling (`1.25^notches`) works smoothly for both discrete
+    ///   mouse wheels and high-frequency Windows Precision Touchpads
+    /// - Magnetically snaps onto exact Fit-to-Window when zooming out from above fit
+    /// - Locks the exact image pixel under `cursor_in_viewport` with zero anchor drift.
+    pub fn handle_wheel_zoom(
+        &mut self,
+        notches: f32,
+        cursor_in_viewport: (f32, f32),
+        immediate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if notches.abs() <= 0.0005 || self.current_photo.is_none() {
+            return;
+        }
+        let fit = self.compute_fit_zoom();
+        let old_target = self.target_zoom();
+        let min_zoom = (fit * 0.5).clamp(0.05, 0.25);
+        let (new_zoom, snap_to_fit) =
+            compute_wheel_zoom_target(old_target, fit, notches, min_zoom, MAX_ZOOM_FACTOR);
+
+        if snap_to_fit {
+            self.zoom_fit_mode = true;
+            self.release_detail();
+            if self.config.reduced_motion || immediate {
+                self.zoom_spring.snap_to(fit);
+                self.pan_x.snap_to(0.0);
+                self.pan_y.snap_to(0.0);
+            } else {
+                self.zoom_spring.set_target(fit);
+                self.pan_x.set_target(0.0);
+                self.pan_y.set_target(0.0);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.set_zoom_at_cursor_inner(new_zoom, cursor_in_viewport, immediate, cx);
+    }
+
     /// Zooms smoothly anchored to the mouse cursor position inside the viewport.
     pub fn set_zoom_at_cursor(
         &mut self,
@@ -246,52 +292,126 @@ impl LumaViewApp {
         cursor_in_viewport: (f32, f32),
         cx: &mut Context<Self>,
     ) {
-        let old_zoom = self.effective_zoom();
-        let new_zoom = factor.clamp(0.05, 8.0);
-        let canvas_center_x = self.canvas_size.0 * 0.5;
-        let canvas_center_y = 48.0 + self.canvas_size.1 * 0.5;
+        self.set_zoom_at_cursor_inner(factor, cursor_in_viewport, false, cx);
+    }
+
+    fn set_zoom_at_cursor_inner(
+        &mut self,
+        factor: f32,
+        cursor_in_viewport: (f32, f32),
+        immediate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let fit = self.compute_fit_zoom();
+        let old_target_zoom = self.target_zoom();
+        let min_zoom = (fit * 0.5).clamp(0.05, 0.25);
+        let new_zoom = factor.clamp(min_zoom, MAX_ZOOM_FACTOR);
+        let (anchor_cx, anchor_cy) = self.zoom_anchor_center(cursor_in_viewport.0);
         let rel = (
-            cursor_in_viewport.0 - canvas_center_x,
-            cursor_in_viewport.1 - canvas_center_y,
+            cursor_in_viewport.0 - anchor_cx,
+            cursor_in_viewport.1 - anchor_cy,
         );
+        // Compute anchor strictly in target space so rapid consecutive wheel notches
+        // stay mathematically locked onto the exact pixel under the pointer.
         let (nx, ny) = compute_cursor_zoom_pan(
             (self.pan_x.target(), self.pan_y.target()),
             rel,
-            old_zoom,
+            old_target_zoom,
             new_zoom,
         );
+        let (clamped_x, clamped_y) = self.clamp_pan_for_zoom((nx, ny), new_zoom);
         self.zoom_fit_mode = false;
-        if self.config.reduced_motion {
+        if self.config.reduced_motion || immediate {
             self.zoom_spring.snap_to(new_zoom);
-            self.pan_x.snap_to(nx);
-            self.pan_y.snap_to(ny);
+            self.pan_x.snap_to(clamped_x);
+            self.pan_y.snap_to(clamped_y);
         } else {
+            // Ensure spring starts from true fit zoom when leaving fit mode cleanly
+            if (self.zoom_spring.value() - old_target_zoom).abs() > 0.001
+                && self.zoom_spring.is_settled()
+            {
+                self.zoom_spring.snap_to(old_target_zoom);
+            }
             self.zoom_spring.set_target(new_zoom);
-            self.pan_x.set_target(nx);
-            self.pan_y.set_target(ny);
+            self.pan_x.set_target(clamped_x);
+            self.pan_y.set_target(clamped_y);
         }
-        self.clamp_current_pan();
         self.maybe_request_full_res_roi(new_zoom);
         cx.notify();
     }
 
-    pub fn clamp_current_pan(&mut self) {
+    /// Double-click / middle-click 100% focus inspection anchored directly on the clicked point.
+    pub fn zoom_to_actual_at_cursor(
+        &mut self,
+        cursor_in_viewport: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        self.set_zoom_at_cursor_inner(1.0, cursor_in_viewport, false, cx);
+    }
+
+    fn zoom_anchor_center(&self, cursor_x: f32) -> (f32, f32) {
+        if self.state.compare.is_some() {
+            let half_w = self.canvas_size.0 * 0.5;
+            let cx = if cursor_x < half_w {
+                half_w * 0.5
+            } else {
+                half_w * 1.5
+            };
+            let cy = 48.0 + 44.0 + (self.canvas_size.1 - 50.0) * 0.5;
+            (cx, cy)
+        } else {
+            (self.canvas_size.0 * 0.5, 48.0 + self.canvas_size.1 * 0.5)
+        }
+    }
+
+    fn active_pan_viewport(&self) -> (f32, f32) {
+        if self.state.compare.is_some() {
+            (
+                ((self.canvas_size.0 - 20.0) * 0.5).max(120.0),
+                (self.canvas_size.1 - 62.0).max(120.0),
+            )
+        } else {
+            self.canvas_size
+        }
+    }
+
+    fn clamp_pan_for_zoom(&self, pan: (f32, f32), zoom: f32) -> (f32, f32) {
+        let Some(photo) = &self.current_photo else {
+            return (0.0, 0.0);
+        };
+        let (w, h) = self.photo_size(photo);
+        clamp_pan_offset(pan, (w * zoom, h * zoom), self.active_pan_viewport())
+    }
+
+    /// Applies strict 1:1 cursor-locked direct-grab panning with hard edge clamping
+    /// and immediate edge re-anchoring (zero spring fighting, zero post-release drift).
+    pub fn apply_pan_drag(&mut self, pointer: (f32, f32), cx: &mut Context<Self>) {
+        let Some(origin) = self.drag_origin else {
+            return;
+        };
         let Some(photo) = &self.current_photo else {
             return;
         };
-        let z = if self.zoom_fit_mode {
-            self.compute_fit_zoom()
-        } else {
-            self.zoom_spring.target().clamp(0.05, 8.0)
-        };
+        let z = self.effective_zoom();
         let (w, h) = self.photo_size(photo);
-        let disp = (w * z, h * z);
-        let (cx, cy) = clamp_pan_offset(
-            (self.pan_x.target(), self.pan_y.target()),
-            disp,
-            self.canvas_size,
+        let (clamped, new_origin, new_start) = compute_clamped_pan_drag(
+            pointer,
+            origin,
+            self.drag_pan_start,
+            (w * z, h * z),
+            self.active_pan_viewport(),
         );
-        if self.config.reduced_motion {
+        self.drag_origin = Some(new_origin);
+        self.drag_pan_start = new_start;
+        self.pan_x.snap_to(clamped.0);
+        self.pan_y.snap_to(clamped.1);
+        cx.notify();
+    }
+
+    pub fn clamp_current_pan(&mut self) {
+        let z = self.target_zoom();
+        let (cx, cy) = self.clamp_pan_for_zoom((self.pan_x.target(), self.pan_y.target()), z);
+        if self.config.reduced_motion || self.canvas_dragging {
             self.pan_x.snap_to(cx);
             self.pan_y.snap_to(cy);
         } else {
@@ -393,12 +513,37 @@ impl LumaViewApp {
         if self.zoom_fit_mode {
             self.compute_fit_zoom()
         } else {
-            self.zoom_spring.value().clamp(0.05, 8.0)
+            self.zoom_spring.value().clamp(0.05, MAX_ZOOM_FACTOR)
         }
     }
 
+    /// Target zoom factor (always used as the base for sequential wheel/key zoom steps
+    /// so rapid inputs never lose delta to an in-flight spring).
+    pub fn target_zoom(&self) -> f32 {
+        if self.zoom_fit_mode {
+            self.compute_fit_zoom()
+        } else {
+            self.zoom_spring.target().clamp(0.05, MAX_ZOOM_FACTOR)
+        }
+    }
+
+    /// Returns true whenever the rendered image overflows the viewport in either axis
+    /// (so left-drag pans 1:1 instead of triggering file drag-out).
+    pub fn can_pan_current_photo(&self) -> bool {
+        if self.zoom_fit_mode {
+            return false;
+        }
+        let Some(photo) = &self.current_photo else {
+            return false;
+        };
+        let z = self.target_zoom();
+        let (w, h) = self.photo_size(photo);
+        let vp = self.active_pan_viewport();
+        w * z > vp.0 + 1.0 || h * z > vp.1 + 1.0
+    }
+
     pub fn is_unzoomed(&self) -> bool {
-        self.zoom_fit_mode || self.zoom_spring.target() <= self.compute_fit_zoom() * 1.02
+        !self.can_pan_current_photo()
     }
 }
 

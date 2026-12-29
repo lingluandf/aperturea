@@ -200,7 +200,7 @@ impl LumaViewApp {
             .child(
                 icon_button("btn-zoom-out", icons::ICON_ZOOM_OUT, false, palette).on_click(
                     cx.listener(|this, _, _, cx| {
-                        let z = this.effective_zoom() / 1.25;
+                        let z = this.target_zoom() / 1.25;
                         this.set_zoom_target(z, cx);
                     }),
                 ),
@@ -271,7 +271,7 @@ impl LumaViewApp {
             .child(
                 icon_button("btn-zoom-in", icons::ICON_ZOOM_IN, false, palette).on_click(
                     cx.listener(|this, _, _, cx| {
-                        let z = this.effective_zoom() * 1.25;
+                        let z = this.target_zoom() * 1.25;
                         this.set_zoom_target(z, cx);
                     }),
                 ),

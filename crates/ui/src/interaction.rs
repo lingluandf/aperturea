@@ -175,6 +175,74 @@ pub fn clamp_pan_offset(
     (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
 }
 
+/// Industry-standard geometric wheel zoom factor per physical mouse-wheel detent (`1.25x`),
+/// matching ImageGlass / qView / JPEGView / Lightroom / Windows Photos ergonomics.
+pub const WHEEL_ZOOM_BASE: f32 = 1.25;
+pub const MAX_ZOOM_FACTOR: f32 = 16.0;
+
+/// Normalizes a scroll wheel / touchpad delta into detent notches:
+/// - Windows discrete wheel emits `Lines(±3.0)` per physical notch (`SPI_GETWHEELSCROLLLINES = 3`),
+///   while Precision Touchpads emit small fractional `Lines` or `Pixels`.
+pub fn normalize_wheel_lines_to_notches(lines_y: f32) -> f32 {
+    (lines_y / 3.0).clamp(-3.0, 3.0)
+}
+
+pub fn normalize_wheel_pixels_to_notches(pixels_y: f32) -> f32 {
+    (pixels_y / 100.0).clamp(-3.0, 3.0)
+}
+
+/// Computes the next target zoom factor from `old_target` (never the lagging animated value!)
+/// using continuous exponential scaling `1.25^notches`, with a clean magnetic snap onto
+/// `fit_zoom` when zooming out from above fit.
+/// Returns `(new_target_zoom, snap_to_fit)`.
+pub fn compute_wheel_zoom_target(
+    old_target: f32,
+    fit_zoom: f32,
+    notches: f32,
+    min_zoom: f32,
+    max_zoom: f32,
+) -> (f32, bool) {
+    let factor = WHEEL_ZOOM_BASE.powf(notches);
+    let raw = (old_target * factor).clamp(min_zoom, max_zoom);
+    // Magnetic snap to exact Fit-to-Window when zooming OUT across fit from above
+    if notches < 0.0
+        && old_target > fit_zoom * 1.02
+        && raw <= fit_zoom * 1.04
+        && raw >= fit_zoom * 0.72
+    {
+        return (fit_zoom, true);
+    }
+    (raw, false)
+}
+
+/// Computes strict 1:1 cursor-locked pan position clamped to viewport bounds,
+/// and returns an adjusted `(drag_origin, drag_pan_start)` so reversing direction
+/// after hitting an image edge responds immediately with zero dead-zone.
+pub fn compute_clamped_pan_drag(
+    pointer: (f32, f32),
+    drag_origin: (f32, f32),
+    drag_pan_start: (f32, f32),
+    disp_size: (f32, f32),
+    viewport_size: (f32, f32),
+) -> ((f32, f32), (f32, f32), (f32, f32)) {
+    let raw = (
+        drag_pan_start.0 + (pointer.0 - drag_origin.0),
+        drag_pan_start.1 + (pointer.1 - drag_origin.1),
+    );
+    let clamped = clamp_pan_offset(raw, disp_size, viewport_size);
+    let mut new_origin = drag_origin;
+    let mut new_start = drag_pan_start;
+    if (clamped.0 - raw.0).abs() > 0.01 {
+        new_origin.0 = pointer.0;
+        new_start.0 = clamped.0;
+    }
+    if (clamped.1 - raw.1).abs() > 0.01 {
+        new_origin.1 = pointer.1;
+        new_start.1 = clamped.1;
+    }
+    (clamped, new_origin, new_start)
+}
+
 /// Computes clamped primary menu X anchor and whether the secondary submenu must flip to the left side.
 pub fn compute_submenu_layout(
     desired_x: f32,

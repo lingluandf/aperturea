@@ -37,15 +37,13 @@ fn test_adaptive_flip_timer_drops_duration_under_rapid_key_hold() {
     let d_single = timer.record_flip_at(t0);
     assert_eq!(d_single, Duration::from_millis(110));
 
-    // Rapid 8 flips within 120ms (holding arrow key)
-    let mut last_d = d_single;
-    for i in 1..=8 {
-        last_d = timer.record_flip_at(t0 + Duration::from_millis(i * 15));
-    }
-    assert!(
-        last_d <= Duration::from_millis(35),
-        "rapid hold must collapse flip animation duration, got {last_d:?}"
-    );
+    // Any 2nd flip within 450ms (continuous browsing) immediately drops to 0ms (zero twitch!)
+    let d_second = timer.record_flip_at(t0 + Duration::from_millis(120));
+    assert_eq!(d_second, Duration::ZERO);
+
+    // Slow flip after >= 500ms pause restores gentle transition cleanly
+    let d_slow = timer.record_flip_at(t0 + Duration::from_millis(700));
+    assert_eq!(d_slow, Duration::from_millis(110));
 }
 
 #[test]
@@ -195,4 +193,47 @@ fn test_modal_shortcut_guard_cursor_zoom_and_submenu_flip_left() {
     let (primary_x, flip_left) = compute_submenu_layout(230.0, 236.0, 236.0, 680.0);
     assert!(flip_left, "submenu must flip to left side when exceeding 680px narrow viewport");
     assert!(primary_x >= 8.0);
+}
+
+#[test]
+fn test_wheel_zoom_curve_touchpad_normalization_and_1to1_pan_edge_reanchor() {
+    use lumaview_ui::interaction::{
+        MAX_ZOOM_FACTOR, WHEEL_ZOOM_BASE, compute_clamped_pan_drag, compute_wheel_zoom_target,
+        normalize_wheel_lines_to_notches, normalize_wheel_pixels_to_notches,
+    };
+
+    // Windows mouse wheel (1 notch = 3 lines) -> 1.0 notch -> exact 1.25x step
+    let mouse_notches = normalize_wheel_lines_to_notches(3.0);
+    assert!((mouse_notches - 1.0).abs() < 0.001);
+    let (z1, snap1) = compute_wheel_zoom_target(1.0, 0.30, mouse_notches, 0.10, MAX_ZOOM_FACTOR);
+    assert!(!snap1);
+    assert!((z1 - WHEEL_ZOOM_BASE).abs() < 0.001);
+
+    // Precision Touchpad micro-tick (0.3 lines = 0.1 notch) -> gentle ~2.26% step, NEVER explodes!
+    let tp_notches = normalize_wheel_lines_to_notches(0.3);
+    let (z_tp, _) = compute_wheel_zoom_target(1.0, 0.30, tp_notches, 0.10, MAX_ZOOM_FACTOR);
+    assert!(z_tp > 1.01 && z_tp < 1.04, "touchpad micro-tick must scale gently, got {z_tp}");
+    assert!((normalize_wheel_pixels_to_notches(100.0) - 1.0).abs() < 0.001);
+
+    // Zooming OUT across fit_zoom from above magnetically snaps cleanly to Fit-to-Window
+    let (z_fit, snapped) = compute_wheel_zoom_target(0.36, 0.30, -1.0, 0.10, MAX_ZOOM_FACTOR);
+    assert!(snapped);
+    assert!((z_fit - 0.30).abs() < 0.001);
+
+    // Continuing to zoom OUT from exact fit smoothly goes below fit without getting stuck
+    let (z_below, snapped_below) = compute_wheel_zoom_target(0.30, 0.30, -1.0, 0.10, MAX_ZOOM_FACTOR);
+    assert!(!snapped_below);
+    assert!((z_below - 0.24).abs() < 0.005);
+
+    // 1:1 pan drag tracks exact pointer delta and re-anchors immediately upon hitting edge
+    let (pan, origin, start) =
+        compute_clamped_pan_drag((600.0, 300.0), (100.0, 300.0), (0.0, 0.0), (1600.0, 1000.0), (1000.0, 800.0));
+    // max_x = (1600-1000)/2 = 300 -> clamped at +300 and origin re-anchored to pointer x=600
+    assert!((pan.0 - 300.0).abs() < 0.01);
+    assert!((origin.0 - 600.0).abs() < 0.01);
+    assert!((start.0 - 300.0).abs() < 0.01);
+    // Reversing mouse left by 20px immediately moves pan to 280px (zero dead-zone!)
+    let (pan_rev, _, _) =
+        compute_clamped_pan_drag((580.0, 300.0), origin, start, (1600.0, 1000.0), (1000.0, 800.0));
+    assert!((pan_rev.0 - 280.0).abs() < 0.01);
 }

@@ -741,21 +741,6 @@ impl LumaViewApp {
         animating |= self.rotate_pulse.step(dt, SpringConfig::transform());
         animating |= self.filmstrip_scroll_x.step(dt, SpringConfig::gentle());
 
-        // Frame-rate independent inertial pan glide after mouse release with soft bounds clamping
-        if !self.canvas_dragging
-            && (self.pan_velocity.0.abs() > 0.5 || self.pan_velocity.1.abs() > 0.5)
-        {
-            let nx = self.pan_x.target() + self.pan_velocity.0 * dt;
-            let ny = self.pan_y.target() + self.pan_velocity.1 * dt;
-            self.pan_x.set_target(nx);
-            self.pan_y.set_target(ny);
-            self.clamp_current_pan();
-            let decay = 0.86_f32.powf(dt * 60.0);
-            self.pan_velocity.0 *= decay;
-            self.pan_velocity.1 *= decay;
-            animating = true;
-        }
-
         if self.page_fade < 1.0 {
             self.page_fade = (self.page_fade + dt * 9.5).min(1.0);
             animating = true;
@@ -905,11 +890,11 @@ impl LumaViewApp {
             }
             "1" if !ctrl => self.zoom_to_actual(cx),
             "=" | "+" => {
-                let z = self.effective_zoom() * 1.25;
+                let z = self.target_zoom() * 1.25;
                 self.set_zoom_target(z, cx);
             }
             "-" => {
-                let z = self.effective_zoom() / 1.25;
+                let z = self.target_zoom() / 1.25;
                 self.set_zoom_target(z, cx);
             }
             "space" | "t" => self.cycle_active_layer(cx),
@@ -1199,6 +1184,13 @@ impl Render for LumaViewApp {
                     let (left, width) = *this.slider_track_bounds.lock();
                     let target = slider_x_to_zoom(x, left, width);
                     this.set_zoom_target(target, cx);
+                    return;
+                }
+
+                // Global zoomed-pan tracking across the whole window so dragging never
+                // stalls if the cursor brushes over the titlebar or filmstrip.
+                if this.canvas_dragging && this.can_pan_current_photo() && !ev.modifiers.alt {
+                    this.apply_pan_drag((x, y), cx);
                     return;
                 }
 

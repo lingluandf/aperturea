@@ -32,9 +32,9 @@ impl SpringConfig {
         Self::new(280.0, 28.0, 1.0)
     }
 
-    /// Critically damped zoom/pan & filmstrip centering (zero overshoot).
+    /// Snappy critically-damped zoom/pan response (~80ms, zeta = 1.0, zero overshoot).
     pub const fn zoom() -> Self {
-        Self::new(340.0, 36.8, 1.0)
+        Self::new(620.0, 49.8, 1.0)
     }
 
     /// Playful subtle tactile flip/rotate response (~160ms).
@@ -229,11 +229,12 @@ impl AdaptiveFlipTimer {
             }
         }
         self.recent.push_back(now);
-        match self.recent.len() {
-            0..=2 => Duration::from_millis(110),
-            3..=4 => Duration::from_millis(65),
-            5..=6 => Duration::from_millis(30),
-            _ => Duration::from_millis(0),
+        // Only apply a subtle transition on isolated slow flips (>= 450ms apart).
+        // Any continuous or rapid flipping immediately drops to 0ms to eliminate twitching.
+        if self.recent.len() <= 1 {
+            Duration::from_millis(110)
+        } else {
+            Duration::from_millis(0)
         }
     }
 }

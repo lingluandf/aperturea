@@ -14,7 +14,9 @@ use lumaview_platform_win::display::open_ms_store_hevc_page;
 use crate::app::{ActiveMenu, LumaViewApp, RenderedPhoto, decode_source_badge};
 use crate::components::button::{pill_button, primary_button, svg_icon};
 use crate::icons;
-use crate::interaction::exceeds_drag_threshold;
+use crate::interaction::{
+    exceeds_drag_threshold, normalize_wheel_lines_to_notches, normalize_wheel_pixels_to_notches,
+};
 use crate::theme::{ThemePalette, with_alpha};
 
 const TITLEBAR_HEIGHT: f32 = 48.0;
@@ -69,6 +71,7 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tiles = self.render_zoom_tiles(cx);
+        let can_pan = self.can_pan_current_photo();
         let mut root = div()
             .id("main-canvas")
             .flex_1()
@@ -79,18 +82,27 @@ impl LumaViewApp {
             .flex()
             .items_center()
             .justify_center()
-            // Scroll wheel zooms smoothly anchored to mouse cursor with interruptible spring physics
+            .when(can_pan && self.canvas_dragging, |el| el.cursor_grabbing())
+            .when(can_pan && !self.canvas_dragging, |el| el.cursor_grab())
+            // Reference-grade cursor-anchored wheel & Precision Touchpad zoom
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
-                let dy = match ev.delta {
-                    ScrollDelta::Lines(p) => p.y,
-                    ScrollDelta::Pixels(p) => f32::from(p.y) / 48.0,
+                let (notches, immediate) = match ev.delta {
+                    ScrollDelta::Lines(p) => {
+                        let n = normalize_wheel_lines_to_notches(p.y);
+                        // Small fractional WM_MOUSEWHEEL deltas come from Windows Precision Touchpads:
+                        // track immediately with 0ms lag; full discrete mouse clicks get crisp 80ms glide.
+                        (n, n.abs() < 0.35)
+                    }
+                    ScrollDelta::Pixels(p) => {
+                        let n = normalize_wheel_pixels_to_notches(f32::from(p.y));
+                        (n, true)
+                    }
                 };
-                if dy.abs() > 0.001 {
-                    let cur = this.effective_zoom();
-                    let factor = if dy > 0.0 { 1.15 } else { 1.0 / 1.15 };
-                    this.set_zoom_at_cursor(
-                        cur * factor,
+                if notches.abs() > 0.0005 {
+                    this.handle_wheel_zoom(
+                        notches,
                         (f32::from(ev.position.x), f32::from(ev.position.y)),
+                        immediate,
                         cx,
                     );
                 }
@@ -101,33 +113,44 @@ impl LumaViewApp {
                     if this.menu_presence.is_open() {
                         this.close_menus(cx);
                     }
+                    let x = f32::from(ev.position.x);
+                    let y = f32::from(ev.position.y);
                     if ev.click_count == 2 {
                         if this.zoom_fit_mode {
-                            this.zoom_to_actual(cx);
+                            this.zoom_to_actual_at_cursor((x, y), cx);
                         } else {
                             this.zoom_to_fit(cx);
                         }
                         return;
                     }
-                    // When zoomed (in single or 2-Up mode), dragging anywhere on the canvas pans smoothly.
+                    // When zoomed (in single or 2-Up mode), dragging anywhere on the canvas pans 1:1.
                     // When fitted/unzoomed, only a drag starting inside the displayed single photo
                     // initiates native Windows OLE Copy Drag-Out so empty canvas margin stays idle.
-                    let x = f32::from(ev.position.x);
-                    let y = f32::from(ev.position.y);
-                    this.canvas_dragging =
-                        !this.is_unzoomed() || this.pointer_over_single_photo(x, y);
+                    let can_pan = this.can_pan_current_photo();
+                    this.canvas_dragging = can_pan || this.pointer_over_single_photo(x, y);
                     this.drag_out_dispatched = false;
                     this.drag_origin = this.canvas_dragging.then_some((x, y));
+                    // Lock pan spring to current visual position when grabbing so there is zero jump.
+                    if can_pan {
+                        let px_now = this.pan_x.value();
+                        let py_now = this.pan_y.value();
+                        this.pan_x.snap_to(px_now);
+                        this.pan_y.snap_to(py_now);
+                    }
                     this.drag_pan_start = (this.pan_x.value(), this.pan_y.value());
                     this.pan_velocity = (0.0, 0.0);
                     this.last_pan_move_at = std::time::Instant::now();
+                    cx.notify();
                 }),
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(|this, _ev, _window, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
                     if this.zoom_fit_mode {
-                        this.zoom_to_actual(cx);
+                        this.zoom_to_actual_at_cursor(
+                            (f32::from(ev.position.x), f32::from(ev.position.y)),
+                            cx,
+                        );
                     } else {
                         this.zoom_to_fit(cx);
                     }
@@ -166,25 +189,9 @@ impl LumaViewApp {
                         return;
                     }
 
-                    // Zoomed canvas -> smooth 1:1 pan with time-normalized inertial velocity & bounds clamping.
-                    if !this.is_unzoomed() {
-                        let dx = x - ox;
-                        let dy = y - oy;
-                        let new_x = this.drag_pan_start.0 + dx;
-                        let new_y = this.drag_pan_start.1 + dy;
-                        let now = std::time::Instant::now();
-                        let move_dt = now
-                            .saturating_duration_since(this.last_pan_move_at)
-                            .as_secs_f32()
-                            .clamp(0.004, 0.1);
-                        this.last_pan_move_at = now;
-                        let vx = ((new_x - this.pan_x.value()) / move_dt).clamp(-2400.0, 2400.0);
-                        let vy = ((new_y - this.pan_y.value()) / move_dt).clamp(-2400.0, 2400.0);
-                        this.pan_velocity = (vx * 0.35, vy * 0.35);
-                        this.pan_x.snap_to(new_x);
-                        this.pan_y.snap_to(new_y);
-                        this.clamp_current_pan();
-                        cx.notify();
+                    // Zoomed canvas -> strict 1:1 cursor-locked direct grab (also handled globally on root).
+                    if this.can_pan_current_photo() {
+                        this.apply_pan_drag((x, y), cx);
                     }
 
                 }
@@ -420,20 +427,19 @@ impl LumaViewApp {
             }
         };
 
+        let photo_left = (self.canvas_size.0 - disp_w) * 0.5 + ox;
+        let photo_top = (self.canvas_size.1 - disp_h) * 0.5 + oy;
+
         div()
             .size_full()
             .relative()
-            .flex()
-            .items_center()
-            .justify_center()
             .overflow_hidden()
             // Active crisp GPU photo frame + optional Focus Peaking / Clipping overlay
             .child(
                 div()
-                    .relative()
-                    .flex_shrink_0()
-                    .ml(px(ox * 2.0))
-                    .mt(px(oy * 2.0))
+                    .absolute()
+                    .left(px(photo_left))
+                    .top(px(photo_top))
                     .w(px(disp_w))
                     .h(px(disp_h))
                     .opacity(self.page_fade)
@@ -529,12 +535,14 @@ impl LumaViewApp {
                     };
                     let dw = (iw * z).max(8.0);
                     let dh = (ih * z).max(8.0);
+                    let pane_box_w = ((self.canvas_size.0 - 16.0) * 0.5).max(120.0);
+                    let pane_left = (pane_box_w - dw) * 0.5 + shared_ox;
+                    let pane_top = 44.0 + (pane_h - dh) * 0.5 + shared_oy;
                     el.child(
                         div()
-                            .relative()
-                            .flex_shrink_0()
-                            .ml(px(shared_ox * 2.0))
-                            .mt(px(shared_oy * 2.0))
+                            .absolute()
+                            .left(px(pane_left))
+                            .top(px(pane_top))
                             .w(px(dw))
                             .h(px(dh))
                             .child(
