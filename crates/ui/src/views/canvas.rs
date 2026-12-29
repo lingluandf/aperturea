@@ -2,7 +2,6 @@
 //! 2-Up Pin-Left/Browse-Right synchronized compare, Focus Peaking/Clipping overlays, and drag-out copy.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -18,7 +17,52 @@ use crate::icons;
 use crate::interaction::exceeds_drag_threshold;
 use crate::theme::{ThemePalette, with_alpha};
 
+const TITLEBAR_HEIGHT: f32 = 48.0;
+
+fn loading_preview_fit_size(
+    tex_w: f32,
+    tex_h: f32,
+    avail_w: f32,
+    avail_h: f32,
+) -> (f32, f32) {
+    let tw = tex_w.max(1.0);
+    let th = tex_h.max(1.0);
+    let mut scale = (avail_w / tw).min(avail_h / th);
+    if tw < 250.0 && th < 250.0 {
+        scale = scale.min(1.0);
+    }
+    ((tw * scale).max(8.0), (th * scale).max(8.0))
+}
+
+fn point_in_single_photo_window_rect(
+    point: (f32, f32),
+    canvas_size: (f32, f32),
+    photo_size: (f32, f32),
+    pan: (f32, f32),
+) -> bool {
+    let left = (canvas_size.0 - photo_size.0) * 0.5 + pan.0;
+    let top = TITLEBAR_HEIGHT + (canvas_size.1 - photo_size.1) * 0.5 + pan.1;
+    point.0 >= left
+        && point.0 <= left + photo_size.0
+        && point.1 >= top
+        && point.1 <= top + photo_size.1
+}
+
 impl LumaViewApp {
+    /// Returns true only when a left-drag begins inside the currently rendered single photo
+    /// in window coordinates (accounting for the 48px custom titlebar above the canvas).
+    /// Empty canvas background stays idle and does not start an outbound file drag.
+    fn pointer_over_single_photo(&self, x: f32, y: f32) -> bool {
+        if self.state.compare.is_some() {
+            return false;
+        }
+        let Some(photo) = self.current_photo.as_ref() else {
+            return false;
+        };
+        let (photo_size, pan) = self.single_photo_layout(photo);
+        point_in_single_photo_window_rect((x, y), self.canvas_size, photo_size, pan)
+    }
+
     pub(crate) fn render_canvas(
         &mut self,
         palette: &ThemePalette,
@@ -65,9 +109,15 @@ impl LumaViewApp {
                         }
                         return;
                     }
-                    this.canvas_dragging = true;
+                    // When zoomed (in single or 2-Up mode), dragging anywhere on the canvas pans smoothly.
+                    // When fitted/unzoomed, only a drag starting inside the displayed single photo
+                    // initiates native Windows OLE Copy Drag-Out so empty canvas margin stays idle.
+                    let x = f32::from(ev.position.x);
+                    let y = f32::from(ev.position.y);
+                    this.canvas_dragging =
+                        !this.is_unzoomed() || this.pointer_over_single_photo(x, y);
                     this.drag_out_dispatched = false;
-                    this.drag_origin = Some((f32::from(ev.position.x), f32::from(ev.position.y)));
+                    this.drag_origin = this.canvas_dragging.then_some((x, y));
                     this.drag_pan_start = (this.pan_x.value(), this.pan_y.value());
                     this.pan_velocity = (0.0, 0.0);
                     this.last_pan_move_at = std::time::Instant::now();
@@ -98,12 +148,13 @@ impl LumaViewApp {
                 if this.canvas_dragging
                     && let Some((ox, oy)) = this.drag_origin
                 {
-                    let dx = x - ox;
-                    let dy = y - oy;
-                    let force_drag_out = ev.modifiers.alt;
-
-                    // Unzoomed canvas OR Alt+Drag triggers native Windows OLE Copy Drag-Out (>=8px)
-                    if (this.is_unzoomed() || force_drag_out)
+                    // A fitted single photo (or Alt+drag inside the photo) enters native Windows
+                    // OLE Copy Drag-Out after the 8px movement threshold. Zoomed single/2-Up
+                    // photos retain smooth left-drag panning without Alt.
+                    let allow_drag_out = this.state.compare.is_none()
+                        && (this.is_unzoomed()
+                            || (ev.modifiers.alt && this.pointer_over_single_photo(ox, oy)));
+                    if allow_drag_out
                         && !this.drag_out_dispatched
                         && exceeds_drag_threshold((ox, oy), (x, y))
                     {
@@ -115,8 +166,10 @@ impl LumaViewApp {
                         return;
                     }
 
-                    // Zoomed canvas -> smooth 1:1 pan with time-normalized inertial velocity & bounds clamping
+                    // Zoomed canvas -> smooth 1:1 pan with time-normalized inertial velocity & bounds clamping.
                     if !this.is_unzoomed() {
+                        let dx = x - ox;
+                        let dy = y - oy;
                         let new_x = this.drag_pan_start.0 + dx;
                         let new_y = this.drag_pan_start.1 + dy;
                         let now = std::time::Instant::now();
@@ -133,6 +186,7 @@ impl LumaViewApp {
                         this.clamp_current_pan();
                         cx.notify();
                     }
+
                 }
             }))
             .on_mouse_up(
@@ -188,23 +242,10 @@ impl LumaViewApp {
             root = root.child(self.render_compare_2up(cmp.focused, palette, cx));
         } else if let Some(photo) = &self.current_photo {
             root = root.child(self.render_single_photo(photo, palette, tiles));
-        } else if self
-            .pending_nav_since
-            .is_some_and(|t| t.elapsed() > Duration::from_millis(35))
-        {
-            // Only show a clean subtle loading pill after the 35ms anti-mosaic grace window!
-            root = root.child(
-                div()
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .text_size(px(12.5))
-                    .text_color(palette.text_secondary)
-                    .child("正在极速解码高清图像..."),
-            );
+        } else if self.loading_preview.is_some() || self.loading_visible {
+            let cw = (self.canvas_size.0 - 24.0).max(100.0);
+            let ch = (self.canvas_size.1 - 16.0).max(100.0);
+            root = root.child(self.render_loading_preview(palette, cw, ch));
         }
 
         // Floating edge Prev/Next animated pills
@@ -269,6 +310,56 @@ impl LumaViewApp {
         root
     }
 
+    fn render_loading_preview(
+        &self,
+        palette: &ThemePalette,
+        avail_w: f32,
+        avail_h: f32,
+    ) -> impl IntoElement {
+        let preview = self.loading_preview.clone();
+        let label = if preview.is_some() {
+            "预览 · 正在加载高清图"
+        } else {
+            "正在加载图片…"
+        };
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .when_some(preview, |el, texture| {
+                let sz = texture.size(0);
+                let (draw_w, draw_h) = loading_preview_fit_size(
+                    sz.width.0 as f32,
+                    sz.height.0 as f32,
+                    avail_w,
+                    avail_h,
+                );
+                el.child(
+                    img(texture)
+                        .w(px(draw_w))
+                        .h(px(draw_h))
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Fill),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(12.0))
+                    .right(px(14.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(palette.badge_bg)
+                    .text_size(px(12.0))
+                    .text_color(palette.badge_text)
+                    .child(label),
+            )
+    }
+
     fn render_single_photo(
         &self,
         photo: &RenderedPhoto,
@@ -299,24 +390,6 @@ impl LumaViewApp {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            // Previous frame smooth crossfade underneath during single-press flips
-            .when_some(self.prev_photo_fade.clone(), |el, (prev_img, alpha)| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .opacity(alpha)
-                        .child(
-                            img(prev_img)
-                                .max_w_full()
-                                .max_h_full()
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                )
-            })
             // Active crisp GPU photo frame + optional Focus Peaking / Clipping overlay
             .child(
                 div()
@@ -402,6 +475,12 @@ impl LumaViewApp {
                 } else {
                     palette.border_subtle
                 })
+                .when(
+                    badge_right_aligned
+                        && photo.is_none()
+                        && (self.loading_preview.is_some() || self.loading_visible),
+                    |el| el.child(self.render_loading_preview(palette, pane_w, pane_h)),
+                )
                 .when_some(photo, |el, p| {
                     let iw = p.display_frame.width.max(1) as f32;
                     let ih = p.display_frame.height.max(1) as f32;
@@ -612,4 +691,41 @@ impl LumaViewApp {
 
 fn rgba_white_subtle() -> gpui::Rgba {
     gpui::rgba(0xFFFFFF2A)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TITLEBAR_HEIGHT, loading_preview_fit_size, point_in_single_photo_window_rect};
+
+    #[test]
+    fn single_photo_hit_rect_accounts_for_titlebar_offset() {
+        // Canvas is 1280x640 starting at y = 48 (48..688); centered 600x600 photo sits at
+        // x in [340, 940], y in [48 + 20, 48 + 620] = [68, 668].
+        let canvas = (1280.0, 640.0);
+        let photo = (600.0, 600.0);
+        let pan = (0.0, 0.0);
+
+        // Inside titlebar above photo -> must NOT hit
+        assert!(!point_in_single_photo_window_rect((640.0, TITLEBAR_HEIGHT - 4.0), canvas, photo, pan));
+        // Inside empty top margin of canvas (y = 56) -> must NOT hit
+        assert!(!point_in_single_photo_window_rect((640.0, 56.0), canvas, photo, pan));
+        // Inside bottom 48px of photo (y = 655, which failed before the +48px fix) -> MUST hit
+        assert!(point_in_single_photo_window_rect((640.0, 655.0), canvas, photo, pan));
+        // Inside empty left/right dark margins -> must NOT hit
+        assert!(!point_in_single_photo_window_rect((200.0, 360.0), canvas, photo, pan));
+        assert!(!point_in_single_photo_window_rect((1080.0, 360.0), canvas, photo, pan));
+    }
+
+    #[test]
+    fn loading_preview_fits_portrait_and_landscape_and_caps_tiny_icons() {
+        // Portrait 170x256 thumbnail inside 1200x600 canvas -> fills height 600 with exact ratio
+        let (pw, ph) = loading_preview_fit_size(170.0, 256.0, 1200.0, 600.0);
+        assert!((ph - 600.0).abs() < 0.5);
+        assert!((pw - 398.4375).abs() < 0.5);
+
+        // Tiny 64x64 icon stays at 1:1 instead of blowing up to 600x600
+        let (iw, ih) = loading_preview_fit_size(64.0, 64.0, 1200.0, 600.0);
+        assert!((iw - 64.0).abs() < 0.5);
+        assert!((ih - 64.0).abs() < 0.5);
+    }
 }

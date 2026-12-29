@@ -120,22 +120,12 @@ impl LumaViewApp {
             }
         };
 
-        // Run OLE DoDragDrop on a dedicated fresh STA thread so its modal Win32 message loop
-        // never re-enters GPUI's WndProc while an Entity RefCell borrow is active.
-        let job = cx.background_spawn(async move {
-            match std::thread::Builder::new()
-                .name("lumaview-ole-drag".into())
-                .spawn(move || start_copy_drag(paths))
-            {
-                Ok(handle) => match handle.join() {
-                    Ok(res) => res.map_err(|e| e.to_string()),
-                    Err(_) => Err("拖拽线程异常终止".into()),
-                },
-                Err(e) => Err(e.to_string()),
-            }
-        });
+        // Defer the native drag until this GPUI mouse callback has returned, then run
+        // DoDragDrop on the same UI/input thread that received WM_LBUTTONDOWN.  Moving
+        // it to a worker thread makes QueryContinueDrag observe MK_LBUTTON=0 and causes
+        // Windows to finish the drag immediately, which also removes the copy cursor.
         cx.spawn(async move |this, cx| {
-            let result = job.await;
+            let result = start_copy_drag(paths).map_err(|e| e.to_string());
             let _ = this.update(cx, |app, cx| match result {
                 Ok(DragOutcome::Copied) => {
                     app.show_toast(

@@ -14,6 +14,99 @@ pub(super) struct Texture {
     pub image: Arc<RenderImage>,
 }
 impl LumaViewApp {
+    pub(super) fn reset_loading_preview(&mut self) {
+        self.retired_images.retire_opt(self.loading_preview.take());
+        self.loading_visible = false;
+    }
+
+    /// Synchronously consume an L2 cache hit on Frame 0; if the HD frame is still decoding,
+    /// immediately attach THIS photo's thumbnail (layer -> paired primary -> filmstrip GPU atlas)
+    /// so the user NEVER sees a black frame or the previous photo.
+    pub(super) fn sync_active_frame_or_preview(&mut self, cx: &mut Context<Self>) {
+        self.drain_cache_events(cx);
+        if self.current_photo.is_none() && self.pending_nav_since.is_some() {
+            let _ = self.try_attach_loading_preview();
+        }
+    }
+
+    fn try_attach_loading_preview(&mut self) -> bool {
+        if self.loading_preview.is_some() {
+            return false;
+        }
+        let Some(entry) = self.state.current_entry() else {
+            return false;
+        };
+        let layer_path = entry.path_for_layer(self.state.active_layer).to_path_buf();
+        let primary_path = entry.primary_path().to_path_buf();
+        let tr = self.state.transform;
+
+        let thumb_frame = self.cache.get_thumbnail(&layer_path).or_else(|| {
+            if primary_path != layer_path {
+                self.cache.get_thumbnail(&primary_path)
+            } else {
+                None
+            }
+        });
+
+        let texture = if let Some(frame) = thumb_frame {
+            if self.smoke_exit_ms.is_some()
+                && let Some(start) = self.pending_nav_since
+            {
+                eprintln!(
+                    "LUMAVIEW_PREVIEW_READY elapsed_ms={} width={} height={}",
+                    start.elapsed().as_millis(),
+                    frame.width,
+                    frame.height
+                );
+            }
+            Some(if tr.is_identity() {
+                frame_to_render_image(&frame)
+            } else {
+                frame_to_render_image(&apply_transform_bgra(&frame, tr))
+            })
+        } else if tr.is_identity() {
+            // Instant zero-copy fallback to the filmstrip GPU texture already uploaded for this shot.
+            self.thumb_images
+                .get(&layer_path)
+                .or_else(|| self.thumb_images.get(&primary_path))
+                .cloned()
+        } else {
+            None
+        };
+
+        if let Some(tex) = texture {
+            self.loading_preview = Some(tex);
+            self.loading_visible = true;
+            return true;
+        }
+        false
+    }
+
+    // Called after draining the cache queue. Immediately attaches THIS photo's thumbnail as soon
+    // as it becomes available (0ms delay — never shows a black screen or the previous photo).
+    pub(super) fn update_loading_preview(&mut self, changed: bool) -> bool {
+        let Some(start) = self.pending_nav_since else {
+            return false;
+        };
+        if self.current_photo.is_some() {
+            return false;
+        }
+        let mut updated = false;
+        if self.loading_preview.is_none() && (changed || !self.loading_visible) {
+            updated |= self.try_attach_loading_preview();
+        }
+        if !self.loading_visible
+            && should_show_loading_badge(
+                start.elapsed().as_millis(),
+                self.loading_preview.is_some(),
+            )
+        {
+            self.loading_visible = true;
+            updated = true;
+        }
+        updated
+    }
+
     fn make_photo(
         &mut self,
         index: usize,
@@ -181,6 +274,20 @@ impl LumaViewApp {
                     self.refresh_overlay(!is_current, cx);
                     dirty = true;
                     if is_current {
+                        if self.smoke_exit_ms.is_some()
+                            && let Some(start) = self.pending_nav_since
+                        {
+                            eprintln!(
+                                "LUMAVIEW_DISPLAY_READY elapsed_ms={}",
+                                start.elapsed().as_millis()
+                            );
+                        }
+                        // Seamless in-place swap from thumbnail preview to HD frame (no dark fade dip).
+                        if self.loading_preview.is_some() {
+                            self.page_fade = 1.0;
+                            self.page_slide_spring.snap_to(0.0);
+                        }
+                        self.reset_loading_preview();
                         self.pending_nav_since = None;
                         self.last_decode_error = None;
                         if self.zoom_fit_mode {
@@ -198,6 +305,7 @@ impl LumaViewApp {
                 }
                 CacheEvent::ThumbnailInvalidated { path } => {
                     if self.state.current_path() == Some(path.as_path()) {
+                        self.reset_loading_preview();
                         self.current_metadata = None;
                     }
                     if self.compare_left_path() == Some(path.as_path()) {
@@ -210,6 +318,14 @@ impl LumaViewApp {
                 CacheEvent::ThumbnailReady { path, .. } => {
                     let evicted = self.thumb_images.remove(&path);
                     self.retired_images.retire_opt(evicted);
+                    if self.current_photo.is_none()
+                        && self
+                            .state
+                            .current_entry()
+                            .is_some_and(|e| e.matches_path(&path))
+                    {
+                        self.try_attach_loading_preview();
+                    }
                     dirty = true;
                 }
                 CacheEvent::MetadataReady { path, analysis } => {
@@ -241,6 +357,7 @@ impl LumaViewApp {
                             }
                             continue;
                         }
+                        self.reset_loading_preview();
                         self.pending_nav_since = None;
                         self.last_decode_error = Some((error, missing_hevc_codec));
                         dirty = true;
@@ -250,5 +367,22 @@ impl LumaViewApp {
         }
 
         dirty
+    }
+}
+
+fn should_show_loading_badge(elapsed_ms: u128, preview_ready: bool) -> bool {
+    preview_ready || elapsed_ms >= 80
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_show_loading_badge;
+    #[test]
+    fn thumbnail_preview_renders_immediately_at_zero_ms_without_delay() {
+        // When THIS photo's thumbnail is ready, render it immediately at 0ms (zero black screen).
+        assert!(should_show_loading_badge(0, true));
+        // When even the thumbnail is still decoding, avoid flashing text during <80ms fast decodes.
+        assert!(!should_show_loading_badge(35, false));
+        assert!(should_show_loading_badge(80, false));
     }
 }

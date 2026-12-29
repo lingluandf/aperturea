@@ -99,7 +99,8 @@ pub struct CacheEngine {
     rx: Mutex<mpsc::Receiver<CacheEvent>>,
     active_pool: rayon::ThreadPool,
     prefetch_pool: rayon::ThreadPool,
-    thumb_pool: rayon::ThreadPool,
+    thumb_pool: Arc<rayon::ThreadPool>,
+    preview_pool: rayon::ThreadPool,
     prefetch_ahead: usize,
     prefetch_behind: usize,
 }
@@ -131,13 +132,38 @@ impl CacheEngine {
             .thread_name(|i| format!("lumaview-prefetch-{i}"))
             .build()
             .map_err(|e| e.to_string())?;
-        let thumb_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(thumb_threads)
-            .thread_name(|i| format!("lumaview-thumb-{i}"))
+        let thumb_pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(thumb_threads)
+                .thread_name(|i| format!("lumaview-thumb-{i}"))
+                .build()
+                .map_err(|e| e.to_string())?,
+        );
+
+        // Two fast preview threads ensure a cold active photo's thumbnail never stalls
+        // behind the filmstrip, EXIF extraction, or L3 disk commits.
+        let preview_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("lumaview-preview-{i}"))
             .build()
             .map_err(|e| e.to_string())?;
-
+        if let Some(cache) = &disk {
+            let weak = Arc::downgrade(cache);
+            std::thread::Builder::new()
+                .name("lumaview-expiry".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        let Some(cache) = weak.upgrade() else { break };
+                        if let Err(err) = cache.prune_expired() {
+                            log::warn!("L3 cleanup failed: {err}");
+                        }
+                    }
+                })
+                .map_err(|err| err.to_string())?;
+        }
         Ok(Self {
+            preview_pool,
             display: Arc::new(Mutex::new(DisplayState::new(ram_budget_bytes))),
             thumbnails: Arc::new(Mutex::new(ThumbnailState::default())),
             disk,
@@ -225,6 +251,7 @@ impl CacheEngine {
         if !self.display.lock().advance(generation) {
             return;
         }
+        self.thumbnails.lock().advance(generation);
         let active = &entries[index];
         let true_raw = true_raw && active.has_raw();
         let active_layer = if true_raw {
@@ -293,6 +320,7 @@ impl CacheEngine {
         if !self.display.lock().advance(generation) {
             return;
         }
+        self.thumbnails.lock().advance(generation);
         let tier = ResolutionTier::from_edge(max_edge);
         if tier != ResolutionTier::FullRes {
             self.schedule_metadata_and_thumb(path.clone(), size_bytes, mtime_secs, true);

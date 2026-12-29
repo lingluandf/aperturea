@@ -26,19 +26,35 @@ pub fn decode_display_frame(
     monitor_icc: Option<&[u8]>,
     mode: DecodeMode,
 ) -> Result<DecodedFrame, CodecError> {
+    decode_frame(path, max_edge, monitor_icc, mode, false)
+}
+
+fn decode_frame(
+    path: &Path,
+    max_edge: u32,
+    monitor_icc: Option<&[u8]>,
+    mode: DecodeMode,
+    thumbnail: bool,
+) -> Result<DecodedFrame, CodecError> {
     let info =
         classify_path(path).ok_or_else(|| CodecError::DecodeFailed("不支持的文件格式".into()))?;
 
     match info.kind {
-        FormatKind::CameraRaw => decode_raw_with_mode(path, max_edge, monitor_icc, mode),
+        FormatKind::CameraRaw => decode_raw_with_mode(path, max_edge, monitor_icc, mode, thumbnail),
         FormatKind::ModernHeif => resize_bgra_frame(decode_heif_wic(path)?, max_edge),
         FormatKind::ModernVector => resize_bgra_frame(decode_svg(path, max_edge)?, max_edge),
         FormatKind::StandardRaster => {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if is_jpeg_extension(ext) {
                 let bytes = fs::read(path)?;
-                let frame =
-                    decode_jpeg_bytes_bgra(&bytes, max_edge, monitor_icc, DecodeSource::Raster)?;
+                let frame = decode_jpeg(
+                    &bytes,
+                    max_edge,
+                    monitor_icc,
+                    DecodeSource::Raster,
+                    parse_jpeg_dimensions(&bytes),
+                    thumbnail,
+                )?;
                 Ok(apply_orientation_to_frame(
                     frame,
                     read_jpeg_exif_orientation(&bytes),
@@ -53,7 +69,7 @@ pub fn decode_display_frame(
 }
 
 pub fn decode_thumbnail(path: &Path, max_edge: u32) -> Result<DecodedFrame, CodecError> {
-    decode_display_frame(path, max_edge, None, DecodeMode::FastPreview)
+    decode_frame(path, max_edge, None, DecodeMode::FastPreview, true)
 }
 
 fn decode_raw_with_mode(
@@ -61,6 +77,7 @@ fn decode_raw_with_mode(
     max_edge: u32,
     monitor_icc: Option<&[u8]>,
     mode: DecodeMode,
+    thumbnail: bool,
 ) -> Result<DecodedFrame, CodecError> {
     let limit = (max_edge > 0).then_some(max_edge);
     let (extracted, source) = match mode {
@@ -87,6 +104,7 @@ fn decode_raw_with_mode(
         monitor_icc,
         source,
         Some(extracted.jpeg_dims),
+        thumbnail,
     )?;
     Ok(apply_orientation_to_frame(frame, orientation))
 }
@@ -104,6 +122,7 @@ pub fn decode_jpeg_bytes_bgra(
         monitor_icc,
         source,
         parse_jpeg_dimensions(bytes),
+        false,
     )
 }
 
@@ -113,12 +132,13 @@ fn decode_jpeg(
     monitor_icc: Option<&[u8]>,
     source: DecodeSource,
     orig_dims: Option<(u32, u32)>,
+    thumbnail: bool,
 ) -> Result<DecodedFrame, CodecError> {
-    // Reduced-IDCT path for ultra-high-res (>50MP) JPEGs when decoding a display proxy:
-    // avoids allocating a 200-400MB full-resolution buffer before downscaling.
+    // Maintain the display threshold and allow reduced IDCT for filmstrip thumbnails.
     let use_reduced_idct = max_edge > 0
         && orig_dims.is_some_and(|(ow, oh)| {
-            (ow as u64) * (oh as u64) > 50_000_000 && ow.max(oh) >= max_edge.saturating_mul(2)
+            (thumbnail || (ow as u64) * (oh as u64) > 50_000_000)
+                && ow.max(oh) >= max_edge.saturating_mul(2)
         });
 
     let (pixels, w, h, icc_opt) = if use_reduced_idct {

@@ -192,6 +192,28 @@ fn exif_transforms_preserve_pixel_order_and_oriented_original_dimensions() {
 }
 
 #[test]
+fn jpeg_thumbnail_preserves_exif_and_original_size_at_reduced_scales() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("portrait.JPG");
+    let jpg = inject_jpeg_exif_orientation(&make_jpeg_bytes(800, 480, [25, 75, 125]), 6);
+    std::fs::write(&path, jpg).unwrap();
+    for (edge, expected) in [
+        (80, (48, 80)),
+        (200, (120, 200)),
+        (400, (240, 400)),
+        (0, (480, 800)),
+    ] {
+        let frame = decode_thumbnail(&path, edge).unwrap();
+        assert_eq!((frame.width, frame.height), expected);
+        assert_eq!((frame.orig_width, frame.orig_height), (480, 800));
+        assert_eq!(frame.source, DecodeSource::Raster);
+        let pixel = &frame.bgra_pixels[..4];
+        assert!(pixel[0] > pixel[1] && pixel[1] > pixel[2]);
+        assert_eq!(pixel[3], 255);
+    }
+}
+
+#[test]
 fn raw_thumbnail_matches_display_with_inner_and_outer_orientation_tags() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("portrait.NEF");

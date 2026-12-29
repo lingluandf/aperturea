@@ -226,3 +226,67 @@ fn test_disk_cache_evicts_oldest_lru_not_newest_under_byte_cap() {
         "oldest untouched entry photo_001 must be evicted first"
     );
 }
+
+#[test]
+fn test_high_intensity_scrubbing_delivers_thumbnail_and_display_without_starvation() {
+    let tmp = tempfile::tempdir().unwrap();
+    for i in 0..48 {
+        let mut img = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(640, 480);
+        for px in img.pixels_mut() {
+            *px = Rgb([(i * 5) as u8, 100, (255 - i * 4) as u8]);
+        }
+        img.save_with_format(
+            tmp.path().join(format!("burst_{i:03}.jpg")),
+            ImageFormat::Jpeg,
+        )
+        .unwrap();
+    }
+    let entries = scan_directory(tmp.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    let engine = CacheEngine::new(
+        tmp.path().join("burst.redb"),
+        128 * 1024 * 1024,
+        32 * 1024 * 1024,
+    )
+    .unwrap();
+
+    // Simulate heavy scrubbing across 48 cold photos
+    let mut latest_gen = 0u64;
+    for i in 0..entries.len() {
+        latest_gen += 1;
+        engine.update_navigation(i, 1, &entries, latest_gen, 1920, false);
+    }
+
+    let last_idx = entries.len() - 1;
+    let last_path = entries[last_idx].primary_path().to_path_buf();
+    let start = Instant::now();
+    let mut got_thumb = engine.get_thumbnail(&last_path).is_some();
+    let mut got_display = false;
+    while start.elapsed() < Duration::from_secs(5) && !(got_thumb && got_display) {
+        for ev in engine.poll_ready_events() {
+            match ev {
+                lumaview_cache::CacheEvent::ThumbnailReady { path, .. } if path == last_path => {
+                    got_thumb = true;
+                }
+                lumaview_cache::CacheEvent::DisplayReady {
+                    index, generation, ..
+                } if index == last_idx && generation == latest_gen => {
+                    got_display = true;
+                }
+                _ => {}
+            }
+        }
+        if engine.get_thumbnail(&last_path).is_some() {
+            got_thumb = true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(
+        got_thumb,
+        "final active photo must deliver thumbnail rapidly even after heavy cold scrubbing"
+    );
+    assert!(
+        got_display,
+        "final active photo must deliver display frame after heavy cold scrubbing"
+    );
+}

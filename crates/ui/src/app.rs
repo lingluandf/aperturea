@@ -103,13 +103,14 @@ pub struct LumaViewApp {
     full_res_frame: Option<Arc<DecodedFrame>>,
     full_res_requested_for: Option<(u64, PathBuf)>,
     zoom_tiles: zoom::ZoomTiles,
-    pub prev_photo_fade: Option<(Arc<RenderImage>, f32)>,
     pub compare_left_photo: Option<RenderedPhoto>,
     compare_left_layer: ActiveLayer,
     pub current_metadata: Option<Arc<PhotoAnalysis>>,
     pub compare_left_metadata: Option<Arc<PhotoAnalysis>>,
     pub per_photo_transforms: HashMap<PathBuf, TransformState>,
     pub last_decode_error: Option<(String, bool)>,
+    pub(crate) loading_preview: Option<Arc<RenderImage>>,
+    pub(crate) loading_visible: bool,
     pub pending_nav_since: Option<Instant>,
     pub ipc_server: Option<SingleInstanceServer>,
 
@@ -254,13 +255,14 @@ impl LumaViewApp {
             full_res_frame: None,
             full_res_requested_for: None,
             zoom_tiles: zoom::ZoomTiles::default(),
-            prev_photo_fade: None,
             compare_left_photo: None,
             compare_left_layer: ActiveLayer::StandaloneRaster,
             current_metadata: None,
             compare_left_metadata: None,
             per_photo_transforms: HashMap::new(),
             last_decode_error: None,
+            loading_preview: None,
+            loading_visible: false,
             pending_nav_since: None,
             ipc_server,
             clipboard_tx,
@@ -648,6 +650,7 @@ impl LumaViewApp {
         }
 
         dirty |= self.drain_cache_events(cx);
+        dirty |= self.update_loading_preview(dirty);
         if dirty {
             cx.notify();
         }
@@ -712,19 +715,15 @@ impl LumaViewApp {
             self.page_fade = (self.page_fade + dt * 9.5).min(1.0);
             animating = true;
         }
-        let mut clear_prev = false;
-        if let Some((_, alpha)) = &mut self.prev_photo_fade {
-            *alpha -= dt * 10.0;
-            if *alpha <= 0.01 {
-                clear_prev = true;
-            } else {
+
+        // Drain cache events at full VSync cadence while a cold photo is actively decoding
+        // so THIS photo's thumbnail and HD frame appear on the very first VSync frame ready.
+        if self.pending_nav_since.is_some() {
+            let changed = self.drain_cache_events(cx);
+            let _ = self.update_loading_preview(changed);
+            if self.pending_nav_since.is_some() {
                 animating = true;
             }
-        }
-        if clear_prev
-            && let Some((old_prev, _)) = self.prev_photo_fade.take()
-        {
-            self.retired_images.retire(old_prev);
         }
 
         // Clear inactive menu enum once exit animation finishes

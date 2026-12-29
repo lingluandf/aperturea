@@ -125,16 +125,18 @@ impl DisplayState {
         result: Result<Arc<DecodedFrame>, CodecError>,
     ) -> Option<CacheEvent> {
         let job = self.jobs.remove(&key)?;
-        if job.generation != self.generation {
-            return None;
-        }
         if let Ok(frame) = &result {
             let max_full_res_cache = self.memory.stats().budget_bytes / 4;
+            // Still retain finished DisplayProxy frames in L2 RAM even if the user stepped
+            // past them during rapid scrubbing so stepping back is an instant 0ms hit.
             let should_cache =
                 key.tier != ResolutionTier::FullRes || frame.byte_len() <= max_full_res_cache;
             if should_cache {
                 self.memory.insert(key.clone(), Arc::clone(frame));
             }
+        }
+        if job.generation != self.generation {
+            return None;
         }
         let index = job.waiter?;
         Some(match result {

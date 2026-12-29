@@ -1,7 +1,6 @@
 //! Keep UI work after a selection change separate from ViewerState's index and layer rules.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::Context;
@@ -47,12 +46,20 @@ impl LumaViewApp {
             self.state.active_layer == ActiveLayer::RawTrueSensor,
         );
         self.request_missing_left();
+        // Immediately consume any synchronous L2 RAM hit or attach THIS photo's thumbnail
+        // on Frame 0 so rapid flipping never flashes a black frame or old photo.
+        self.sync_active_frame_or_preview(cx);
         cx.notify();
     }
 
     fn begin_display_request(&mut self) {
         self.release_detail();
         self.last_decode_error = None;
+        self.reset_loading_preview();
+        // Keep only the transition texture. The old file must no longer be
+        // available for copy/save while the selected image is decoding.
+        let old = self.current_photo.take();
+        self.retire_photo(old);
         self.pending_nav_since = Some(Instant::now());
         let entry = &self.state.entries[self.state.current_index];
         self.prewarm_standalone_raw_drag_export(entry);
@@ -69,13 +76,11 @@ impl LumaViewApp {
         self.clear_compare();
         let old = self.current_photo.take();
         self.retire_photo(old);
-        if let Some((prev, _)) = self.prev_photo_fade.take() {
-            self.retired_images.retire(prev);
-        }
         self.state = ViewerState {
             generation: self.state.generation + 1,
             ..ViewerState::default()
         };
+        self.reset_loading_preview();
         self.pending_nav_since = None;
         self.last_decode_error = None;
         self.release_detail();
@@ -93,17 +98,10 @@ impl LumaViewApp {
             self.page_slide_spring.snap_to(0.0);
             self.page_fade = 1.0;
         } else {
-            if let Some(cur) = &self.current_photo
-                && let Some((old_prev, _)) = self
-                    .prev_photo_fade
-                    .replace((Arc::clone(&cur.render_image), 0.75))
-            {
-                self.retired_images.retire(old_prev);
-            }
             let shift = if direction >= 0 { 16.0 } else { -16.0 };
             self.page_slide_spring.snap_to(shift);
             self.page_slide_spring.set_target(0.0);
-            self.page_fade = if dur.as_millis() <= 40 { 0.85 } else { 0.35 };
+            self.page_fade = 0.88;
         }
     }
 
@@ -132,6 +130,7 @@ impl LumaViewApp {
             true_raw,
         );
         self.request_missing_left();
+        self.sync_active_frame_or_preview(cx);
         let msg = match next_layer {
             ActiveLayer::CompanionJpg => "已切换至：机内 JPG 成品",
             ActiveLayer::RawEmbeddedPreview => "已切换至：RAW 内嵌高清预览",

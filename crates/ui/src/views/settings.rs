@@ -304,9 +304,9 @@ impl LumaViewApp {
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
-                            .child(section_title("L3 本地 NVMe 持久化缩略图与元数据缓存"))
+                            .child(section_title("L3 磁盘缓存 · 缩略图与照片信息"))
                             .child(hint_text(format!(
-                                "当前磁盘已缓存 {} 条照片索引与缩略图（二次打开目录瞬时加载）",
+                                "已缓存 {} 项。每项闲置 1 小时后自动清理，关闭期间过期的内容会在下次启动时清理。",
                                 self.cache.disk_entry_count()
                             )))
                             .child(
