@@ -319,6 +319,46 @@ pub(crate) fn hide_console_window(command: &mut Command) {
     }
 }
 
+/// Ultra-fast nearest-keyframe raw BGRA extractor used as a fallback during active dragging
+/// before the background timeline scrub strip finishes warming.
+pub fn extract_video_frame_bgra_fast(
+    path: &Path,
+    timestamp_ms: u64,
+    max_edge: u32,
+) -> Result<RawVideoFrame, ProbeError> {
+    let probe = probe_cached(path)?;
+    let (orig_w, orig_h) = probe
+        .effective_dimensions()
+        .ok_or_else(|| ProbeError::InvalidOutput("视频缺少有效宽高".into()))?;
+    let (out_w, out_h) = probe
+        .scaled_even_dimensions(max_edge)
+        .ok_or_else(|| ProbeError::InvalidOutput("无法计算缩放尺寸".into()))?;
+    let Some(ffmpeg) = resolve_tool("ffmpeg") else {
+        return Err(ProbeError::ToolUnavailable);
+    };
+
+    let clamped_ms = match probe.duration_ms {
+        Some(dur) if dur > 50 => timestamp_ms.min(dur - 50),
+        Some(dur) => timestamp_ms.min(dur),
+        None => timestamp_ms,
+    };
+    let frame_bytes = (out_w as usize) * (out_h as usize) * 4;
+    let filter = format!("scale={out_w}:{out_h}:flags=fast_bilinear,format=bgra");
+    if let Ok(Some(bytes)) =
+        run_single_bgra_extract(&ffmpeg, path, clamped_ms, &filter, frame_bytes, true, true)
+    {
+        return Ok(RawVideoFrame {
+            width: out_w,
+            height: out_h,
+            orig_width: orig_w,
+            orig_height: orig_h,
+            timestamp_ms: clamped_ms,
+            bgra: Arc::new(bytes),
+        });
+    }
+    extract_video_frame_bgra(path, timestamp_ms, max_edge)
+}
+
 /// Fast zero-PNG single-frame raw BGRA extraction for video thumbnails, initial poster frames,
 /// and paused timeline scrubbing. Tries O(1) input-side `-ss` seek first and automatically falls
 /// back to output-side `-ss` if a short-GOP clip near EOF returns 0 bytes.
@@ -348,7 +388,7 @@ pub fn extract_video_frame_bgra(
 
     // Attempt 1: fast O(1) demuxer seek (`-ss` before `-i`)
     if let Ok(Some(bytes)) =
-        run_single_bgra_extract(&ffmpeg, path, clamped_ms, &filter, frame_bytes, true)
+        run_single_bgra_extract(&ffmpeg, path, clamped_ms, &filter, frame_bytes, true, false)
     {
         return Ok(RawVideoFrame {
             width: out_w,
@@ -361,7 +401,7 @@ pub fn extract_video_frame_bgra(
     }
 
     // Attempt 2: accurate post-input seek (`-ss` after `-i`) for ultra-short GOP clips
-    match run_single_bgra_extract(&ffmpeg, path, clamped_ms, &filter, frame_bytes, false)? {
+    match run_single_bgra_extract(&ffmpeg, path, clamped_ms, &filter, frame_bytes, false, false)? {
         Some(bytes) => Ok(RawVideoFrame {
             width: out_w,
             height: out_h,
@@ -374,7 +414,7 @@ pub fn extract_video_frame_bgra(
             // Final safety fallback to t=0ms if requested timestamp is past last decodable packet
             if clamped_ms > 0
                 && let Ok(Some(bytes)) =
-                    run_single_bgra_extract(&ffmpeg, path, 0, &filter, frame_bytes, false)
+                    run_single_bgra_extract(&ffmpeg, path, 0, &filter, frame_bytes, false, false)
             {
                 return Ok(RawVideoFrame {
                     width: out_w,
@@ -397,15 +437,22 @@ fn run_single_bgra_extract(
     filter: &str,
     frame_bytes: usize,
     fast_pre_seek: bool,
+    noaccurate_seek: bool,
 ) -> Result<Option<Vec<u8>>, ProbeError> {
     let ts = format!("{:.3}", timestamp_ms as f64 / 1000.0);
     let mut cmd = Command::new(ffmpeg);
     hide_console_window(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     if fast_pre_seek {
+        if noaccurate_seek {
+            cmd.arg("-noaccurate_seek");
+        }
         cmd.args(["-ss", &ts, "-i"]).arg(path);
     } else {
         cmd.arg("-i").arg(path).args(["-ss", &ts]);
+    }
+    if noaccurate_seek {
+        cmd.args(["-flags2", "fast"]);
     }
     let mut child = cmd
         .args([

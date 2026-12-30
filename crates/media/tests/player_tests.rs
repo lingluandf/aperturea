@@ -202,3 +202,150 @@ fn streaming_video_player_advances_frames_supports_seek_mute_and_clean_stop() {
     assert!(!player.is_playing());
     assert!(player.current_path().is_none());
 }
+
+#[test]
+fn scrub_strip_delivers_instant_frames_and_never_snaps_thumb_backwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("scrub_6s.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#DC282D:s=640x360:d=2:r=20",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#22BE4B:s=640x360:d=2:r=20",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#286EEB:s=640x360:d=2:r=20",
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&clip)
+        .status()
+        .expect("ffmpeg must run");
+    assert!(status.success());
+
+    let mut player = VideoPlayer::new(960);
+    player.set_muted(true);
+    player.open(clip.clone());
+
+    // Wait briefly for initial frame + full background scrub strip to warm
+    let warm_start = Instant::now();
+    while warm_start.elapsed() < Duration::from_secs(3) && !player.scrub_strip_ready() {
+        let _ = player.poll();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        player.scrub_strip_ready() && player.scrub_strip_len() >= 12,
+        "background scrub strip must finish warming preview frames, ready={} len={}",
+        player.scrub_strip_ready(),
+        player.scrub_strip_len()
+    );
+
+    // Drag rapidly forward: thumb position MUST stay locked to cursor (5100ms), never snap back!
+    player.begin_scrub(800);
+    player.scrub_to(2800);
+    let drag_t0 = Instant::now();
+    player.scrub_to(5100);
+    let evs = player.poll();
+    let instant_elapsed = drag_t0.elapsed();
+    assert_eq!(
+        player.position_ms(),
+        5100,
+        "slider position must stay locked 1:1 to cursor during scrub"
+    );
+    let scrub_frame = evs
+        .into_iter()
+        .filter_map(|e| match e {
+            VideoPlayerEvent::FrameReady { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .next_back()
+        .expect("scrub_to must emit an instant preview frame from the scrub strip");
+    assert!(
+        instant_elapsed < Duration::from_millis(40),
+        "cached scrub frame must deliver in <40ms, took {instant_elapsed:?}"
+    );
+    // 5100ms is in the BLUE segment (4..6s -> B >> R)
+    let mid = ((scrub_frame.height / 2 * scrub_frame.width + scrub_frame.width / 2) * 4) as usize;
+    assert!(
+        scrub_frame.bgra[mid] > 160 && scrub_frame.bgra[mid + 2] < 90,
+        "instant scrub frame at 5100ms must be BLUE, got BGRA={:?}",
+        &scrub_frame.bgra[mid..mid + 4]
+    );
+
+    // End scrub refines to full crisp resolution while keeping position at 5100ms
+    player.end_scrub();
+    assert_eq!(player.position_ms(), 5100);
+}
+
+#[test]
+fn av_sync_forward_jumps_keep_audio_and_video_locked_within_tight_tolerance() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("av_sync_jump.mp4");
+    generate_test_av_clip(&clip, false); // 1.4s: 0..0.7s RED, 0.7..1.4s GREEN, 48kHz AAC
+
+    let mut player = VideoPlayer::new(640);
+    player.set_muted(true);
+    player.open(clip.clone());
+
+    let wait0 = Instant::now();
+    while wait0.elapsed() < Duration::from_secs(2) && player.duration_ms().is_none() {
+        let _ = player.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Jump forward right before the RED->GREEN boundary (500ms) and play across 700ms!
+    player.seek_to(500);
+    player.play();
+
+    let mut saw_red = false;
+    let mut saw_green = false;
+    let mut max_pos = 0u64;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(750) {
+        for ev in player.poll() {
+            if let VideoPlayerEvent::FrameReady { frame, .. } = ev {
+                let mid = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
+                let (g, r) = (frame.bgra[mid + 1], frame.bgra[mid + 2]);
+                if r > 160 && g < 80 {
+                    saw_red = true;
+                }
+                if g > 110 && r < 80 {
+                    saw_green = true;
+                }
+                max_pos = max_pos.max(frame.timestamp_ms);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    assert!(saw_red, "forward jump to 500ms must present RED before 700ms");
+    assert!(
+        saw_green,
+        "audio-master synchronized playback must cross 700ms into GREEN smoothly (max_pos={max_pos}ms)"
+    );
+    assert!(
+        player.av_clock_drift_ms().abs() <= 120,
+        "audio/video clock drift must stay tightly bounded, got {}ms",
+        player.av_clock_drift_ms()
+    );
+    player.close();
+}

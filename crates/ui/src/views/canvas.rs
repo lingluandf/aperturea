@@ -578,6 +578,7 @@ impl LumaViewApp {
                                                 dur,
                                             );
                                             this.video_player.begin_scrub(target_ms);
+                                            let _ = this.poll_video_playback(cx);
                                             cx.notify();
                                         }
                                     }),

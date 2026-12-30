@@ -24,8 +24,27 @@ pub struct ExtensionAssocStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssociationRegistrationResult {
     pub registered_count: usize,
+    pub direct_default_count: usize,
     pub statuses: Vec<ExtensionAssocStatus>,
     pub settings_error: Option<String>,
+}
+
+/// Registers current-user file associations directly in HKCU (`ProgID`, `OpenWithProgids`,
+/// `Capabilities\FileAssociations`, and per-extension default handler for unlocked extensions)
+/// and refreshes Explorer immediately — WITHOUT jumping out to Windows Settings!
+pub fn register_associations_direct(
+    exe_path: &Path,
+    exts: &[&str],
+) -> Result<AssociationRegistrationResult, PlatformError> {
+    let registered_count = register_file_associations(exe_path, exts, AssociationScope::CurrentUser)?;
+    let statuses = query_association_status(exts);
+    let direct_default_count = statuses.iter().filter(|s| s.is_default).count();
+    Ok(AssociationRegistrationResult {
+        registered_count,
+        direct_default_count,
+        statuses,
+        settings_error: None,
+    })
 }
 
 /// Registers the current-user Open With entries, refreshes Explorer, opens the
@@ -40,8 +59,10 @@ pub fn register_and_open_default_apps(
         .err()
         .map(|error| error.to_string());
     let statuses = query_association_status(exts);
+    let direct_default_count = statuses.iter().filter(|s| s.is_default).count();
     Ok(AssociationRegistrationResult {
         registered_count,
+        direct_default_count,
         statuses,
         settings_error,
     })
@@ -115,7 +136,10 @@ pub fn register_file_associations_with_app_id(
     set_reg_sz(root, &cap_key, "ApplicationIcon", &icon_val)?;
     set_reg_sz(root, r"Software\RegisteredApplications", app_id, &cap_key)?;
 
-    // 3. Register each extension in OpenWithProgids + Capabilities\FileAssociations
+    // 3. Register each extension in Software\Classes\.ext (Default) + OpenWithProgids + Capabilities\FileAssociations
+    // Writing `(Default)` under HKCU\Software\Classes\.ext directly sets LumaView as the default handler
+    // for every format not locked by Windows UserChoice (such as camera RAW formats) while keeping
+    // Windows UserChoice security untouched.
     let assoc_key = format!(r"{cap_key}\FileAssociations");
     let mut count = 0usize;
     for ext in exts {
@@ -124,6 +148,7 @@ pub fn register_file_associations_with_app_id(
             continue;
         }
         let dot_ext = format!(".{clean}");
+        set_reg_sz(root, &format!(r"Software\Classes\{dot_ext}"), "", &prog_id)?;
         set_reg_none(
             root,
             &format!(r"Software\Classes\{dot_ext}\OpenWithProgids"),
@@ -160,6 +185,10 @@ pub fn unregister_file_associations_with_app_id(
         if clean.is_empty() {
             continue;
         }
+        let ext_key = format!(r"Software\Classes\.{clean}");
+        if read_reg_sz(root, &ext_key, "").as_deref() == Some(prog_id.as_str()) {
+            let _ = delete_reg_value(root, &ext_key, "");
+        }
         let _ = delete_reg_value(
             root,
             &format!(r"Software\Classes\.{clean}\OpenWithProgids"),
@@ -178,10 +207,18 @@ pub fn unregister_file_associations_with_app_id(
 
 #[cfg(windows)]
 pub fn query_association_status(exts: &[&str]) -> Vec<ExtensionAssocStatus> {
+    query_association_status_with_app_id(DEFAULT_APP_ID, exts)
+}
+
+#[cfg(windows)]
+pub fn query_association_status_with_app_id(
+    app_id: &str,
+    exts: &[&str],
+) -> Vec<ExtensionAssocStatus> {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
-    let prog_id = format!("{DEFAULT_APP_ID}.Image");
-    let assoc_subkey = format!(r"Software\{DEFAULT_APP_ID}\Capabilities\FileAssociations");
+    let prog_id = format!("{app_id}.Image");
+    let assoc_subkey = format!(r"Software\{app_id}\Capabilities\FileAssociations");
     let mut out = Vec::with_capacity(exts.len());
     for ext in exts {
         let clean = ext.trim_start_matches('.').to_ascii_lowercase();
@@ -196,11 +233,20 @@ pub fn query_association_status(exts: &[&str]) -> Vec<ExtensionAssocStatus> {
             ),
             "ProgId",
         )
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            read_reg_sz(HKEY_CURRENT_USER, &format!(r"Software\Classes\{dot}"), "")
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            read_reg_sz(HKEY_LOCAL_MACHINE, &format!(r"Software\Classes\{dot}"), "")
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "未设置".into());
 
         let is_default = current_prog.eq_ignore_ascii_case(&prog_id);
         let current_handler = if is_default {
-            "LumaView".into()
+            app_id.to_owned()
         } else {
             current_prog
         };
@@ -452,7 +498,12 @@ fn delete_reg_value(
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_WRITE, &mut hkey).is_ok() {
-            let _ = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
+            let name_ptr = if name.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(name_w.as_ptr())
+            };
+            let _ = RegDeleteValueW(hkey, name_ptr);
             let _ = RegCloseKey(hkey);
         }
     }
@@ -495,6 +546,14 @@ pub fn unregister_file_associations_with_app_id(
 
 #[cfg(not(windows))]
 pub fn query_association_status(exts: &[&str]) -> Vec<ExtensionAssocStatus> {
+    query_association_status_with_app_id(DEFAULT_APP_ID, exts)
+}
+
+#[cfg(not(windows))]
+pub fn query_association_status_with_app_id(
+    _app_id: &str,
+    exts: &[&str],
+) -> Vec<ExtensionAssocStatus> {
     exts.iter()
         .map(|e| ExtensionAssocStatus {
             ext: (*e).to_owned(),

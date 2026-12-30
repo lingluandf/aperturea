@@ -16,7 +16,10 @@ use lumaview_core::state::{
     ComparePane, CompareRemovalOutcome, ResolvedDragTarget, resolve_delete_targets,
     resolve_drag_targets, resolve_open_with_target, resolve_rename_targets,
 };
-use lumaview_platform_win::associations::register_and_open_default_apps;
+use lumaview_platform_win::associations::{
+    AssociationScope, open_windows_default_apps_page, query_association_status,
+    register_associations_direct,
+};
 use lumaview_platform_win::display::{atomic_rename_batch, move_to_recycle_bin};
 use lumaview_platform_win::drag::{DragOutcome, start_copy_drag};
 use lumaview_platform_win::editors::{
@@ -397,7 +400,7 @@ impl LumaViewApp {
         .detach();
     }
 
-    pub fn register_and_open_default_apps(&mut self, preset: AssocPreset, cx: &mut Context<Self>) {
+    pub fn register_associations_directly(&mut self, preset: AssocPreset, cx: &mut Context<Self>) {
         let Ok(exe) = std::env::current_exe() else {
             self.show_toast("无法定位当前程序路径", None, cx);
             return;
@@ -406,41 +409,51 @@ impl LumaViewApp {
             AssocPreset::Common => common_image_extensions(),
             AssocPreset::AllWithRaw => all_supported_extensions(),
         };
-        self.show_toast("正在注册文件关联并打开系统默认应用...", Some(self.palette().accent), cx);
+        self.show_toast("正在直接写入本机文件关联...", Some(self.palette().accent), cx);
 
-        // Execute registry writes, SHChangeNotify, and ShellExecuteW on a background thread
-        // so Windows Shell/COM never pumps nested WndProc messages into an active GPUI RefCell borrow.
+        // Register HKCU ProgID + (Default) + OpenWithProgids + Capabilities directly without
+        // forcefully popping up the Windows Settings window.
         let job = cx.background_spawn(async move {
-            register_and_open_default_apps(&exe, exts).map_err(|e| e.to_string())
+            let res = register_associations_direct(&exe, exts).map_err(|e| e.to_string())?;
+            let all_statuses = query_association_status(all_supported_extensions());
+            Ok::<_, String>((res.registered_count, res.direct_default_count, all_statuses))
         });
 
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |app, cx| match result {
-                Ok(result) => {
-                    let n = result.registered_count;
-                    app.assoc_statuses = result.statuses;
+                Ok((n, direct_def, all_statuses)) => {
+                    app.assoc_statuses = all_statuses;
                     app.config.first_run_prompt_completed = true;
                     app.persist_config();
                     app.first_run_presence.close();
-                    if let Some(err) = result.settings_error {
-                        app.show_toast(
-                            format!("已注册 {n} 种格式，但未能自动打开系统设置：{err}"),
-                            None,
-                            cx,
-                        );
+                    let msg = if direct_def >= n {
+                        format!("已直接完成 {n} 种格式注册并全部设为默认")
                     } else {
-                        app.show_toast(
-                            format!("已注册 {n} 种格式，请在打开的系统设置中确认默认应用"),
-                            Some(app.palette().accent),
-                            cx,
-                        );
-                    }
+                        format!(
+                            "已直接注册 {n} 种格式（{direct_def} 种已立即默认，右键「打开方式」已全部就绪）"
+                        )
+                    };
+                    app.show_toast(msg, Some(app.palette().accent), cx);
                 }
                 Err(e) => {
                     app.show_toast(format!("注册关联失败: {e}"), None, cx);
                 }
             });
+        })
+        .detach();
+    }
+
+    pub fn open_system_default_apps_settings(&mut self, cx: &mut Context<Self>) {
+        let job = cx.background_spawn(async move {
+            open_windows_default_apps_page(AssociationScope::CurrentUser).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = job.await {
+                let _ = this.update(cx, |app, cx| {
+                    app.show_toast(format!("打开系统默认应用设置失败：{err}"), None, cx);
+                });
+            }
         })
         .detach();
     }

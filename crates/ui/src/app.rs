@@ -627,7 +627,7 @@ impl LumaViewApp {
         (classify_path(&path).is_some_and(|info| info.kind == FormatKind::Video)).then_some(path)
     }
 
-    fn poll_video_playback(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn poll_video_playback(&mut self, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
         let active_video = self.current_video_path();
         for event in self.video_player.poll() {
@@ -886,9 +886,9 @@ impl LumaViewApp {
             animating = true;
         }
 
-        // Drain cache & video stream events at full VSync cadence while actively playing video
+        // Drain cache & video stream events at full VSync cadence while actively playing/scrubbing video
         // or decoding a cold target so frames appear on the very first VSync frame ready.
-        if self.video_player.is_playing() {
+        if self.video_player.is_playing() || self.video_player.is_scrubbing() {
             let _ = self.poll_video_playback(cx);
             animating = true;
         }
@@ -1366,6 +1366,7 @@ impl Render for LumaViewApp {
                         let (left, width) = *this.video_track_bounds.lock();
                         let target_ms = video_track_x_to_timestamp_ms(x, left, width, duration);
                         this.video_player.scrub_to(target_ms);
+                        let _ = this.poll_video_playback(cx);
                         cx.notify();
                     }
                     return;

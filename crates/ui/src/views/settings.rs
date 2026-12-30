@@ -360,34 +360,54 @@ impl LumaViewApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap(px(10.0))
                             .child(
                                 primary_button(
                                     "set-assoc-all",
-                                    "注册全部图片与视频格式并打开系统默认应用",
+                                    "一键直接注册全部图片与视频格式",
                                     None,
                                     palette,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.register_and_open_default_apps(AssocPreset::AllWithRaw, cx);
+                                    this.register_associations_directly(AssocPreset::AllWithRaw, cx);
                                 })),
                             )
                             .child(
                                 pill_button(
                                     "set-assoc-common",
-                                    "仅注册常用图片格式",
+                                    "仅直接注册常用图片格式",
                                     None,
                                     None,
                                     false,
                                     palette,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.register_and_open_default_apps(AssocPreset::Common, cx);
+                                    this.register_associations_directly(AssocPreset::Common, cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                pill_button(
+                                    "open-win-default-apps",
+                                    "打开 Windows 默认应用页（可选）",
+                                    None,
+                                    None,
+                                    false,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_system_default_apps_settings(cx);
                                 })),
                             ),
                     )
                     .child(hint_text(
-                        "遵循 Windows 10/11 官方规范（HKCU OpenWithProgids），免管理员权限、无杀软误报。".into(),
+                        "点击上方按钮会直接写入本机关联与右键「打开方式」并立即生效（不强跳系统设置）；仅在 JPG/MP4 等被系统旧默认锁定时，才需按需点选系统默认应用页切换。".into(),
                     ))
             }
             _ => {
@@ -695,8 +715,8 @@ impl LumaViewApp {
                             .gap(px(3.0))
                             .text_size(px(12.5))
                             .text_color(palette.text_secondary)
-                            .child("首次在此电脑运行：一键注册右键「打开方式」并直达系统默认应用。")
-                            .child("全面支持尼康 NEF、索尼 ARW、佳能 CR3、富士 RAF、DNG 与 JPG 等格式。"),
+                            .child("首次在此电脑运行：一键直接写入文件关联与右键「打开方式」，不跳转系统设置。")
+                            .child("全面支持尼康 NEF、索尼 ARW、佳能 CR3、富士 RAF、DNG、JPG 与主流视频。"),
                     )
                     .child(
                         div()
@@ -750,10 +770,10 @@ impl LumaViewApp {
                                     })),
                             )
                             .child(
-                                primary_button("fr-confirm", "立即设置默认应用", None, palette)
+                                primary_button("fr-confirm", "一键直接注册", None, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let preset = this.first_run_preset;
-                                        this.register_and_open_default_apps(preset, cx);
+                                        this.register_associations_directly(preset, cx);
                                     })),
                             ),
                     ),

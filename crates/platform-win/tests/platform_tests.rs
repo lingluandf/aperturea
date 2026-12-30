@@ -87,8 +87,8 @@ fn test_single_instance_named_pipe_roundtrip() {
 #[test]
 fn test_hkcu_registry_association_registration_and_clean_unregister() {
     use lumaview_platform_win::associations::{
-        AssociationScope, register_file_associations_with_app_id,
-        unregister_file_associations_with_app_id,
+        AssociationScope, query_association_status_with_app_id,
+        register_file_associations_with_app_id, unregister_file_associations_with_app_id,
     };
 
     let test_app_id = format!("LumaViewTestAssoc_{}", std::process::id());
@@ -104,8 +104,21 @@ fn test_hkcu_registry_association_registration_and_clean_unregister() {
     .unwrap();
     assert_eq!(count, 1);
 
+    // Direct HKCU registration must immediately mark unlocked extensions as registered & default!
+    let active = query_association_status_with_app_id(&test_app_id, &test_exts);
+    assert_eq!(active.len(), 1);
+    assert!(active[0].registered, "extension must be registered");
+    assert!(
+        active[0].is_default,
+        "unlocked extension must become default directly without opening Windows Settings"
+    );
+
     unregister_file_associations_with_app_id(&test_app_id, &test_exts, AssociationScope::CurrentUser)
         .unwrap();
+
+    let after = query_association_status_with_app_id(&test_app_id, &test_exts);
+    assert!(!after[0].registered, "unregister must remove capability entry");
+    assert!(!after[0].is_default, "unregister must clean up default ProgId");
 }
 
 #[test]
