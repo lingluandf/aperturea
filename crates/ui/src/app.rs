@@ -1308,6 +1308,20 @@ impl Render for LumaViewApp {
         );
 
         let palette = self.palette();
+        let modal_overlay_visible = toast_should_render_above_modals(
+            self.settings_presence.should_render(),
+            self.shortcuts_presence.should_render(),
+            self.first_run_presence.should_render(),
+            self.rename_presence.should_render(),
+        );
+        let video_controls_visible = self.current_video_path().is_some()
+            && self.state.compare.is_none()
+            && self.current_photo.is_some();
+        let bottom_toast_offset = compute_toast_bottom_offset(
+            self.filmstrip_presence.should_render(),
+            filmstrip_h,
+            video_controls_visible,
+        );
 
         div()
             .id("lumaview-root")
@@ -1436,27 +1450,24 @@ impl Render for LumaViewApp {
             // 4. Bottom 44px status & zoom control bar
             .child(self.render_statusbar(&palette, cx))
             // 5. Floating animated Toast / OSD capsule (anchored cleanly above bottom dock & video controls, BELOW menus!)
-            .when_some(self.toast.render(&palette), |el, toast_pill| {
-                let video_controls_visible = self.current_video_path().is_some()
-                    && self.state.compare.is_none()
-                    && self.current_photo.is_some();
-                let bottom_offset = compute_toast_bottom_offset(
-                    self.filmstrip_presence.should_render(),
-                    filmstrip_h,
-                    video_controls_visible,
-                );
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom(px(bottom_offset))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(toast_pill),
-                )
-            })
-            // 6. Floating animated dropdown menus, context menu & secondary submenus (ALWAYS above toast!)
+            .when_some(
+                (!modal_overlay_visible)
+                    .then(|| self.toast.render(&palette))
+                    .flatten(),
+                |el, toast_pill| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(bottom_toast_offset))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(toast_pill),
+                    )
+                },
+            )
+            // 6. Floating animated dropdown menus, context menu & secondary submenus (ALWAYS above canvas toast!)
             .when(self.menu_presence.should_render(), |el| {
                 el.child(self.render_active_menus(&palette, cx))
             })
@@ -1473,6 +1484,24 @@ impl Render for LumaViewApp {
             .when(self.rename_presence.should_render(), |el| {
                 el.child(self.render_rename_modal(&palette, cx))
             })
+            // 8. In-modal Toast feedback (renders ABOVE active modals so Settings/Rename actions show instant feedback)
+            .when_some(
+                modal_overlay_visible
+                    .then(|| self.toast.render(&palette))
+                    .flatten(),
+                |el, toast_pill| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(MODAL_TOAST_BOTTOM_OFFSET))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(toast_pill),
+                    )
+                },
+            )
     }
 }
 
@@ -1502,6 +1531,17 @@ pub fn format_short_duration(ms: u64) -> String {
     let mins = total_seconds / 60;
     let secs = total_seconds % 60;
     format!("{mins}:{secs:02}")
+}
+
+pub const MODAL_TOAST_BOTTOM_OFFSET: f32 = 28.0;
+
+pub fn toast_should_render_above_modals(
+    settings_open: bool,
+    shortcuts_open: bool,
+    first_run_open: bool,
+    rename_open: bool,
+) -> bool {
+    settings_open || shortcuts_open || first_run_open || rename_open
 }
 
 pub fn compute_toast_bottom_offset(
@@ -1579,7 +1619,10 @@ pub fn decode_source_badge(src: DecodeSource) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_toast_bottom_offset, format_short_duration, format_video_clock};
+    use super::{
+        compute_toast_bottom_offset, format_short_duration, format_video_clock,
+        toast_should_render_above_modals,
+    };
 
     #[test]
     fn video_clock_and_short_badge_formatting_cover_subminute_and_hour_durations() {
@@ -1595,5 +1638,14 @@ mod tests {
         assert_eq!(compute_toast_bottom_offset(true, 88.0, false), 140.0);
         assert_eq!(compute_toast_bottom_offset(true, 88.0, true), 198.0);
         assert_eq!(compute_toast_bottom_offset(false, 0.0, true), 112.0);
+    }
+
+    #[test]
+    fn toast_renders_above_modals_whenever_any_modal_is_visible() {
+        assert!(!toast_should_render_above_modals(false, false, false, false));
+        assert!(toast_should_render_above_modals(true, false, false, false));
+        assert!(toast_should_render_above_modals(false, true, false, false));
+        assert!(toast_should_render_above_modals(false, false, true, false));
+        assert!(toast_should_render_above_modals(false, false, false, true));
     }
 }

@@ -670,7 +670,7 @@ impl LumaViewApp {
             .child(
                 div()
                     .id("first-run-card")
-                    .w(px(508.0))
+                    .w(px(532.0))
                     .mt(px(slide_y))
                     .p(px(24.0))
                     .rounded(px(14.0))
