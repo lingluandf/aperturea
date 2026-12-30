@@ -4,7 +4,7 @@ use gpui::prelude::*;
 use gpui::{Context, div, px, rgb};
 use lumaview_core::state::ComparePane;
 
-use crate::app::{LumaViewApp, format_file_size};
+use crate::app::{LumaViewApp, format_file_size, format_video_clock};
 use crate::theme::{ThemePalette, with_alpha};
 
 impl LumaViewApp {
@@ -45,6 +45,11 @@ impl LumaViewApp {
             .opacity(p);
 
         // Header
+        let header_title = if entry.is_some_and(|e| e.is_video()) {
+            "视频信息与直方图"
+        } else {
+            "照片信息与直方图"
+        };
         content = content.child(
             div()
                 .flex()
@@ -54,7 +59,7 @@ impl LumaViewApp {
                     div()
                         .text_size(px(14.0))
                         .text_color(palette.text_primary)
-                        .child("照片信息与直方图"),
+                        .child(header_title),
                 )
                 .when_some(self.active_brand_dot(), |el, dot| {
                     el.child(div().size(px(8.0)).rounded_full().bg(dot))
@@ -250,7 +255,28 @@ impl LumaViewApp {
                 format!("{} × {}", p.display_frame.orig_width, p.display_frame.orig_height),
             ));
         }
+        if entry.is_some_and(|e| e.is_video())
+            && let Some(probe) = self.video_player.probe_info()
+        {
+            rows = rows
+                .child(info_row("视频编码", probe.codec_name.to_ascii_uppercase()))
+                .child(info_row("帧率", format!("{:.2} fps", probe.fps)));
+            if let Some(dur) = probe.duration_ms {
+                rows = rows.child(info_row("时长", format_video_clock(dur)));
+            }
+            rows = rows.child(info_row(
+                "音轨",
+                if probe.audio_streams > 0 {
+                    format!("{} 轨音频", probe.audio_streams)
+                } else {
+                    "无音轨".into()
+                },
+            ));
+        }
         if let Some(m) = analysis.map(|a| &a.metadata) {
+            if let Some(make) = &m.camera_make {
+                rows = rows.child(info_row("厂商", make.clone()));
+            }
             if let Some(model) = &m.camera_model {
                 rows = rows.child(info_row("机身", model.clone()));
             }

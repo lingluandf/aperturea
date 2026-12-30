@@ -32,6 +32,9 @@ pub enum Action {
     OpenFileDialog,
     ToggleShortcutsHelp,
     DismissOverlay,
+    VideoPlayPause,
+    VideoSeek,
+    VideoMute,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +58,9 @@ pub fn default_bindings() -> Vec<ShortcutBinding> {
         ShortcutBinding { action: Action::FlipVertical, keys: "V", label: "垂直翻转" },
         ShortcutBinding { action: Action::ResetTransform, keys: "Ctrl+0", label: "重置变换" },
         ShortcutBinding { action: Action::ToggleLayer, keys: "Space / T", label: "切换 JPG / RAW 预览 / 真 RAW" },
+        ShortcutBinding { action: Action::VideoPlayPause, keys: "Space (视频)", label: "视频播放 / 暂停" },
+        ShortcutBinding { action: Action::VideoSeek, keys: "↑ / ↓ (视频)", label: "视频快进 / 快退 10 秒" },
+        ShortcutBinding { action: Action::VideoMute, keys: "M (视频)", label: "视频静音 / 恢复音量" },
         ShortcutBinding { action: Action::ToggleInspector, keys: "I", label: "EXIF 与直方图抽屉" },
         ShortcutBinding { action: Action::ToggleFilmstrip, keys: "G", label: "展开/收起胶片条" },
         ShortcutBinding { action: Action::ToggleFocusPeaking, keys: "P", label: "焦点峰值热力图" },

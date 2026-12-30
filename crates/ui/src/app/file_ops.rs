@@ -3,7 +3,7 @@
 //! and Windows default-app registration (running Win32 dialogs/ShellExecute off the UI thread
 //! to avoid re-entrant GPUI RefCell borrows).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{AppContext, Context};
@@ -16,10 +16,7 @@ use lumaview_core::state::{
     ComparePane, CompareRemovalOutcome, ResolvedDragTarget, resolve_delete_targets,
     resolve_drag_targets, resolve_open_with_target, resolve_rename_targets,
 };
-use lumaview_platform_win::associations::{
-    AssociationScope, open_windows_default_apps_page, query_association_status,
-    register_file_associations,
-};
+use lumaview_platform_win::associations::register_and_open_default_apps;
 use lumaview_platform_win::display::{atomic_rename_batch, move_to_recycle_bin};
 use lumaview_platform_win::drag::{DragOutcome, start_copy_drag};
 use lumaview_platform_win::editors::{
@@ -55,6 +52,14 @@ fn plan_delete_action(
         paths,
         toast_msg,
     })
+}
+
+fn renamed_selection_target(pairs: &[(PathBuf, PathBuf)], active_path: &Path) -> Option<PathBuf> {
+    pairs
+        .iter()
+        .find(|(src, _)| src == active_path)
+        .or_else(|| pairs.first())
+        .map(|(_, dst)| dst.clone())
 }
 
 impl LumaViewApp {
@@ -285,8 +290,8 @@ impl LumaViewApp {
         // Run native Win32 modal dialog off GPUI's UI thread so WndProc never re-enters a mutable borrow.
         let job = cx.background_spawn(async move {
             rfd::FileDialog::new()
-                .set_title("选择图片或相机 RAW 文件")
-                .add_filter("图片与相机 RAW", &exts)
+                .set_title("选择图片、相机 RAW 或视频文件")
+                .add_filter("图片、RAW 与视频", &exts)
                 .pick_file()
         });
         cx.spawn(async move |this, cx| {
@@ -366,6 +371,8 @@ impl LumaViewApp {
                 return;
             }
         };
+        let next_selected =
+            renamed_selection_target(&pairs, entry.path_for_layer(self.state.active_layer));
         let job = cx.background_spawn(async move {
             atomic_rename_batch(&pairs).map_err(|e| e.to_string())
         });
@@ -379,7 +386,7 @@ impl LumaViewApp {
                         Some(app.palette().accent),
                         cx,
                     );
-                    app.rescan_current_dir(cx);
+                    app.rescan_selecting_path(next_selected, cx);
                 }
                 Err(e) => {
                     app.rename_error = Some(e);
@@ -404,24 +411,19 @@ impl LumaViewApp {
         // Execute registry writes, SHChangeNotify, and ShellExecuteW on a background thread
         // so Windows Shell/COM never pumps nested WndProc messages into an active GPUI RefCell borrow.
         let job = cx.background_spawn(async move {
-            let count = register_file_associations(&exe, exts, AssociationScope::CurrentUser)
-                .map_err(|e| e.to_string())?;
-            let open_err = open_windows_default_apps_page(AssociationScope::CurrentUser)
-                .err()
-                .map(|e| e.to_string());
-            let statuses = query_association_status(all_supported_extensions());
-            Ok::<_, String>((count, open_err, statuses))
+            register_and_open_default_apps(&exe, exts).map_err(|e| e.to_string())
         });
 
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |app, cx| match result {
-                Ok((n, open_err, statuses)) => {
-                    app.assoc_statuses = statuses;
+                Ok(result) => {
+                    let n = result.registered_count;
+                    app.assoc_statuses = result.statuses;
                     app.config.first_run_prompt_completed = true;
                     app.persist_config();
                     app.first_run_presence.close();
-                    if let Some(err) = open_err {
+                    if let Some(err) = result.settings_error {
                         app.show_toast(
                             format!("已注册 {n} 种格式，但未能自动打开系统设置：{err}"),
                             None,
@@ -534,5 +536,25 @@ mod tests {
         let single = plan_delete_action(&entries, 0, ActiveLayer::CompanionJpg, &cfg).unwrap();
         assert_eq!(single.paths.len(), 1);
         assert!(!single.toast_msg.contains("RAW+JPG"));
+    }
+
+    #[test]
+    fn renamed_selection_target_stays_on_renamed_file_instead_of_jumping_to_index_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("IMG_047.CR3");
+        let jpg = dir.path().join("IMG_047.JPG");
+        std::fs::write(&raw, b"raw").unwrap();
+        std::fs::write(&jpg, b"jpg").unwrap();
+        let entries = scan_directory(dir.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+        let pairs = resolve_rename_targets(&entries[0], "日落_047").unwrap();
+
+        assert_eq!(
+            renamed_selection_target(&pairs, &jpg),
+            Some(dir.path().join("日落_047.JPG"))
+        );
+        assert_eq!(
+            renamed_selection_target(&pairs, &raw),
+            Some(dir.path().join("日落_047.CR3"))
+        );
     }
 }

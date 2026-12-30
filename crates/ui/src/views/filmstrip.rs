@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{Context, MouseButton, MouseDownEvent, ObjectFit, div, img, px};
+use gpui::{AppContext, Context, MouseButton, MouseDownEvent, ObjectFit, div, img, px};
 
-use crate::app::{LumaViewApp, frame_to_render_image};
+use crate::app::{LumaViewApp, format_short_duration, frame_to_render_image};
 use crate::theme::{ThemePalette, with_alpha};
 
 impl LumaViewApp {
@@ -55,6 +55,30 @@ impl LumaViewApp {
                 "R+J".to_owned()
             } else if entry.has_raw() {
                 entry.primary_ext_label.clone()
+            } else if entry.is_video() {
+                if let Some(probe) = lumaview_media::get_cached_probe(&primary) {
+                    probe
+                        .duration_ms
+                        .map(format_short_duration)
+                        .unwrap_or_else(|| entry.primary_ext_label.clone())
+                } else {
+                    if self.video_probes_in_flight.insert(primary.clone()) {
+                        let probe_path = primary.clone();
+                        let job = cx.background_spawn(async move {
+                            let _ = lumaview_media::probe_cached(&probe_path);
+                            probe_path
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let finished = job.await;
+                            let _ = this.update(cx, |app, cx| {
+                                app.video_probes_in_flight.remove(&finished);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    entry.primary_ext_label.clone()
+                }
             } else {
                 String::new()
             };

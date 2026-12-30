@@ -8,6 +8,7 @@ use std::sync::Arc;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use lumaview_core::formats::{FormatKind, classify_path, is_jpeg_extension};
+use lumaview_media::extract_video_frame_bgra;
 use moxcms::{ColorProfile, Layout, TransformOptions};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -29,6 +30,19 @@ pub fn decode_display_frame(
     decode_frame(path, max_edge, monitor_icc, mode, false)
 }
 
+pub fn decode_display_frame_at(
+    path: &Path,
+    max_edge: u32,
+    timestamp_ms: u64,
+) -> Result<DecodedFrame, CodecError> {
+    let info = classify_path(path)
+        .ok_or_else(|| CodecError::DecodeFailed("不支持的文件格式".into()))?;
+    if info.kind != FormatKind::Video {
+        return decode_display_frame(path, max_edge, None, DecodeMode::FastPreview);
+    }
+    decode_video_frame_at(path, max_edge, timestamp_ms)
+}
+
 fn decode_frame(
     path: &Path,
     max_edge: u32,
@@ -43,6 +57,7 @@ fn decode_frame(
         FormatKind::CameraRaw => decode_raw_with_mode(path, max_edge, monitor_icc, mode, thumbnail),
         FormatKind::ModernHeif => resize_bgra_frame(decode_heif_wic(path)?, max_edge),
         FormatKind::ModernVector => resize_bgra_frame(decode_svg(path, max_edge)?, max_edge),
+        FormatKind::Video => decode_video_frame_at(path, max_edge, 0),
         FormatKind::StandardRaster => {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if is_jpeg_extension(ext) {
@@ -66,6 +81,20 @@ fn decode_frame(
             }
         }
     }
+}
+
+fn decode_video_frame_at(path: &Path, max_edge: u32, timestamp_ms: u64) -> Result<DecodedFrame, CodecError> {
+    let raw = extract_video_frame_bgra(path, timestamp_ms, max_edge)
+        .map_err(|error| CodecError::DecodeFailed(error.to_string()))?;
+    Ok(DecodedFrame {
+        width: raw.width,
+        height: raw.height,
+        orig_width: raw.orig_width,
+        orig_height: raw.orig_height,
+        bgra_pixels: raw.bgra,
+        source: DecodeSource::Raster,
+        color_space: ColorSpaceInfo::Srgb,
+    })
 }
 
 pub fn decode_thumbnail(path: &Path, max_edge: u32) -> Result<DecodedFrame, CodecError> {

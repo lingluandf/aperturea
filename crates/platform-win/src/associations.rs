@@ -21,6 +21,32 @@ pub struct ExtensionAssocStatus {
     pub current_handler: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssociationRegistrationResult {
+    pub registered_count: usize,
+    pub statuses: Vec<ExtensionAssocStatus>,
+    pub settings_error: Option<String>,
+}
+
+/// Registers the current-user Open With entries, refreshes Explorer, opens the
+/// supported Windows default-apps page, and returns one status snapshot.
+/// Windows intentionally keeps the final UserChoice decision in the user's hands.
+pub fn register_and_open_default_apps(
+    exe_path: &Path,
+    exts: &[&str],
+) -> Result<AssociationRegistrationResult, PlatformError> {
+    let registered_count = register_file_associations(exe_path, exts, AssociationScope::CurrentUser)?;
+    let settings_error = open_windows_default_apps_page(AssociationScope::CurrentUser)
+        .err()
+        .map(|error| error.to_string());
+    let statuses = query_association_status(exts);
+    Ok(AssociationRegistrationResult {
+        registered_count,
+        statuses,
+        settings_error,
+    })
+}
+
 pub fn register_file_associations(
     exe_path: &Path,
     exts: &[&str],

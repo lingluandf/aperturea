@@ -29,7 +29,7 @@ impl LumaViewApp {
         }
     }
 
-    fn try_attach_loading_preview(&mut self) -> bool {
+    pub(super) fn try_attach_loading_preview(&mut self) -> bool {
         if self.loading_preview.is_some() {
             return false;
         }
@@ -107,7 +107,7 @@ impl LumaViewApp {
         updated
     }
 
-    fn make_photo(
+    pub(super) fn make_photo(
         &mut self,
         index: usize,
         generation: u64,

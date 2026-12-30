@@ -18,6 +18,7 @@ lumaview-core.workspace = true
 lumaview-codec.workspace = true
 lumaview-cache.workspace = true
 lumaview-platform-win.workspace = true
+lumaview-media.workspace = true
 arboard.workspace = true
 dirs.workspace = true
 env_logger.workspace = true

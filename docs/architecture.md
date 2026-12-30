@@ -7,10 +7,11 @@
 | 模块 | 工作区依赖 | 职责 |
 |---|---|---|
 | core | 无 | 相册扫描、配对、图层、导航状态、文件操作策略 |
-| codec | core | RAW 容器、像素解码、方向、缩放、图像分析。Windows HEIF 的 WIC 适配仍在这里 |
-| cache | core、codec | 请求调度、缓存、预取和结果事件 |
+| media | 无 | 视频容器/编码登记、缓存 ffprobe、原始 BGRA 帧提取、持久化流式音视频播放（含 WinMM 音频与静音控制） |
+| codec | core、media | RAW 容器、像素解码、视频首帧 BGRA 桥接、方向、缩放、图像分析。Windows HEIF 的 WIC 适配仍在这里 |
+| cache | core、codec | 请求调度、缓存、预取和结果事件（视频帧与图片 L2 显示缓存隔离，仅共用 256px 缩略图） |
 | platform-win | 无 | Windows 文件操作、注册表、单实例、拖放 |
-| ui | 上述四个模块 | 组合服务、路由输入、维护窗口和纹理生命周期 |
+| ui | 上述五个模块 | 组合服务、路由输入、维护窗口、视频控制条和纹理生命周期 |
 
 每次增加本地依赖，先运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-layers.ps1`。它检查直接依赖，不能发现同一个模块内的职责混用。
 

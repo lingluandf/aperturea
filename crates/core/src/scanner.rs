@@ -86,6 +86,10 @@ impl PhotoEntry {
         self.raw_path.is_some()
     }
 
+    pub fn is_video(&self) -> bool {
+        classify_path(self.primary_path()).is_some_and(|info| info.kind == FormatKind::Video)
+    }
+
     pub fn default_layer(&self) -> ActiveLayer {
         if self.jpg_path.is_some() && self.raw_path.is_some() {
             ActiveLayer::CompanionJpg

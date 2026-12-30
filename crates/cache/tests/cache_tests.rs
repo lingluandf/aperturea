@@ -352,3 +352,103 @@ fn test_rapid_scrub_mode_warms_ahead_thumbnails_and_deferred_prefetch_fills_l2()
         "deferred prefetch must populate L2 HD display cache after scrubbing settles"
     );
 }
+
+#[test]
+fn test_mixed_album_keeps_video_out_of_image_l2_display_cache_while_generating_video_thumbnail() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["00_photo.jpg", "02_photo.jpg"] {
+        let mut img = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(320, 240);
+        for px in img.pixels_mut() {
+            *px = Rgb([40, 140, 220]);
+        }
+        img.save_with_format(tmp.path().join(name), ImageFormat::Jpeg)
+            .unwrap();
+    }
+    let video_path = tmp.path().join("01_clip.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=320x240:d=0.5:r=10",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&video_path)
+        .status()
+        .expect("ffmpeg must run in test environment");
+    assert!(status.success(), "ffmpeg test clip creation failed");
+
+    let entries = scan_directory(tmp.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[1].primary_path(), video_path.as_path());
+
+    let engine = CacheEngine::new(
+        tmp.path().join("mixed.redb"),
+        64 * 1024 * 1024,
+        32 * 1024 * 1024,
+    )
+    .unwrap();
+
+    // Navigate to index 0 (photo): neighbors include index 1 (video) and index 2 (photo)
+    engine.update_navigation(0, 1, &entries, 1, 2560, false);
+
+    let photo2_path = entries[2].primary_path().to_path_buf();
+    let photo2_ver = entries[2].version_for_layer(entries[2].default_layer());
+    let photo2_key = CacheKey::new(
+        photo2_path,
+        photo2_ver.mtime_secs,
+        photo2_ver.size_bytes,
+        ResolutionTier::DisplayProxy(2560),
+        false,
+    );
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5)
+        && (engine.get_cached_display(&photo2_key).is_none()
+            || engine.get_thumbnail(&video_path).is_none())
+    {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        engine.get_thumbnail(&video_path).is_some(),
+        "video first-frame 256px thumbnail must still be prewarmed for filmstrip & 0ms preview"
+    );
+    assert!(
+        engine.get_cached_display(&photo2_key).is_some(),
+        "neighbor photo must still be prefetched into L2 DisplayProxy(2560)"
+    );
+
+    let video_ver = entries[1].version_for_layer(entries[1].default_layer());
+    let video_key = CacheKey::new(
+        video_path.clone(),
+        video_ver.mtime_secs,
+        video_ver.size_bytes,
+        ResolutionTier::DisplayProxy(2560),
+        false,
+    );
+    assert!(
+        engine.get_cached_display(&video_key).is_none(),
+        "video frames must NOT enter image L2 DisplayProxy cache during neighbor prefetch"
+    );
+
+    // Navigating directly onto the video entry must NOT schedule a duplicate DisplayReady decode in CacheEngine
+    let _ = engine.poll_ready_events();
+    engine.update_navigation(1, 1, &entries, 2, 2560, false);
+    std::thread::sleep(Duration::from_millis(250));
+    let leaked_video_display = engine.poll_ready_events().into_iter().any(|ev| {
+        matches!(
+            ev,
+            lumaview_cache::CacheEvent::DisplayReady { path, .. } if path == video_path
+        )
+    });
+    assert!(
+        !leaked_video_display,
+        "CacheEngine::update_navigation must not emit competing DisplayReady for video entries"
+    );
+}

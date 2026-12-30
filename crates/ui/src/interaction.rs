@@ -141,6 +141,22 @@ pub fn slider_x_to_zoom(pointer_x: f32, track_left: f32, track_width: f32) -> f3
     (0.05f32.ln() + local * (4.0f32.ln() - 0.05f32.ln())).exp()
 }
 
+/// Maps a pointer X coordinate over the painted video timeline track (`[track_left, track_left + track_width]`)
+/// onto a clamped millisecond timestamp in `0..=duration_ms`.
+pub fn video_track_x_to_timestamp_ms(
+    pointer_x: f32,
+    track_left: f32,
+    track_width: f32,
+    duration_ms: u64,
+) -> u64 {
+    if duration_ms == 0 {
+        return 0;
+    }
+    let w = track_width.max(1.0);
+    let ratio = ((pointer_x - track_left) / w).clamp(0.0, 1.0);
+    ((duration_ms as f64) * (ratio as f64)).round() as u64
+}
+
 /// Returns true when an open Settings or First-Run modal must swallow canvas shortcuts (allowing only Escape).
 pub fn should_block_canvas_shortcut(
     settings_open: bool,
@@ -446,5 +462,22 @@ impl RenameTextBuffer {
     pub fn display_with_caret(&self) -> String {
         let c = self.cursor_byte();
         format!("{}|{}", &self.text[..c], &self.text[c..])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_timeline_maps_dynamic_track_bounds_to_clamped_timestamp() {
+        // Track starts at x = 96.0 with width = 800.0 (not hardcoded 18.0..canvas_w-18.0!)
+        assert_eq!(video_track_x_to_timestamp_ms(96.0, 96.0, 800.0, 17_000), 0);
+        assert_eq!(video_track_x_to_timestamp_ms(496.0, 96.0, 800.0, 17_000), 8_500);
+        assert_eq!(video_track_x_to_timestamp_ms(896.0, 96.0, 800.0, 17_000), 17_000);
+        // Out-of-bounds clicks clamp cleanly
+        assert_eq!(video_track_x_to_timestamp_ms(12.0, 96.0, 800.0, 17_000), 0);
+        assert_eq!(video_track_x_to_timestamp_ms(1200.0, 96.0, 800.0, 17_000), 17_000);
+        assert_eq!(video_track_x_to_timestamp_ms(400.0, 96.0, 800.0, 0), 0);
     }
 }

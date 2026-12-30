@@ -23,14 +23,15 @@ use image::{Frame, RgbaImage};
 use lumaview_cache::vram::VramWindow;
 use lumaview_cache::{CacheEngine, PhotoAnalysis};
 use lumaview_codec::analyze::{build_focus_peaking_overlay, paint_clipping};
-use lumaview_codec::{DecodeSource, DecodedFrame};
+use lumaview_codec::{ColorSpaceInfo, DecodeSource, DecodedFrame};
 use lumaview_core::config::{
     AppConfig, ThemeMode, disk_cache_db_path, safe_ram_budget_cap_mb_for_total, save_config,
     total_system_ram_mb,
 };
-use lumaview_core::formats::{CameraBrandHint, all_supported_extensions};
+use lumaview_core::formats::{CameraBrandHint, FormatKind, all_supported_extensions, classify_path};
 use lumaview_core::scanner::{ActiveLayer, PhotoEntry};
 use lumaview_core::state::{ComparePane, TransformState, ViewerState, validate_windows_stem};
+use lumaview_media::{VideoPlayer, VideoPlayerEvent};
 use lumaview_platform_win::associations::{ExtensionAssocStatus, query_association_status};
 use lumaview_platform_win::display::read_primary_monitor_icc;
 use lumaview_platform_win::editors::{ExternalEditor, discover_installed_editors};
@@ -42,7 +43,7 @@ use crate::components::toast::ToastState;
 use crate::interaction::{
     BoundedThumbAtlas, RenameTextBuffer, TextureRetirementQueue,
     exceeds_drag_threshold, should_block_canvas_shortcut,
-    slider_x_to_zoom,
+    slider_x_to_zoom, video_track_x_to_timestamp_ms,
 };
 use crate::motion::{AdaptiveFlipTimer, PresenceAnim, SafeTriangle, SpringConfig, SpringState};
 use crate::theme::{ThemePalette, brand_accent, palette_for};
@@ -124,6 +125,9 @@ pub struct LumaViewApp {
     pub drag_export_in_flight: Arc<Mutex<HashSet<PathBuf>>>,
     pub drag_export_tx: mpsc::Sender<(PathBuf, Result<PathBuf, String>)>,
     pub drag_export_rx: mpsc::Receiver<(PathBuf, Result<PathBuf, String>)>,
+    pub video_player: VideoPlayer,
+    pub video_track_bounds: Arc<Mutex<(f32, f32)>>,
+    pub(crate) video_probes_in_flight: HashSet<PathBuf>,
 
     // Smart inspection toggles
     pub focus_peaking: bool,
@@ -291,6 +295,9 @@ impl LumaViewApp {
             drag_export_in_flight: Arc::new(Mutex::new(HashSet::new())),
             drag_export_tx,
             drag_export_rx,
+            video_player: VideoPlayer::new(1920),
+            video_track_bounds: Arc::new(Mutex::new((140.0, 600.0))),
+            video_probes_in_flight: HashSet::new(),
             focus_peaking: false,
             clipping_warning: false,
             slideshow_running: false,
@@ -614,6 +621,137 @@ impl LumaViewApp {
         cx.notify();
     }
 
+    pub(super) fn current_video_path(&self) -> Option<PathBuf> {
+        let entry = self.state.current_entry()?;
+        let path = entry.path_for_layer(self.state.active_layer).to_path_buf();
+        (classify_path(&path).is_some_and(|info| info.kind == FormatKind::Video)).then_some(path)
+    }
+
+    fn poll_video_playback(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut dirty = false;
+        let active_video = self.current_video_path();
+        for event in self.video_player.poll() {
+            match event {
+                VideoPlayerEvent::ProbeReady { path, .. } => {
+                    if active_video.as_deref() == Some(path.as_path()) {
+                        dirty = true;
+                    }
+                }
+                VideoPlayerEvent::FrameReady { path, frame } => {
+                    if active_video.as_deref() != Some(path.as_path()) {
+                        continue;
+                    }
+                    let is_first_frame =
+                        self.pending_nav_since.is_some() || self.current_photo.is_none();
+                    let decoded = Arc::new(DecodedFrame {
+                        width: frame.width,
+                        height: frame.height,
+                        orig_width: frame.orig_width,
+                        orig_height: frame.orig_height,
+                        bgra_pixels: frame.bgra,
+                        source: DecodeSource::Raster,
+                        color_space: ColorSpaceInfo::Srgb,
+                    });
+                    let photo = self.make_photo(
+                        self.state.current_index,
+                        self.state.generation,
+                        path,
+                        decoded,
+                        self.state.transform,
+                    );
+                    let old_photo = self.current_photo.replace(photo);
+                    self.retire_photo(old_photo);
+                    if is_first_frame {
+                        if self.smoke_exit_ms.is_some()
+                            && let Some(start) = self.pending_nav_since
+                        {
+                            eprintln!(
+                                "LUMAVIEW_DISPLAY_READY elapsed_ms={}",
+                                start.elapsed().as_millis()
+                            );
+                        }
+                        if self.loading_preview.is_some() {
+                            self.page_fade = 1.0;
+                            self.page_slide_spring.snap_to(0.0);
+                        }
+                        self.reset_loading_preview();
+                        self.pending_nav_since = None;
+                        self.last_decode_error = None;
+                        if self.zoom_fit_mode {
+                            let fit = self.compute_fit_zoom();
+                            self.zoom_spring.snap_to(fit);
+                        }
+                        if !self.startup_logged {
+                            self.startup_logged = true;
+                            log::info!(
+                                "First photo ready in {}ms",
+                                self.started_at.elapsed().as_millis()
+                            );
+                        }
+                    }
+                    if !self.video_player.is_playing()
+                        && (self.focus_peaking || self.clipping_warning)
+                    {
+                        self.refresh_overlay(false, cx);
+                    }
+                    dirty = true;
+                }
+                VideoPlayerEvent::PlaybackEnded { path } => {
+                    if active_video.as_deref() == Some(path.as_path()) {
+                        dirty = true;
+                    }
+                }
+                VideoPlayerEvent::Error { path, message } => {
+                    if active_video.as_deref() == Some(path.as_path()) {
+                        self.reset_loading_preview();
+                        self.pending_nav_since = None;
+                        self.last_decode_error =
+                            Some((format!("视频帧解码失败：{message}"), false));
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
+    pub fn toggle_video_playback(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_video_path() else {
+            return;
+        };
+        if self.video_player.current_path() != Some(path.as_path()) {
+            self.video_player.open(path);
+        }
+        self.video_player.toggle_play();
+        if !self.video_player.is_playing() && (self.focus_peaking || self.clipping_warning) {
+            self.refresh_overlay(false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn seek_video_by(&mut self, delta_ms: i64, cx: &mut Context<Self>) {
+        let Some(path) = self.current_video_path() else {
+            return;
+        };
+        if self.video_player.current_path() != Some(path.as_path()) {
+            self.video_player.open(path);
+        }
+        self.video_player.seek_by(delta_ms);
+        cx.notify();
+    }
+
+    pub fn toggle_video_mute(&mut self, cx: &mut Context<Self>) {
+        if self.current_video_path().is_none() {
+            return;
+        }
+        let muted = self.video_player.toggle_mute();
+        self.show_toast(
+            if muted { "视频已静音" } else { "已恢复视频音量" },
+            None,
+            cx,
+        );
+    }
+
 
     fn poll_background_work(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
@@ -668,6 +806,8 @@ impl LumaViewApp {
                 log::warn!("background embedded JPG export failed: {e}");
             }
         }
+
+        dirty |= self.poll_video_playback(cx);
 
         if let Some(since) = self.window_bounds_dirty_since
             && since.elapsed() >= Duration::from_millis(500)
@@ -746,10 +886,15 @@ impl LumaViewApp {
             animating = true;
         }
 
-        // Drain cache events at full VSync cadence while a cold photo is actively decoding
-        // so THIS photo's thumbnail and HD frame appear on the very first VSync frame ready.
+        // Drain cache & video stream events at full VSync cadence while actively playing video
+        // or decoding a cold target so frames appear on the very first VSync frame ready.
+        if self.video_player.is_playing() {
+            let _ = self.poll_video_playback(cx);
+            animating = true;
+        }
         if self.pending_nav_since.is_some() {
-            let changed = self.drain_cache_events(cx);
+            let mut changed = self.drain_cache_events(cx);
+            changed |= self.poll_video_playback(cx);
             let _ = self.update_loading_preview(changed);
             if self.pending_nav_since.is_some() {
                 animating = true;
@@ -777,13 +922,24 @@ impl LumaViewApp {
 
         // If Rename modal is open, route editing keys cleanly (IME composition flows through EntityInputHandler)
         if self.rename_presence.is_open() {
+            // While an IME composition is active (e.g. Microsoft Pinyin), let the IME handle
+            // Enter/Escape/Backspace/Arrows first instead of prematurely confirming or closing.
+            if self.rename_buffer.marked_utf16_range().is_some() {
+                cx.propagate();
+                return;
+            }
             match key {
                 "escape" => {
+                    cx.stop_propagation();
                     self.rename_presence.close();
                     cx.notify();
                 }
-                "enter" => self.confirm_rename(cx),
+                "enter" => {
+                    cx.stop_propagation();
+                    self.confirm_rename(cx);
+                }
                 "backspace" => {
+                    cx.stop_propagation();
                     self.rename_buffer.backspace();
                     self.rename_error = validate_windows_stem(self.rename_buffer.text())
                         .err()
@@ -791,6 +947,7 @@ impl LumaViewApp {
                     cx.notify();
                 }
                 "delete" => {
+                    cx.stop_propagation();
                     self.rename_buffer.delete_forward();
                     self.rename_error = validate_windows_stem(self.rename_buffer.text())
                         .err()
@@ -798,22 +955,27 @@ impl LumaViewApp {
                     cx.notify();
                 }
                 "left" => {
+                    cx.stop_propagation();
                     self.rename_buffer.move_left();
                     cx.notify();
                 }
                 "right" => {
+                    cx.stop_propagation();
                     self.rename_buffer.move_right();
                     cx.notify();
                 }
                 "home" => {
+                    cx.stop_propagation();
                     self.rename_buffer.move_home();
                     cx.notify();
                 }
                 "end" => {
+                    cx.stop_propagation();
                     self.rename_buffer.move_end();
                     cx.notify();
                 }
                 "v" if ctrl => {
+                    cx.stop_propagation();
                     if let Ok(mut cb) = arboard::Clipboard::new()
                         && let Ok(text) = cb.get_text()
                     {
@@ -824,7 +986,14 @@ impl LumaViewApp {
                         cx.notify();
                     }
                 }
-                _ => {}
+                _ => {
+                    // Propagate printable keys so Windows TranslateMessage emits WM_CHAR into EntityInputHandler!
+                    if !ctrl && !ev.keystroke.modifiers.alt {
+                        cx.propagate();
+                    } else {
+                        cx.stop_propagation();
+                    }
+                }
             }
             return;
         }
@@ -847,6 +1016,10 @@ impl LumaViewApp {
         }
 
         match key {
+            "space" if self.current_video_path().is_some() => self.toggle_video_playback(cx),
+            "up" if self.current_video_path().is_some() => self.seek_video_by(10_000, cx),
+            "down" if self.current_video_path().is_some() => self.seek_video_by(-10_000, cx),
+            "m" if !ctrl && self.current_video_path().is_some() => self.toggle_video_mute(cx),
             "right" | "pagedown" => self.step_image(1, cx),
             "left" | "pageup" => self.step_image(-1, cx),
             "home" => self.navigate_to(0, true, cx),
@@ -1159,7 +1332,8 @@ impl Render for LumaViewApp {
                 let allow_arrows = in_canvas_y
                     && this.state.entries.len() > 1
                     && !this.has_blocking_overlay()
-                    && !this.slider_dragging;
+                    && !this.slider_dragging
+                    && !this.video_player.is_scrubbing();
                 let cw = this.canvas_size.0.max(200.0);
                 let show_left = allow_arrows && x < cw * 0.14;
                 let show_right = allow_arrows && x > cw * 0.86;
@@ -1187,6 +1361,16 @@ impl Render for LumaViewApp {
                     return;
                 }
 
+                if this.video_player.is_scrubbing() {
+                    if let Some(duration) = this.video_player.duration_ms() {
+                        let (left, width) = *this.video_track_bounds.lock();
+                        let target_ms = video_track_x_to_timestamp_ms(x, left, width, duration);
+                        this.video_player.scrub_to(target_ms);
+                        cx.notify();
+                    }
+                    return;
+                }
+
                 // Global zoomed-pan tracking across the whole window so dragging never
                 // stalls if the cursor brushes over the titlebar or filmstrip.
                 if this.canvas_dragging && this.can_pan_current_photo() && !ev.modifiers.alt {
@@ -1203,11 +1387,15 @@ impl Render for LumaViewApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _window, _cx| {
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
                     this.canvas_dragging = false;
                     this.drag_origin = None;
                     this.pending_drag_out = None;
                     this.slider_dragging = false;
+                    if this.video_player.is_scrubbing() {
+                        this.video_player.end_scrub();
+                        cx.notify();
+                    }
                 }),
             )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
@@ -1246,13 +1434,16 @@ impl Render for LumaViewApp {
             })
             // 4. Bottom 44px status & zoom control bar
             .child(self.render_statusbar(&palette, cx))
-            // 5. Floating animated Toast / OSD capsule (anchored cleanly above bottom dock, BELOW menus!)
+            // 5. Floating animated Toast / OSD capsule (anchored cleanly above bottom dock & video controls, BELOW menus!)
             .when_some(self.toast.render(&palette), |el, toast_pill| {
-                let bottom_offset = if self.filmstrip_presence.should_render() {
-                    52.0 + filmstrip_h
-                } else {
-                    54.0
-                };
+                let video_controls_visible = self.current_video_path().is_some()
+                    && self.state.compare.is_none()
+                    && self.current_photo.is_some();
+                let bottom_offset = compute_toast_bottom_offset(
+                    self.filmstrip_presence.should_render(),
+                    filmstrip_h,
+                    video_controls_visible,
+                );
                 el.child(
                     div()
                         .absolute()
@@ -1286,9 +1477,46 @@ impl Render for LumaViewApp {
 
 impl Drop for LumaViewApp {
     fn drop(&mut self) {
+        self.video_player.close();
         if self.window_bounds_dirty_since.take().is_some() {
             self.persist_config();
         }
+    }
+}
+
+pub fn format_video_clock(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    let hours = total_seconds / 3600;
+    let mins = (total_seconds % 3600) / 60;
+    let secs = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+pub fn format_short_duration(ms: u64) -> String {
+    let total_seconds = ms.saturating_add(500) / 1000;
+    let mins = total_seconds / 60;
+    let secs = total_seconds % 60;
+    format!("{mins}:{secs:02}")
+}
+
+pub fn compute_toast_bottom_offset(
+    filmstrip_visible: bool,
+    filmstrip_h: f32,
+    video_controls_visible: bool,
+) -> f32 {
+    let base = if filmstrip_visible {
+        52.0 + filmstrip_h
+    } else {
+        54.0
+    };
+    if video_controls_visible {
+        base + 58.0
+    } else {
+        base
     }
 }
 
@@ -1345,5 +1573,26 @@ pub fn decode_source_badge(src: DecodeSource) -> &'static str {
         DecodeSource::RawEmbeddedJpg => "内嵌预览",
         DecodeSource::RawFullSensor => "真 RAW",
         DecodeSource::RawPreviewOnlyFallback => "仅预览",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_toast_bottom_offset, format_short_duration, format_video_clock};
+
+    #[test]
+    fn video_clock_and_short_badge_formatting_cover_subminute_and_hour_durations() {
+        assert_eq!(format_video_clock(0), "00:00");
+        assert_eq!(format_video_clock(17_400), "00:17");
+        assert_eq!(format_video_clock(3_725_000), "1:02:05");
+        assert_eq!(format_short_duration(17_400), "0:17");
+        assert_eq!(format_short_duration(125_600), "2:06");
+    }
+
+    #[test]
+    fn toast_offset_clears_video_controls_hud_when_active() {
+        assert_eq!(compute_toast_bottom_offset(true, 88.0, false), 140.0);
+        assert_eq!(compute_toast_bottom_offset(true, 88.0, true), 198.0);
+        assert_eq!(compute_toast_bottom_offset(false, 0.0, true), 112.0);
     }
 }

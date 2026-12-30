@@ -22,7 +22,7 @@ impl LumaViewApp {
         let menu_w: f32 = match self.active_menu {
             ActiveMenu::EditPopover => 252.0,
             ActiveMenu::MoreMenu => 286.0,
-            ActiveMenu::OpenWithMenu => 256.0,
+            ActiveMenu::OpenWithMenu => 316.0,
             ActiveMenu::SmartToolsPopover => 336.0,
             ActiveMenu::ZoomMenu => 224.0,
             ActiveMenu::ContextMenu => 276.0,

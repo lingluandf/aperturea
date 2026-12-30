@@ -364,7 +364,7 @@ impl LumaViewApp {
                             .child(
                                 primary_button(
                                     "set-assoc-all",
-                                    "注册全部 39 种格式并打开系统默认应用",
+                                    "注册全部图片与视频格式并打开系统默认应用",
                                     None,
                                     palette,
                                 )
@@ -664,9 +664,29 @@ impl LumaViewApp {
                     .gap(px(14.0))
                     .child(
                         div()
-                            .text_size(px(17.0))
-                            .text_color(palette.text_primary)
-                            .child("将 LumaView 设为默认图片查看器？"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(17.0))
+                                    .text_color(palette.text_primary)
+                                    .child("将 LumaView 设为默认图片查看器？"),
+                            )
+                            .child(
+                                icon_button(
+                                    "btn-x-first-run",
+                                    icons::ICON_WIN_CLOSE,
+                                    false,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.first_run_prompt_completed = true;
+                                    this.persist_config();
+                                    this.first_run_presence.close();
+                                    cx.notify();
+                                })),
+                            ),
                     )
                     .child(
                         div()

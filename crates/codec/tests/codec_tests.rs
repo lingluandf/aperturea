@@ -633,3 +633,39 @@ fn test_crop_roi_bgra_handles_zero_dimension_frame_without_panic() {
     let res = crop_roi_bgra(&empty, 0, 0, 10, 10, 10, 10);
     assert_eq!((res.width, res.height), (0, 0));
 }
+
+#[test]
+fn test_video_thumbnail_and_frame_decode_preserve_true_original_dimensions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let video = tmp.path().join("cam_640x360.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=teal:s=640x360:d=0.5:r=15",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&video)
+        .status()
+        .expect("ffmpeg must run");
+    assert!(status.success());
+
+    let thumb = lumaview_codec::raster::decode_thumbnail(&video, 256).unwrap();
+    assert_eq!(thumb.width, 256);
+    assert_eq!(thumb.height, 144);
+    assert_eq!(
+        (thumb.orig_width, thumb.orig_height),
+        (640, 360),
+        "video thumbnail must retain true native video resolution"
+    );
+
+    let poster = lumaview_codec::raster::decode_display_frame_at(&video, 1920, 120).unwrap();
+    assert_eq!((poster.width, poster.height), (640, 360));
+    assert_eq!((poster.orig_width, poster.orig_height), (640, 360));
+}

@@ -8,10 +8,11 @@ if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
 $packages = ($json | ConvertFrom-Json).packages
 $allowed = @{
     'lumaview-core' = @()
+    'lumaview-media' = @()
     'lumaview-platform-win' = @()
-    'lumaview-codec' = @('lumaview-core')
+    'lumaview-codec' = @('lumaview-core','lumaview-media')
     'lumaview-cache' = @('lumaview-core','lumaview-codec')
-    'lumaview-ui' = @('lumaview-core','lumaview-codec','lumaview-cache','lumaview-platform-win')
+    'lumaview-ui' = @('lumaview-core','lumaview-codec','lumaview-cache','lumaview-platform-win','lumaview-media')
 }
 foreach ($package in $packages) {
     $name = $package.name

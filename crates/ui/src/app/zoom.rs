@@ -445,6 +445,9 @@ impl LumaViewApp {
         let Some(entry) = self.state.current_entry() else {
             return;
         };
+        if entry.is_video() {
+            return;
+        }
         self.full_res_requested_for = Some((photo.generation, photo.path.clone()));
         self.full_res_frame = None;
         let true_raw = self.state.active_layer == ActiveLayer::RawTrueSensor;

@@ -6,6 +6,7 @@ pub enum FormatKind {
     StandardRaster,
     ModernVector,
     ModernHeif,
+    Video,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,6 +82,33 @@ pub const STANDARD_FORMATS: &[FormatInfo] = &[
     FormatInfo { ext: "hif", label: "HIF", kind: FormatKind::ModernHeif, brand: CameraBrandHint::Sony },
 ];
 
+pub const VIDEO_FORMATS: &[FormatInfo] = &[
+    FormatInfo { ext: "mp4", label: "MP4", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "m4v", label: "M4V", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "mov", label: "MOV", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "qt", label: "QT", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "mkv", label: "MKV", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "webm", label: "WebM", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "avi", label: "AVI", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "ts", label: "TS", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "mts", label: "MTS", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "m2ts", label: "M2TS", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "m2t", label: "M2T", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "mpg", label: "MPG", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "mpeg", label: "MPEG", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "vob", label: "VOB", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "3gp", label: "3GP", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "3g2", label: "3G2", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "ogv", label: "OGV", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "mxf", label: "MXF", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "wmv", label: "WMV", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "asf", label: "ASF", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "flv", label: "FLV", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "f4v", label: "F4V", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "braw", label: "BRAW", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+    FormatInfo { ext: "r3d", label: "R3D", kind: FormatKind::Video, brand: CameraBrandHint::Generic },
+];
+
 const RAW_EXT_LIST: &[&str] = &[
     "nef", "nrw", "arw", "sr2", "srf", "cr3", "cr2", "crw", "raf", "dng", "raw", "rwl",
     "orf", "ori", "rw2", "pef", "3fr", "fff", "iiq", "srw", "kdc", "erf", "mrw", "x3f",
@@ -94,6 +122,10 @@ const ALL_EXT_LIST: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "ico", "qoi", "tga", "jxl", "svg",
     "heic", "hif", "nef", "nrw", "arw", "sr2", "srf", "cr3", "cr2", "crw", "raf", "dng", "raw",
     "rwl", "orf", "ori", "rw2", "pef", "3fr", "fff", "iiq", "srw", "kdc", "erf", "mrw", "x3f",
+    // Video containers are registered for Open With. Directory scanning will
+    // hand them to the media pipeline once video playback is enabled.
+    "mp4", "m4v", "mov", "qt", "mkv", "webm", "avi", "ts", "mts", "m2ts", "m2t", "mpg",
+    "mpeg", "vob", "3gp", "3g2", "ogv", "mxf", "wmv", "asf", "flv", "f4v", "braw", "r3d",
 ];
 
 pub fn classify_extension(ext: &str) -> Option<FormatInfo> {
@@ -101,6 +133,7 @@ pub fn classify_extension(ext: &str) -> Option<FormatInfo> {
     RAW_FORMATS
         .iter()
         .chain(STANDARD_FORMATS.iter())
+        .chain(VIDEO_FORMATS.iter())
         .find(|f| f.ext == lower)
         .copied()
 }

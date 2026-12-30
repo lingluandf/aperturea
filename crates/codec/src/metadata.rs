@@ -38,6 +38,11 @@ pub struct PhotoMetadata {
 impl PhotoMetadata {
     pub fn compact_telemetry(&self) -> String {
         let mut parts = Vec::new();
+        if let Some(make) = &self.camera_make {
+            parts.push(make.clone());
+        } else if !self.brand.is_empty() && self.brand != "Generic" {
+            parts.push(self.brand.clone());
+        }
         if let Some(f) = &self.focal_length_mm {
             parts.push(f.clone());
         }
@@ -341,4 +346,24 @@ fn parse_canon_picture_style(bytes: &[u8]) -> Option<ColorRecipe> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PhotoMetadata;
+
+    #[test]
+    fn compact_telemetry_prefers_exif_make_and_falls_back_to_brand() {
+        let mut metadata = PhotoMetadata {
+            camera_make: Some("NIKON CORPORATION".into()),
+            aperture: Some("f/2.8".into()),
+            iso: Some(400),
+            ..Default::default()
+        };
+        assert_eq!(metadata.compact_telemetry(), "NIKON CORPORATION · f/2.8 · ISO 400");
+
+        metadata.camera_make = None;
+        metadata.brand = "Sony".into();
+        assert_eq!(metadata.compact_telemetry(), "Sony · f/2.8 · ISO 400");
+    }
 }

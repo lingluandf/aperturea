@@ -41,9 +41,15 @@ fn test_format_registry_covers_all_23_raw_and_13_standard_extensions() {
     assert_eq!(classify_extension("arw").unwrap().brand, CameraBrandHint::Sony);
     assert_eq!(classify_extension("cr3").unwrap().brand, CameraBrandHint::Canon);
     assert_eq!(classify_extension("raf").unwrap().brand, CameraBrandHint::Fujifilm);
-    assert!(classify_extension("mp4").is_none());
-    assert!(classify_extension("mov").is_none());
+    for video_ext in ["mp4", "mov", "mkv", "webm", "avi", "m4v"] {
+        assert_eq!(
+            classify_extension(video_ext).map(|f| f.kind),
+            Some(FormatKind::Video),
+            "video ext {video_ext} must classify as FormatKind::Video"
+        );
+    }
     assert!(classify_extension("txt").is_none());
+    assert!(classify_extension("pdf").is_none());
 }
 
 #[test]
@@ -54,6 +60,7 @@ fn test_scanner_natural_sort_and_raw_jpg_pairing() {
         "IMG_2.JPG",
         "DSC001.ARW",
         "DSC001.JPG",
+        "DSC001.MP4",
         "DSC002.NEF",
         "clip.mp4",
         "notes.txt",
@@ -65,19 +72,30 @@ fn test_scanner_natural_sort_and_raw_jpg_pairing() {
     }
 
     let entries = scan_directory(tmp.path(), true, (SortKey::Name, SortOrder::Asc)).unwrap();
-    // 5 photo entries: DSC001 (paired), DSC002 (standalone NEF), IMG_2, IMG_10, 中文照片_1 (paired)
-    assert_eq!(entries.len(), 5);
+    // 7 unified media entries: DSC001 (paired RAW+JPG), DSC001.MP4 (standalone video, never hijacks RAW+JPG pair!),
+    // DSC002 (standalone NEF), IMG_2, IMG_10, clip.mp4, 中文照片_1 (paired); notes.txt is ignored.
+    assert_eq!(entries.len(), 7);
 
     let names: Vec<String> = entries.iter().map(|e| e.display_name().to_owned()).collect();
     let idx_2 = names.iter().position(|n| n == "IMG_2.JPG").unwrap();
     let idx_10 = names.iter().position(|n| n == "IMG_10.JPG").unwrap();
     assert!(idx_2 < idx_10, "natural sort must put IMG_2 before IMG_10");
 
-    let dsc1 = entries.iter().find(|e| e.stem == "DSC001").unwrap();
+    let dsc1 = entries
+        .iter()
+        .find(|e| e.stem == "DSC001" && !e.is_video())
+        .unwrap();
     assert!(dsc1.is_paired());
     assert_eq!(dsc1.default_layer(), ActiveLayer::CompanionJpg);
     assert!(dsc1.raw_path.as_ref().unwrap().ends_with("DSC001.ARW"));
     assert!(dsc1.jpg_path.as_ref().unwrap().ends_with("DSC001.JPG"));
+
+    let dsc1_video = entries
+        .iter()
+        .find(|e| e.display_name() == "DSC001.MP4")
+        .unwrap();
+    assert!(dsc1_video.is_video());
+    assert!(!dsc1_video.is_paired());
 
     let dsc2 = entries.iter().find(|e| e.stem == "DSC002").unwrap();
     assert!(!dsc2.is_paired());
@@ -86,9 +104,9 @@ fn test_scanner_natural_sort_and_raw_jpg_pairing() {
     let cn_idx = find_entry_index(&entries, &tmp.path().join("中文照片_1.CR3")).unwrap();
     assert_eq!(entries[cn_idx].stem, "中文照片_1");
 
-    // Pairing disabled separates RAW and JPG
+    // Pairing disabled separates RAW and JPG while keeping standalone videos intact
     let unpaired = scan_directory(tmp.path(), false, (SortKey::Name, SortOrder::Asc)).unwrap();
-    assert_eq!(unpaired.len(), 7);
+    assert_eq!(unpaired.len(), 9);
 }
 
 #[test]

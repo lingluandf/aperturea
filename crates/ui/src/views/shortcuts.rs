@@ -28,7 +28,7 @@ impl LumaViewApp {
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .py(px(5.0))
+                .py(px(4.0))
                 .border_b_1()
                 .border_color(palette.border_subtle)
                 .child(
@@ -71,7 +71,7 @@ impl LumaViewApp {
                     .id("shortcuts-modal-card")
                     .w(px(680.0))
                     .mt(px(slide_y))
-                    .p(px(22.0))
+                    .p(px(18.0))
                     .rounded(px(14.0))
                     .bg(palette.surface)
                     .border_1()
@@ -80,7 +80,7 @@ impl LumaViewApp {
                     .opacity(p)
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(10.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()

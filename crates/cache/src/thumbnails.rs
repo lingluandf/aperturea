@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 const EDGE: u32 = 256;
-const MAX_THUMBS_RAM: usize = 512;
+// Keep thumbnail RAM bounded during long high-speed browsing sessions. The active
+// direction is prewarmed first, and this LRU cap prevents the filmstrip from growing
+// with album size.
+const MAX_THUMBS_RAM: usize = 256;
 const MAX_METADATA_RAM: usize = 2048;
 type Analysis = Arc<PhotoAnalysis>;
 

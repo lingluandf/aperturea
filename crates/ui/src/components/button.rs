@@ -246,7 +246,7 @@ fn menu_item_row_colored(
     } else {
         left = left.child(div().w(px(13.0)).flex_shrink_0());
     }
-    left = left.child(label.into());
+    left = left.child(div().min_w_0().truncate().child(label.into()));
     row = row.child(left);
 
     let mut right = div()

@@ -41,6 +41,9 @@ impl LumaViewApp {
         }
         self.toast.dismiss();
         self.begin_display_request();
+        if let Some(path) = self.current_video_path() {
+            self.video_player.open(path);
+        }
         self.filmstrip_scroll_x
             .set_target(self.state.current_index as f32 * 98.0);
         self.cache.update_navigation_with_mode(
@@ -61,6 +64,7 @@ impl LumaViewApp {
     }
 
     fn begin_display_request(&mut self) {
+        self.video_player.close();
         self.release_detail();
         self.last_decode_error = None;
         self.reset_loading_preview();
@@ -69,8 +73,11 @@ impl LumaViewApp {
         let old = self.current_photo.take();
         self.retire_photo(old);
         self.pending_nav_since = Some(Instant::now());
-        let entry = &self.state.entries[self.state.current_index];
-        self.prewarm_standalone_raw_drag_export(entry);
+        let entry = self.state.entries[self.state.current_index].clone();
+        // Attach the current entry's cached thumbnail before releasing navigation to the
+        // decoder. The previous photo is never used as a loading surface.
+        let _ = self.try_attach_loading_preview();
+        self.prewarm_standalone_raw_drag_export(&entry);
         let path = entry.path_for_layer(self.state.active_layer).to_path_buf();
         self.state.transform = self
             .per_photo_transforms
@@ -81,6 +88,7 @@ impl LumaViewApp {
     }
 
     pub(super) fn clear_navigation(&mut self) {
+        self.video_player.close();
         self.clear_compare();
         let old = self.current_photo.take();
         self.retire_photo(old);

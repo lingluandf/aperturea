@@ -5,6 +5,7 @@ members = [
     "crates/codec",
     "crates/cache",
     "crates/platform-win",
+    "crates/media",
     "crates/ui",
 ]
 
@@ -17,6 +18,7 @@ authors = ["LumaView Contributors"]
 [workspace.dependencies]
 lumaview-core = { path = "crates/core" }
 lumaview-codec = { path = "crates/codec" }
+lumaview-media = { path = "crates/media" }
 lumaview-cache = { path = "crates/cache" }
 lumaview-platform-win = { path = "crates/platform-win" }
 

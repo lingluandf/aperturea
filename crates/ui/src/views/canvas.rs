@@ -6,16 +6,17 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage,
-    ScrollDelta, ScrollEvent, div, img, px,
+    ScrollDelta, ScrollEvent, canvas, div, img, px,
 };
 use lumaview_core::state::ComparePane;
 use lumaview_platform_win::display::open_ms_store_hevc_page;
 
-use crate::app::{ActiveMenu, LumaViewApp, RenderedPhoto, decode_source_badge};
-use crate::components::button::{pill_button, primary_button, svg_icon};
+use crate::app::{ActiveMenu, LumaViewApp, RenderedPhoto, decode_source_badge, format_video_clock};
+use crate::components::button::{icon_button, pill_button, primary_button, svg_icon};
 use crate::icons;
 use crate::interaction::{
     exceeds_drag_threshold, normalize_wheel_lines_to_notches, normalize_wheel_pixels_to_notches,
+    video_track_x_to_timestamp_ms,
 };
 use crate::theme::{ThemePalette, with_alpha};
 
@@ -198,17 +199,23 @@ impl LumaViewApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, _window, _cx| {
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
                     this.canvas_dragging = false;
                     this.drag_origin = None;
                     this.pending_drag_out = None;
                     this.slider_dragging = false;
+                    if this.video_player.is_scrubbing() {
+                        this.video_player.end_scrub();
+                        cx.notify();
+                    }
                 }),
             );
 
         // Main content: Empty welcome, Error banner, 2-Up Compare, or Single Hero Photo
         if self.state.entries.is_empty() {
-            root = root.child(self.render_empty_state(palette, cx));
+            if !self.first_run_presence.is_open() {
+                root = root.child(self.render_empty_state(palette, cx));
+            }
         } else if let Some((err, missing_hevc)) = &self.last_decode_error {
             let err_msg = err.clone();
             let hevc_flag = *missing_hevc;
@@ -248,8 +255,11 @@ impl LumaViewApp {
         } else if let Some(cmp) = self.state.compare {
             root = root.child(self.render_compare_2up(cmp.focused, palette, cx));
         } else if let Some(photo) = &self.current_photo {
-            root = root.child(self.render_single_photo(photo, palette, tiles));
-        } else if self.loading_preview.is_some() || self.loading_visible {
+            root = root.child(self.render_single_photo(photo, palette, tiles, cx));
+        } else {
+            // Keep a current-photo loading surface mounted from frame one. If its thumbnail
+            // is ready, render it. Otherwise render the loading card while the thumbnail job
+            // completes. This path never falls back to the previous photo or a black canvas.
             let cw = (self.canvas_size.0 - 24.0).max(100.0);
             let ch = (self.canvas_size.1 - 16.0).max(100.0);
             root = root.child(self.render_loading_preview(palette, cw, ch));
@@ -409,6 +419,7 @@ impl LumaViewApp {
         photo: &RenderedPhoto,
         palette: &ThemePalette,
         tiles: Vec<gpui::AnyElement>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ((disp_w, disp_h), (ox, oy)) = self.single_photo_layout(photo);
 
@@ -430,6 +441,7 @@ impl LumaViewApp {
         let photo_left = (self.canvas_size.0 - disp_w) * 0.5 + ox;
         let photo_top = (self.canvas_size.1 - disp_h) * 0.5 + oy;
 
+        let is_video = self.current_video_path().is_some();
         div()
             .size_full()
             .relative()
@@ -477,6 +489,177 @@ impl LumaViewApp {
                         .text_size(px(11.5))
                         .text_color(palette.badge_text)
                         .child(source_tag),
+                )
+            })
+            .when(is_video, |el| {
+                let pos_ms = self.video_player.position_ms();
+                let dur_opt = self.video_player.duration_ms();
+                let duration = dur_opt.unwrap_or(1).max(1);
+                let progress = (pos_ms as f32 / duration as f32).clamp(0.0, 1.0);
+                let (_, painted_track_w) = *self.video_track_bounds.lock();
+                let track_w = painted_track_w.max(24.0);
+                let thumb_x = (track_w - 14.0).max(0.0) * progress;
+                let bounds_sink = Arc::clone(&self.video_track_bounds);
+                let playing = self.video_player.is_playing();
+                let muted = self.video_player.is_muted();
+                let has_audio = self.video_player.has_audio();
+
+                el.child(
+                    div()
+                        .id("video-controls")
+                        .absolute()
+                        .left(px(20.0))
+                        .right(px(20.0))
+                        .bottom(px(14.0))
+                        .h(px(42.0))
+                        .px(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(with_alpha(palette.surface_elevated, 0.90))
+                        .border_1()
+                        .border_color(with_alpha(palette.border, 0.85))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            icon_button(
+                                "video-play-toggle",
+                                if playing {
+                                    icons::ICON_PAUSE
+                                } else {
+                                    icons::ICON_PLAY
+                                },
+                                playing,
+                                palette,
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_video_playback(cx);
+                            })),
+                        )
+                        .child(
+                            pill_button("video-back-10s", "-10s", None, None, false, palette)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.seek_video_by(-10_000, cx);
+                                })),
+                        )
+                        .child(
+                            pill_button("video-fwd-10s", "+10s", None, None, false, palette)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.seek_video_by(10_000, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("video-progress-track")
+                                .flex_1()
+                                .h(px(24.0))
+                                .mx(px(4.0))
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(dur) = this.video_player.duration_ms() {
+                                            let (left, width) = *this.video_track_bounds.lock();
+                                            let target_ms = video_track_x_to_timestamp_ms(
+                                                f32::from(ev.position.x),
+                                                left,
+                                                width,
+                                                dur,
+                                            );
+                                            this.video_player.begin_scrub(target_ms);
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    canvas(
+                                        move |bounds, _window, _cx| {
+                                            *bounds_sink.lock() = (
+                                                f32::from(bounds.origin.x),
+                                                f32::from(bounds.size.width).max(1.0),
+                                            );
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(5.0))
+                                        .rounded_full()
+                                        .bg(palette.slider_track),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .w(px(thumb_x + 7.0))
+                                        .h(px(5.0))
+                                        .rounded_full()
+                                        .bg(palette.accent),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(thumb_x))
+                                        .size(px(14.0))
+                                        .rounded_full()
+                                        .bg(palette.accent)
+                                        .border_2()
+                                        .border_color(palette.accent_glow),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(88.0))
+                                .text_size(px(12.0))
+                                .text_color(palette.text_secondary)
+                                .flex()
+                                .justify_end()
+                                .child(format!(
+                                    "{} / {}",
+                                    format_video_clock(pos_ms),
+                                    dur_opt
+                                        .map(format_video_clock)
+                                        .unwrap_or_else(|| "--:--".into())
+                                )),
+                        )
+                        .child(
+                            div()
+                                .opacity(if has_audio { 1.0 } else { 0.45 })
+                                .child(
+                                    icon_button(
+                                        "video-mute-toggle",
+                                        if muted || !has_audio {
+                                            icons::ICON_VOLUME_MUTE
+                                        } else {
+                                            icons::ICON_VOLUME
+                                        },
+                                        muted,
+                                        palette,
+                                    )
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_video_mute(cx);
+                                    })),
+                                ),
+                        ),
                 )
             })
     }
@@ -702,7 +885,7 @@ impl LumaViewApp {
                 div()
                     .text_size(px(12.5))
                     .text_color(palette.text_secondary)
-                    .child("支持尼康 NEF · 索尼 ARW · 佳能 CR3/CR2 · 富士 RAF · DNG · JPG 等 39 种格式"),
+                    .child("支持相机 RAW、常见图片与主流视频容器，视频编码由媒体后端自动识别"),
             )
             .child(
                 div()

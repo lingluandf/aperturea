@@ -17,11 +17,21 @@ use crate::scheduler::{
 };
 use crate::thumbnails::ThumbnailState;
 use lumaview_codec::{DecodedFrame, analyze::HistogramData, metadata::PhotoMetadata};
+use lumaview_core::formats::{FormatKind, classify_path};
 use lumaview_core::scanner::{ActiveLayer, PhotoEntry};
 use parking_lot::Mutex;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+
+fn is_video_path(path: &Path) -> bool {
+    classify_path(path).is_some_and(|info| info.kind == FormatKind::Video)
+}
+
+// Directional prefetch is intentionally bounded. The active direction receives the
+// larger share, while the opposite side keeps a small safety window for a quick reversal.
+const MAX_DIRECTIONAL_AHEAD: usize = 12;
+const MAX_DIRECTIONAL_BEHIND: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResolutionTier {
@@ -232,8 +242,8 @@ impl CacheEngine {
     }
 
     pub fn set_prefetch_window(&mut self, ahead: usize, behind: usize) {
-        self.prefetch_ahead = ahead.clamp(2, 24);
-        self.prefetch_behind = behind.clamp(1, 8);
+        self.prefetch_ahead = ahead.clamp(2, MAX_DIRECTIONAL_AHEAD);
+        self.prefetch_behind = behind.clamp(1, MAX_DIRECTIONAL_BEHIND);
     }
 
     pub fn memory_stats(&self) -> MemoryCacheStats {
@@ -333,23 +343,30 @@ impl CacheEngine {
         };
         let version = active.version_for_layer(active_layer);
         let active_path = active.path_for_layer(active_layer).to_path_buf();
-        let active_key = CacheKey::new(
-            active_path.clone(),
-            version.mtime_secs,
-            version.size_bytes,
-            ResolutionTier::from_edge(max_edge),
-            true_raw,
-        );
-        self.schedule_display_decode(index, generation, active_key, true);
+        if !is_video_path(&active_path) {
+            let active_key = CacheKey::new(
+                active_path.clone(),
+                version.mtime_secs,
+                version.size_bytes,
+                ResolutionTier::from_edge(max_edge),
+                true_raw,
+            );
+            self.schedule_display_decode(index, generation, active_key, true);
+        }
 
-        // 2. Active metadata + fast foreground thumbnail preview
+        // 2. Active metadata + fast foreground thumbnail preview (for both photos and video first-frames)
         self.schedule_metadata_and_thumb(active_path, version.size_bytes, version.mtime_secs, true);
 
         if defer_heavy_prefetch {
             // While scrubbing rapidly, pre-warm fast ahead thumbnails in scroll direction so
             // upcoming photos already have 0ms thumbnails in RAM without saturating CPU with HD decodes.
-            let ahead_thumbs =
-                compute_directional_thumbnail_indices(index, direction, entries.len(), 12, 2);
+            let ahead_thumbs = compute_directional_thumbnail_indices(
+                index,
+                direction,
+                entries.len(),
+                MAX_DIRECTIONAL_AHEAD,
+                2,
+            );
             for r_idx in ahead_thumbs {
                 let entry = &entries[r_idx];
                 let version = entry.version_for_layer(entry.default_layer());
@@ -388,8 +405,13 @@ impl CacheEngine {
         );
         for n_idx in neighbors {
             let entry = &entries[n_idx];
-            let version = entry.version_for_layer(entry.default_layer());
             let p = entry.primary_path().to_path_buf();
+            // Video frames have their own bounded streaming session and must never evict or
+            // compete with image L2 DisplayProxy frames during directional photo prefetch.
+            if is_video_path(&p) {
+                continue;
+            }
+            let version = entry.version_for_layer(entry.default_layer());
             let k = CacheKey::new(
                 p,
                 version.mtime_secs,
@@ -401,8 +423,13 @@ impl CacheEngine {
         }
 
         // 4. Ahead-biased + radial thumbnails for instant zero-black-screen scrubbing & filmstrip
-        let ahead_thumbs =
-            compute_directional_thumbnail_indices(index, direction, entries.len(), 20, 4);
+        let ahead_thumbs = compute_directional_thumbnail_indices(
+            index,
+            direction,
+            entries.len(),
+            MAX_DIRECTIONAL_AHEAD,
+            MAX_DIRECTIONAL_BEHIND,
+        );
         for r_idx in ahead_thumbs {
             let entry = &entries[r_idx];
             let version = entry.version_for_layer(entry.default_layer());

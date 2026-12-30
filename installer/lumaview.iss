@@ -3,11 +3,11 @@
 ; full camera RAW + standard image Open With & Default Apps registration,
 ; and clean uninstallation.
 
-#define MyAppName "LumaView"
+#define MyAppName "LumaView 图片查看器"
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
-#define MyAppPublisher "LumaView Contributors"
+#define MyAppPublisher "LumaView 开发团队"
 #define MyAppExeName "lumaview.exe"
 #define MyAppId "LumaView"
 
@@ -16,6 +16,9 @@ AppId={{8E74A2B1-5C3D-4F90-B12A-67E4D91C8F02}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
+AppComments=原生 Windows 相机 RAW 与图片查看器
+AppCopyright=Copyright (c) LumaView
+VersionInfoDescription=LumaView 图片查看器安装程序
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
@@ -113,6 +116,31 @@ Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open\command"; Value
 #emit RegisterExt("erf")
 #emit RegisterExt("mrw")
 #emit RegisterExt("x3f")
+
+; Video containers. The playback backend determines the actual codec support.
+#emit RegisterExt("mp4")
+#emit RegisterExt("m4v")
+#emit RegisterExt("mov")
+#emit RegisterExt("qt")
+#emit RegisterExt("mkv")
+#emit RegisterExt("webm")
+#emit RegisterExt("avi")
+#emit RegisterExt("ts")
+#emit RegisterExt("mts")
+#emit RegisterExt("m2ts")
+#emit RegisterExt("mpg")
+#emit RegisterExt("mpeg")
+#emit RegisterExt("vob")
+#emit RegisterExt("3gp")
+#emit RegisterExt("3g2")
+#emit RegisterExt("ogv")
+#emit RegisterExt("mxf")
+#emit RegisterExt("wmv")
+#emit RegisterExt("asf")
+#emit RegisterExt("flv")
+#emit RegisterExt("f4v")
+#emit RegisterExt("braw")
+#emit RegisterExt("r3d")
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--first-run-prompt"; Description: "启动 {#MyAppName} 并设置默认图片打开方式"; Flags: nowait postinstall skipifsilent runasoriginaluser

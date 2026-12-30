@@ -3390,6 +3390,7 @@ dependencies = [
  "kamadak-exif",
  "log",
  "lumaview-core",
+ "lumaview-media",
  "memmap2",
  "moxcms 0.9.3",
  "rawler",
@@ -3413,6 +3414,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.27",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "lumaview-media"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -3441,6 +3453,7 @@ dependencies = [
  "lumaview-cache",
  "lumaview-codec",
  "lumaview-core",
+ "lumaview-media",
  "lumaview-platform-win",
  "mimalloc",
  "parking_lot",

@@ -91,12 +91,20 @@ impl LumaViewApp {
     }
 
     pub fn rescan_current_dir(&mut self, cx: &mut Context<Self>) {
-        let Some(dir) = self.current_dir.clone() else {
-            return;
-        };
         let target_file = self
             .active_entry()
             .map(|entry| entry.path_for_layer(self.state.active_layer).to_path_buf());
+        self.rescan_selecting_path(target_file, cx);
+    }
+
+    pub fn rescan_selecting_path(
+        &mut self,
+        target_file: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dir) = self.current_dir.clone() else {
+            return;
+        };
         self.start_async_scan(dir, target_file, false, cx);
     }
 
@@ -125,7 +133,7 @@ impl LumaViewApp {
                         if entries.is_empty() {
                             app.clear_thumb_atlas();
                             app.clear_navigation();
-                            app.show_toast("当前目录未找到支持的图片或 RAW 文件", None, cx);
+                            app.show_toast("当前目录未找到支持的图片、RAW 或视频文件", None, cx);
                             cx.notify();
                             return;
                         }
