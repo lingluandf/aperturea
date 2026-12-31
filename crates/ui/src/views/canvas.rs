@@ -74,13 +74,6 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tiles = self.render_zoom_tiles(cx);
-        let can_pan = self.can_pan_current_photo();
-        // NOTE: gpui_platform_windows 0.3.0 does not map OpenHand/ClosedHand (`cursor_grab` /
-        // `cursor_grabbing`) and falls back to `IDC_ARROW`. Use `.cursor_pointer()` (`IDC_HAND`)
-        // so Windows reliably shows the native hand cursor whenever panning or dragging!
-        let show_hand_cursor = can_pan
-            || self.slider_dragging
-            || (self.canvas_dragging && self.active_entry().is_some());
         let mut root = div()
             .id("main-canvas")
             .flex_1()
@@ -91,7 +84,6 @@ impl LumaViewApp {
             .flex()
             .items_center()
             .justify_center()
-            .when(show_hand_cursor, |el| el.cursor_pointer())
             // Reference-grade cursor-anchored wheel & Precision Touchpad zoom (images only)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
                 if this.current_video_path().is_some() {
@@ -175,6 +167,7 @@ impl LumaViewApp {
                     this.drag_pan_start = (this.pan_x.value(), this.pan_y.value());
                     this.pan_velocity = (0.0, 0.0);
                     this.last_pan_move_at = std::time::Instant::now();
+                    this.sync_native_hand_cursor();
                     cx.notify();
                 }),
             )
@@ -248,6 +241,7 @@ impl LumaViewApp {
                         this.video_player.end_scrub();
                         cx.notify();
                     }
+                    this.sync_native_hand_cursor();
                 }),
             );
 
@@ -882,16 +876,17 @@ impl LumaViewApp {
                     |el| el.child(self.render_loading_preview(palette, pane_w, pane_h)),
                 )
                 .when_some(photo, |el, p| {
+                    let dpi = self.display_scale_factor.max(1.0);
                     let iw = p.display_frame.width.max(1) as f32;
                     let ih = p.display_frame.height.max(1) as f32;
-                    let pane_fit = (pane_w / iw).min(pane_h / ih).min(1.0);
+                    let pane_fit = ((pane_w * dpi) / iw).min((pane_h * dpi) / ih).min(1.0);
                     let z = if shared_zoom_fit {
                         pane_fit
                     } else {
                         shared_zoom
                     };
-                    let dw = (iw * z).max(8.0);
-                    let dh = (ih * z).max(8.0);
+                    let dw = (iw * z / dpi).max(8.0);
+                    let dh = (ih * z / dpi).max(8.0);
                     let pane_box_w = ((self.canvas_size.0 - 16.0) * 0.5).max(120.0);
                     let pane_left = (pane_box_w - dw) * 0.5 + shared_ox;
                     let pane_top = 44.0 + (pane_h - dh) * 0.5 + shared_oy;

@@ -6,9 +6,10 @@
 use gpui::prelude::*;
 use gpui::{Context, div, px, rgb};
 use lumaview_core::state::ComparePane;
+use lumaview_platform_win::display::reveal_in_explorer;
 
 use crate::app::{LumaViewApp, format_file_size, format_video_clock};
-use crate::components::button::icon_button;
+use crate::components::button::{icon_button, svg_icon};
 use crate::icons;
 use crate::theme::{ThemePalette, with_alpha};
 
@@ -19,7 +20,7 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.inspector_presence.progress();
-        let width = 304.0 * p;
+        let outer_w = 326.0 * p;
         let slide_x = (1.0 - p) * 28.0;
 
         let viewing_left = self
@@ -38,20 +39,20 @@ impl LumaViewApp {
             self.current_photo.as_ref()
         };
 
-        let header_title = if entry.is_some_and(|e| e.is_video()) {
-            "视频信息"
-        } else {
-            "照片信息与直方图"
-        };
+        let is_video = entry.is_some_and(|e| e.is_video());
+        let header_title = if is_video { "视频信息" } else { "信息" };
 
+        // Two-tone elevated floating card header (matching Windows 11 Photos info card)
         let header = div()
             .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(11.0))
+            .bg(palette.surface_elevated)
+            .border_b_1()
+            .border_color(palette.border_subtle)
             .flex()
             .items_center()
             .justify_between()
-            .pb(px(10.0))
-            .border_b_1()
-            .border_color(palette.border_subtle)
             .child(
                 div()
                     .flex()
@@ -62,7 +63,7 @@ impl LumaViewApp {
                     })
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(px(14.5))
                             .text_color(palette.text_primary)
                             .child(header_title),
                     ),
@@ -70,7 +71,7 @@ impl LumaViewApp {
             .child(
                 icon_button("btn-x-inspector", icons::ICON_WIN_CLOSE, false, palette)
                     .on_hover(cx.listener(|this, hovered, _, cx| {
-                        this.set_hover_tooltip(*hovered, "关闭详情栏", Some("I"), cx);
+                        this.set_hover_tooltip(*hovered, "关闭信息卡", Some("I"), cx);
                     }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.inspector_presence.close();
@@ -83,10 +84,98 @@ impl LumaViewApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .pt(px(10.0))
+            .px(px(16.0))
+            .pt(px(12.0))
+            .pb(px(18.0))
             .flex()
             .flex_col()
             .gap(px(12.0));
+
+        // 4-column quick-action strip at top of Info Card (matching Windows 11 Photos!)
+        if entry.is_some() {
+            let action_tile = |id: &'static str, icon: &'static [u8], label: &'static str, disabled: bool| {
+                let fg = if disabled {
+                    palette.text_muted
+                } else {
+                    palette.text_primary
+                };
+                let hover_bg = palette.pill_hover;
+                div()
+                    .id(id)
+                    .flex_1()
+                    .py(px(7.0))
+                    .px(px(2.0))
+                    .rounded(px(7.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .when(!disabled, |el| {
+                        el.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                    })
+                    .when(disabled, |el| el.opacity(0.38))
+                    .child(svg_icon(icon, 15.0, fg))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(if disabled {
+                                palette.text_muted
+                            } else {
+                                palette.text_secondary
+                            })
+                            .child(label),
+                    )
+            };
+
+            scroll_body = scroll_body.child(
+                div()
+                    .w_full()
+                    .pb(px(10.0))
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(
+                        action_tile("insp-act-rename", icons::ICON_PENCIL, "重命名", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
+                    )
+                    .child(
+                        action_tile("insp-act-copypath", icons::ICON_LINK_PATH, "复制路径", false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(e) = this.active_entry() {
+                                    let p = e
+                                        .path_for_layer(this.state.active_layer)
+                                        .display()
+                                        .to_string();
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        let _ = cb.set_text(p);
+                                        this.show_toast("已复制文件路径到剪贴板", None, cx);
+                                    }
+                                }
+                            })),
+                    )
+                    .child(
+                        action_tile("insp-act-reveal", icons::ICON_FOLDER, "打开位置", false)
+                            .on_click(cx.listener(|this, _, _, _cx| {
+                                if let Some(e) = this.active_entry() {
+                                    let _ = reveal_in_explorer(
+                                        e.path_for_layer(this.state.active_layer),
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        action_tile("insp-act-save", icons::ICON_SAVE, "另存为", is_video)
+                            .when(!is_video, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_visible_dialog(cx);
+                                }))
+                            }),
+                    ),
+            );
+        }
 
         // 2-Up Side-by-Side Sharpness summary when compare mode is active
         if let Some(cmp) = self.state.compare {
@@ -334,10 +423,106 @@ impl LumaViewApp {
 
         let mut rows = div().flex().flex_col().gap(px(1.0));
         if let Some(e) = entry {
+            let full_path = e
+                .path_for_layer(self.state.active_layer)
+                .to_path_buf();
+            let folder_display = full_path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| full_path.display().to_string());
+
+            // Filename block with inline pencil rename button (matching Windows 11 Photos!)
             rows = rows
-                .child(info_row("文件", e.display_name().to_owned()))
+                .child(
+                    div()
+                        .w_full()
+                        .py(px(5.0))
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(palette.text_muted)
+                                        .child("文件名"),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .text_color(palette.text_primary)
+                                        .child(e.display_name().to_owned()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("insp-inline-rename")
+                                .flex_shrink_0()
+                                .size(px(26.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover({
+                                    let h = palette.pill_hover;
+                                    move |s| s.bg(h)
+                                })
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    this.set_hover_tooltip(*hovered, "重命名文件", Some("F2"), cx);
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx)))
+                                .child(svg_icon(icons::ICON_PENCIL, 13.5, palette.text_secondary)),
+                        ),
+                )
                 .child(info_row("格式", e.badge_label()))
                 .child(info_row("体积", format_file_size(e.size_bytes)));
+
+            // Clickable accent-blue folder location link (opens Explorer highlighting this file!)
+            let reveal_target = full_path.clone();
+            rows = rows.child(
+                div()
+                    .w_full()
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_muted)
+                            .child("文件夹位置"),
+                    )
+                    .child(
+                        div()
+                            .id("insp-folder-link")
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(palette.accent)
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                this.set_hover_tooltip(*hovered, "点击在资源管理器中定位文件", None, cx);
+                            }))
+                            .on_click(move |_, _, _| {
+                                let _ = reveal_in_explorer(&reveal_target);
+                            })
+                            .child(folder_display),
+                    ),
+            );
         }
         if let Some(p) = active_photo {
             rows = rows.child(info_row(
@@ -397,12 +582,17 @@ impl LumaViewApp {
         }
         scroll_body = scroll_body.child(rows);
 
-        let content = div()
-            .w(px(304.0))
+        // Floating rounded card inside darkroom canvas backdrop (matching Windows 11 Photos)
+        let card = div()
+            .w(px(310.0))
             .h_full()
-            .pl(px(16.0 + slide_x))
-            .pr(px(16.0))
-            .py(px(12.0))
+            .ml(px(slide_x))
+            .rounded(px(10.0))
+            .overflow_hidden()
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_lg()
             .flex()
             .flex_col()
             .opacity(p)
@@ -411,13 +601,14 @@ impl LumaViewApp {
 
         div()
             .id("inspector-drawer")
-            .w(px(width))
+            .w(px(outer_w))
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
-            .bg(palette.surface)
-            .border_l_1()
-            .border_color(palette.border)
-            .child(content)
+            .bg(palette.canvas_bg)
+            .pl(px(6.0))
+            .pr(px(10.0))
+            .py(px(10.0))
+            .child(card)
     }
 }

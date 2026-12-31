@@ -33,6 +33,7 @@ use lumaview_core::scanner::{ActiveLayer, PhotoEntry};
 use lumaview_core::state::{ComparePane, TransformState, ViewerState, validate_windows_stem};
 use lumaview_media::{VideoPlayer, VideoPlayerEvent};
 use lumaview_platform_win::associations::{ExtensionAssocStatus, query_association_status};
+use lumaview_platform_win::cursor::{HandCursorMode, apply_hand_cursor_override};
 use lumaview_platform_win::display::read_primary_monitor_icc;
 use lumaview_platform_win::editors::{ExternalEditor, discover_installed_editors};
 use lumaview_platform_win::single_instance::SingleInstanceServer;
@@ -1403,6 +1404,52 @@ impl LumaViewApp {
             .unwrap_or(CameraBrandHint::Generic);
         brand_accent(hint)
     }
+
+    /// Computes and applies the native Win32 two-state hand cursor (Open Palm ✋ / Closed Grab ✊)
+    /// modeled directly after Windows 11 Photos, yielding cleanly to GPUI's native pointers over
+    /// buttons, menus, modals, sliders, titlebar, statusbar, and resize borders.
+    pub fn sync_native_hand_cursor(&self) {
+        let mode = if self.has_blocking_overlay() || self.outbound_drag_active {
+            HandCursorMode::Default
+        } else if (self.canvas_dragging && self.can_pan_current_photo()) || self.filmstrip_dragging
+        {
+            HandCursorMode::ClosedHand
+        } else if self.slider_dragging
+            || self.filmstrip_scrollbar_dragging
+            || self.video_player.is_scrubbing()
+            || self.active_tooltip.is_some()
+        {
+            HandCursorMode::Default
+        } else {
+            let (px_x, px_y) = self.pointer_pos;
+            let (fs_left, fs_top, fs_w) = *self.filmstrip_viewport_bounds.lock();
+            let fs_scrollable = self.filmstrip_presence.is_open()
+                && !self.state.entries.is_empty()
+                && crate::interaction::filmstrip_max_scroll(self.state.entries.len(), fs_w) > 1.0;
+            let in_filmstrip = fs_scrollable
+                && px_x >= fs_left
+                && px_x <= fs_left + fs_w
+                && px_y >= fs_top
+                && px_y <= fs_top + crate::interaction::FILMSTRIP_TILE_H + 8.0;
+
+            let top_offset = if self.is_fullscreen && !self.fullscreen_chrome_presence.should_render() {
+                0.0
+            } else {
+                48.0
+            };
+            let in_canvas = px_x >= 0.0
+                && px_x < self.canvas_size.0
+                && px_y >= top_offset
+                && px_y < top_offset + self.canvas_size.1;
+
+            if in_filmstrip || (in_canvas && self.can_pan_current_photo()) {
+                HandCursorMode::OpenHand
+            } else {
+                HandCursorMode::Default
+            }
+        };
+        apply_hand_cursor_override(mode, self.display_scale_factor);
+    }
 }
 
 impl Focusable for LumaViewApp {
@@ -1560,7 +1607,15 @@ impl Render for LumaViewApp {
         let vp_w = f32::from(vp.width).max(320.0);
         let vp_h = f32::from(vp.height).max(240.0);
         self.viewport_size = (vp_w, vp_h);
-        self.display_scale_factor = window.scale_factor().max(1.0);
+        let new_dpi = window.scale_factor().max(1.0);
+        if (new_dpi - self.display_scale_factor).abs() > 0.01 {
+            self.display_scale_factor = new_dpi;
+            if self.zoom_fit_mode && !self.zoom_fit_animating {
+                let fit = self.compute_fit_zoom();
+                self.snap_zoom_to(fit);
+            }
+        }
+        self.sync_native_hand_cursor();
 
         let show_chrome = !self.is_fullscreen
             || self.fullscreen_chrome_presence.should_render()
@@ -1572,7 +1627,7 @@ impl Render for LumaViewApp {
         } else {
             0.0
         };
-        let inspector_w = self.inspector_presence.progress() * 304.0;
+        let inspector_w = self.inspector_presence.progress() * 326.0;
         self.canvas_size = (
             (vp_w - inspector_w).max(240.0),
             (vp_h - top_h - bottom_h - filmstrip_h).max(200.0),
@@ -1656,10 +1711,7 @@ impl Render for LumaViewApp {
             None
         };
 
-        let root_hand_cursor = self.slider_dragging
-            || self.filmstrip_dragging
-            || self.filmstrip_scrollbar_dragging
-            || (self.canvas_dragging && self.can_pan_current_photo());
+        let root_hand_cursor = self.slider_dragging || self.filmstrip_scrollbar_dragging;
 
         div()
             .id("lumaview-root")
@@ -1680,6 +1732,7 @@ impl Render for LumaViewApp {
                 let y = f32::from(ev.position.y);
                 let moved = (x - this.pointer_pos.0).hypot(y - this.pointer_pos.1);
                 this.pointer_pos = (x, y);
+                this.sync_native_hand_cursor();
 
                 // Wake auto-hidden Video HUD on purposeful pointer motion
                 if this.current_video_path().is_some() && moved > 2.5 {
@@ -1830,6 +1883,7 @@ impl Render for LumaViewApp {
                         this.video_player.end_scrub();
                         cx.notify();
                     }
+                    this.sync_native_hand_cursor();
                 }),
             )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {

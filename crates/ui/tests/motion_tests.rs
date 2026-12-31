@@ -212,21 +212,21 @@ fn test_wheel_zoom_curve_touchpad_normalization_and_1to1_pan_edge_reanchor() {
     assert!(!snap1);
     assert!((z1 - WHEEL_ZOOM_BASE).abs() < 0.001);
 
-    // Precision Touchpad micro-tick (0.3 lines = 0.1 notch) -> gentle ~2.26% step, NEVER explodes!
+    // Precision Touchpad micro-tick (0.3 lines = 0.1 notch) -> gentle ~1.1% step, NEVER explodes!
     let tp_notches = normalize_wheel_lines_to_notches(0.3);
     let (z_tp, _) = compute_wheel_zoom_target(1.0, 0.30, tp_notches, 0.10, MAX_ZOOM_FACTOR);
-    assert!(z_tp > 1.01 && z_tp < 1.04, "touchpad micro-tick must scale gently, got {z_tp}");
+    assert!(z_tp > 1.005 && z_tp < 1.03, "touchpad micro-tick must scale gently, got {z_tp}");
     assert!((normalize_wheel_pixels_to_notches(100.0) - 1.0).abs() < 0.001);
 
     // Zooming OUT across fit_zoom from above magnetically snaps cleanly to Fit-to-Window
-    let (z_fit, snapped) = compute_wheel_zoom_target(0.36, 0.30, -1.0, 0.10, MAX_ZOOM_FACTOR);
+    let (z_fit, snapped) = compute_wheel_zoom_target(0.33, 0.30, -1.0, 0.10, MAX_ZOOM_FACTOR);
     assert!(snapped);
     assert!((z_fit - 0.30).abs() < 0.001);
 
     // Continuing to zoom OUT from exact fit smoothly goes below fit without getting stuck
     let (z_below, snapped_below) = compute_wheel_zoom_target(0.30, 0.30, -1.0, 0.10, MAX_ZOOM_FACTOR);
     assert!(!snapped_below);
-    assert!((z_below - 0.24).abs() < 0.005);
+    assert!((z_below - (0.30 / WHEEL_ZOOM_BASE)).abs() < 0.005);
 
     // 1:1 pan drag tracks exact pointer delta and re-anchors immediately upon hitting edge
     let (pan, origin, start) =

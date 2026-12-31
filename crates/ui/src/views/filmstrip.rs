@@ -250,8 +250,6 @@ impl LumaViewApp {
             .h(px(FILMSTRIP_TILE_H + 6.0))
             .relative()
             .overflow_hidden()
-            // gpui_platform_windows 0.3.0 maps OpenHand/ClosedHand to IDC_ARROW; use IDC_HAND.
-            .when(scrollable, |el| el.cursor_pointer())
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
                 cx.stop_propagation();
                 let delta = match ev.delta {
@@ -287,6 +285,7 @@ impl LumaViewApp {
                     this.filmstrip_inertia_active = false;
                     this.filmstrip_velocity = 0.0;
                     this.last_filmstrip_move_at = Instant::now();
+                    this.sync_native_hand_cursor();
                     cx.notify();
                 }),
             )
@@ -355,6 +354,7 @@ impl LumaViewApp {
             };
 
             let border_w = if is_active || is_pinned_left { 2.0 } else { 1.0 };
+            let inner_mat_pad = if is_active || is_pinned_left { 2.0 } else { 0.0 };
             let border_color = if is_active {
                 palette.accent
             } else if is_pinned_left {
@@ -362,10 +362,17 @@ impl LumaViewApp {
             } else {
                 palette.border_subtle
             };
+            let mat_bg = if palette.is_dark {
+                gpui::rgb(0x363A42)
+            } else {
+                gpui::rgb(0xD8DDE6)
+            };
 
             let left_px = center_offset + FILMSTRIP_PAD_X + idx as f32 * FILMSTRIP_PITCH - scroll_px;
             let entry_for_drag = entry.clone();
 
+            // Restrained Windows 11 Photos double-ring active frame (2px blue ring + 2px neutral mat),
+            // seamless on darkroom canvas with zero loud glow or scale-pop jitter!
             let mut tile = div()
                 .id(("filmstrip-item", idx))
                 .absolute()
@@ -373,16 +380,20 @@ impl LumaViewApp {
                 .top(px(3.0))
                 .w(px(FILMSTRIP_TILE_W))
                 .h(px(FILMSTRIP_TILE_H))
-                .rounded(px(7.0))
+                .p(px(inner_mat_pad))
+                .rounded(px(5.0))
                 .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_center()
-                .cursor_pointer()
-                .bg(palette.canvas_bg)
+                .bg(if is_active || is_pinned_left {
+                    mat_bg
+                } else {
+                    palette.canvas_bg
+                })
                 .border(px(border_w))
                 .border_color(border_color)
-                .opacity(if is_active { 1.0 } else { 0.80 })
+                .opacity(if is_active { 1.0 } else { 0.82 })
                 .hover({
                     let accent = palette.accent;
                     move |s| s.opacity(1.0).border_color(with_alpha(accent, 0.85))
@@ -409,6 +420,7 @@ impl LumaViewApp {
                         this.filmstrip_inertia_active = false;
                         this.filmstrip_velocity = 0.0;
                         this.last_filmstrip_move_at = Instant::now();
+                        this.sync_native_hand_cursor();
                     }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -423,8 +435,9 @@ impl LumaViewApp {
                 }));
 
             if let Some(t_img) = thumb_img {
-                let inner_w = (FILMSTRIP_TILE_W - border_w * 2.0).max(8.0);
-                let inner_h = (FILMSTRIP_TILE_H - border_w * 2.0).max(8.0);
+                let inset = (border_w + inner_mat_pad) * 2.0;
+                let inner_w = (FILMSTRIP_TILE_W - inset).max(8.0);
+                let inner_h = (FILMSTRIP_TILE_H - inset).max(8.0);
                 let size = t_img.size(0);
                 let fw = size.width.0.max(1) as f32;
                 let fh = size.height.0.max(1) as f32;
@@ -541,16 +554,12 @@ impl LumaViewApp {
             );
         }
 
-        let mut card = div()
+        // Seamless Windows 11 Photos strip: merges cleanly into canvas_bg with zero heavy outer tray
+        let mut strip_body = div()
             .w_full()
-            .rounded(px(11.0))
-            .bg(with_alpha(palette.surface, 0.96 * p))
-            .border_1()
-            .border_color(with_alpha(palette.border, 0.9 * p))
-            .shadow_md()
             .flex()
             .flex_col()
-            .py(px(4.0))
+            .py(px(3.0))
             .opacity(p)
             .child(track);
 
@@ -569,11 +578,11 @@ impl LumaViewApp {
             };
             let active_marker_x = active_marker_ratio * (sb_w - 4.0).max(0.0);
 
-            card = card.child(
+            strip_body = strip_body.child(
                 div()
                     .id("filmstrip-scrollbar")
                     .mx(px(14.0))
-                    .mt(px(2.0))
+                    .mt(px(3.0))
                     .h(px(12.0))
                     .relative()
                     .flex()
@@ -636,13 +645,13 @@ impl LumaViewApp {
             .h(px(height))
             .w_full()
             .flex_shrink_0()
-            .px(px(12.0))
+            .px(px(6.0))
             .pb(px(4.0))
             .pt(px(slide_y))
             .overflow_hidden()
             .flex()
             .items_end()
             .bg(palette.canvas_bg)
-            .child(card)
+            .child(strip_body)
     }
 }

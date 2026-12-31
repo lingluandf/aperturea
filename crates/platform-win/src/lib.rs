@@ -6,6 +6,7 @@
 //! - Single-instance Win32 Named Pipe forwarding
 
 pub mod associations;
+pub mod cursor;
 pub mod display;
 pub mod drag;
 pub mod editors;

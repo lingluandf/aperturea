@@ -8,7 +8,8 @@ use lumaview_core::scanner::{ActiveLayer, SortKey, SortOrder};
 use lumaview_platform_win::display::reveal_in_explorer;
 
 use crate::app::{ActiveMenu, ActiveSubmenu, LumaViewApp};
-use crate::components::button::{menu_divider, menu_item_row, menu_item_row_danger};
+use crate::components::button::{menu_divider, menu_item_row, svg_icon};
+use crate::icons;
 use crate::interaction::compute_submenu_layout;
 use crate::theme::{ThemePalette, with_alpha};
 
@@ -53,7 +54,7 @@ impl LumaViewApp {
                 self.context_menu_pos.0,
                 self.context_menu_pos
                     .1
-                    .clamp(52.0, (self.viewport_size.1 - 332.0).max(52.0)),
+                    .clamp(52.0, (self.viewport_size.1 - 434.0).max(52.0)),
             ),
             ActiveMenu::None => (0.0, 0.0),
         };
@@ -65,7 +66,7 @@ impl LumaViewApp {
             .p(px(5.0))
             .rounded(px(10.0))
             .overflow_hidden()
-            .bg(with_alpha(palette.surface, 0.98 * p))
+            .bg(with_alpha(palette.surface, 0.99 * p))
             .border_1()
             .border_color(with_alpha(palette.border, p))
             .shadow_lg()
@@ -333,16 +334,154 @@ impl LumaViewApp {
             }
             ActiveMenu::ContextMenu => {
                 let is_video = self.current_video_path().is_some();
+                let quick_tile = |id: &'static str,
+                                  icon: &'static [u8],
+                                  label: &'static str,
+                                  danger: bool| {
+                    let fg = if danger {
+                        gpui::rgb(0xFF6B6B)
+                    } else {
+                        palette.text_primary
+                    };
+                    let hover_bg = if danger {
+                        palette.danger_hover
+                    } else {
+                        palette.pill_hover
+                    };
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .h(px(52.0))
+                        .rounded(px(7.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .child(svg_icon(icon, 16.0, fg))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(fg)
+                                .child(label),
+                        )
+                };
+
+                // Windows 11 Photos-inspired 4-column top quick-action strip
+                let mut quick_bar = div()
+                    .w_full()
+                    .px(px(2.0))
+                    .py(px(2.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0));
+
                 if !is_video {
-                    primary = primary.child(
-                        menu_item_row("ctx-sub-transform", "预览变换 (镜像 / 翻转 / 旋转)", None, false, true, palette)
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    quick_bar = quick_bar
+                        .child(
+                            quick_tile("ctx-q-copy", icons::ICON_COPY, "复制", false)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_image_to_clipboard(cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            quick_tile("ctx-q-rotate", icons::ICON_ROTATE_CW, "旋转", false)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.apply_transform_action(|t| t.rotate_cw(), "rotate", cx);
+                                    this.close_menus(cx);
+                                })),
+                        );
+                } else {
+                    quick_bar = quick_bar
+                        .child(
+                            quick_tile("ctx-q-copypath", icons::ICON_LINK_PATH, "复制路径", false)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(entry) = this.active_entry() {
+                                        let p = entry
+                                            .path_for_layer(this.state.active_layer)
+                                            .display()
+                                            .to_string();
+                                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                                            let _ = cb.set_text(p);
+                                            this.show_toast("已复制文件路径到剪贴板", None, cx);
+                                        }
+                                    }
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            quick_tile("ctx-q-reveal", icons::ICON_FOLDER, "打开位置", false)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(entry) = this.active_entry() {
+                                        let _ = reveal_in_explorer(
+                                            entry.path_for_layer(this.state.active_layer),
+                                        );
+                                    }
+                                    this.close_menus(cx);
+                                })),
+                        );
+                }
+
+                quick_bar = quick_bar
+                    .child(
+                        quick_tile("ctx-q-rename", icons::ICON_PENCIL, "重命名", false)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
                                 if *hovered {
-                                    this.open_submenu_directed(ActiveSubmenu::Transform, flip_left, cx);
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
                                 }
                             }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_submenu_directed(ActiveSubmenu::Transform, flip_left, cx);
+                            .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
+                    )
+                    .child(
+                        quick_tile("ctx-q-delete", icons::ICON_TRASH, "删除", true)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menus(cx);
+                                this.request_delete_current(cx);
+                            })),
+                    );
+
+                primary = primary.child(quick_bar).child(menu_divider(palette));
+
+                // Group 1: Save / Open With / Copy Path / Reveal in Explorer
+                if !is_video {
+                    primary = primary.child(
+                        menu_item_row("ctx-save-vis", "另存当前视图...", Some("Ctrl+S"), false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menus(cx);
+                                this.save_visible_dialog(cx);
                             })),
                     );
                 }
@@ -358,45 +497,26 @@ impl LumaViewApp {
                                 this.open_submenu_directed(ActiveSubmenu::OpenWith, flip_left, cx);
                             })),
                     )
-                    .child(menu_divider(palette));
-
-                if !is_video {
-                    primary = primary
-                        .child(
-                            menu_item_row("ctx-copy-img", "复制当前图像到剪贴板", Some("Ctrl+C"), false, false, palette)
-                                .on_hover(cx.listener(|this, hovered, _, cx| {
-                                    if *hovered {
-                                        this.maybe_close_submenu_on_non_sub_hover(cx);
-                                    }
-                                }))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.copy_image_to_clipboard(cx);
-                                    this.close_menus(cx);
-                                })),
-                        )
-                        .child(
-                            menu_item_row("ctx-save-vis", "另存当前视图...", Some("Ctrl+S"), false, false, palette)
-                                .on_hover(cx.listener(|this, hovered, _, cx| {
-                                    if *hovered {
-                                        this.maybe_close_submenu_on_non_sub_hover(cx);
-                                    }
-                                }))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_menus(cx);
-                                    this.save_visible_dialog(cx);
-                                })),
-                        );
-                }
-
-                primary = primary
                     .child(
-                        menu_item_row("ctx-rename", "重命名", Some("F2"), false, false, palette)
+                        menu_item_row("ctx-copy-path", "复制为路径", None, false, false, palette)
                             .on_hover(cx.listener(|this, hovered, _, cx| {
                                 if *hovered {
                                     this.maybe_close_submenu_on_non_sub_hover(cx);
                                 }
                             }))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(entry) = this.active_entry() {
+                                    let p = entry
+                                        .path_for_layer(this.state.active_layer)
+                                        .display()
+                                        .to_string();
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        let _ = cb.set_text(p);
+                                        this.show_toast("已复制文件路径到剪贴板", None, cx);
+                                    }
+                                }
+                                this.close_menus(cx);
+                            })),
                     )
                     .child(
                         menu_item_row("ctx-reveal", "在资源管理器中显示", None, false, false, palette)
@@ -413,18 +533,114 @@ impl LumaViewApp {
                                 }
                                 this.close_menus(cx);
                             })),
-                    )
+                    );
+
+                // Group 2: Transform & 2-Up Compare (images only)
+                if !is_video {
+                    primary = primary
+                        .child(menu_divider(palette))
+                        .child(
+                            menu_item_row("ctx-sub-transform", "预览变换 (镜像 / 翻转 / 旋转)", None, false, true, palette)
+                                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.open_submenu_directed(ActiveSubmenu::Transform, flip_left, cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_submenu_directed(ActiveSubmenu::Transform, flip_left, cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("ctx-compare", "2-Up 双图对比", Some("C"), self.state.compare.is_some(), false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_compare_2up(cx);
+                                    this.close_menus(cx);
+                                })),
+                        );
+                }
+
+                // Group 3: Filmstrip, Slideshow, File Info (mirroring Windows 11 Photos bottom group)
+                primary = primary
                     .child(menu_divider(palette))
                     .child(
-                        menu_item_row_danger("ctx-delete", "移入回收站", Some("Del"), palette)
+                        menu_item_row(
+                            "ctx-filmstrip",
+                            if self.filmstrip_presence.is_open() {
+                                "隐藏电影胶片"
+                            } else {
+                                "显示电影胶片"
+                            },
+                            Some("G"),
+                            false,
+                            false,
+                            palette,
+                        )
+                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                            if *hovered {
+                                this.maybe_close_submenu_on_non_sub_hover(cx);
+                            }
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.video_auto_hid_filmstrip = false;
+                            this.filmstrip_presence.toggle();
+                            this.config.show_filmstrip = this.filmstrip_presence.is_open();
+                            this.persist_config();
+                            if this.filmstrip_presence.is_open() {
+                                this.center_filmstrip_on_active(false);
+                            }
+                            this.close_menus(cx);
+                        })),
+                    )
+                    .child(
+                        menu_item_row(
+                            "ctx-slideshow",
+                            if self.slideshow_running {
+                                "暂停幻灯片放映"
+                            } else {
+                                "开始幻灯片放映"
+                            },
+                            Some("F5"),
+                            self.slideshow_running,
+                            false,
+                            palette,
+                        )
+                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                            if *hovered {
+                                this.maybe_close_submenu_on_non_sub_hover(cx);
+                            }
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.state.entries.len() > 1 {
+                                this.slideshow_running = !this.slideshow_running;
+                                this.last_slideshow_tick = std::time::Instant::now();
+                                this.show_toast(
+                                    if this.slideshow_running {
+                                        "幻灯片播放：已开始"
+                                    } else {
+                                        "幻灯片播放：已暂停"
+                                    },
+                                    None,
+                                    cx,
+                                );
+                            }
+                            this.close_menus(cx);
+                        })),
+                    )
+                    .child(
+                        menu_item_row("ctx-info", "文件信息与直方图", Some("I"), self.inspector_presence.is_open(), false, palette)
                             .on_hover(cx.listener(|this, hovered, _, cx| {
                                 if *hovered {
                                     this.maybe_close_submenu_on_non_sub_hover(cx);
                                 }
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector_presence.toggle();
                                 this.close_menus(cx);
-                                this.request_delete_current(cx);
                             })),
                     );
             }

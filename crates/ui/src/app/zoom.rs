@@ -154,12 +154,20 @@ impl LumaViewApp {
         (w.max(1) as f32, h.max(1) as f32)
     }
 
-    pub(crate) fn single_photo_layout(&self, photo: &RenderedPhoto) -> ((f32, f32), (f32, f32)) {
+    pub(crate) fn display_size_for_zoom(&self, photo: &RenderedPhoto, zoom: f32) -> (f32, f32) {
         let (w, h) = self.photo_size(photo);
+        // Physical 1:1 pixel mapping matching Windows 11 Photos:
+        // zoom = 1.0 (100%) maps 1 image pixel -> 1 physical monitor pixel (1.0 / dpi logical px).
+        let inv_dpi = 1.0 / self.display_scale_factor.max(1.0);
+        ((w * zoom * inv_dpi).max(1.0), (h * zoom * inv_dpi).max(1.0))
+    }
+
+    pub(crate) fn single_photo_layout(&self, photo: &RenderedPhoto) -> ((f32, f32), (f32, f32)) {
         let scale = self.effective_zoom() * self.rotate_pulse.value().clamp(0.85, 1.05);
+        let (base_w, base_h) = self.display_size_for_zoom(photo, scale);
         let sx = self.flip_h_anim.value().clamp(0.05, 1.05);
         let sy = self.flip_v_anim.value().clamp(0.05, 1.05);
-        let display = ((w * scale * sx).max(1.0), (h * scale * sy).max(1.0));
+        let display = ((base_w * sx).max(1.0), (base_h * sy).max(1.0));
         let pan = (self.pan_x.value(), self.pan_y.value());
         (display, pan)
     }
@@ -555,8 +563,8 @@ impl LumaViewApp {
         let Some(photo) = &self.current_photo else {
             return (0.0, 0.0);
         };
-        let (w, h) = self.photo_size(photo);
-        clamp_pan_offset(pan, (w * zoom, h * zoom), self.active_pan_viewport())
+        let disp = self.display_size_for_zoom(photo, zoom);
+        clamp_pan_offset(pan, disp, self.active_pan_viewport())
     }
 
     /// Applies 1:1 cursor-locked pan tracking inside image bounds with gentle Apple-Photos-style
@@ -568,13 +576,12 @@ impl LumaViewApp {
         let Some(photo) = &self.current_photo else {
             return;
         };
-        let z = self.effective_zoom();
-        let (w, h) = self.photo_size(photo);
+        let disp = self.display_size_for_zoom(photo, self.effective_zoom());
         let next = compute_rubber_band_pan_drag(
             pointer,
             origin,
             self.drag_pan_start,
-            (w * z, h * z),
+            disp,
             self.active_pan_viewport(),
         );
         let now = std::time::Instant::now();
@@ -614,11 +621,10 @@ impl LumaViewApp {
             self.pan_inertia_active = false;
             return;
         };
-        let z = self.effective_zoom();
-        let (w, h) = self.photo_size(photo);
+        let disp = self.display_size_for_zoom(photo, self.effective_zoom());
         let vp = self.active_pan_viewport();
         let cur = (self.pan_x.value(), self.pan_y.value());
-        let clamped = clamp_pan_offset(cur, (w * z, h * z), vp);
+        let clamped = clamp_pan_offset(cur, disp, vp);
         let over_x = (cur.0 - clamped.0).abs() > 0.5;
         let over_y = (cur.1 - clamped.1).abs() > 0.5;
 
@@ -661,11 +667,10 @@ impl LumaViewApp {
             self.pan_inertia_active = false;
             return false;
         };
-        let z = self.effective_zoom();
-        let (w, h) = self.photo_size(photo);
+        let disp = self.display_size_for_zoom(photo, self.effective_zoom());
         let vp = self.active_pan_viewport();
-        let max_x = ((w * z - vp.0) * 0.5).max(0.0);
-        let max_y = ((h * z - vp.1) * 0.5).max(0.0);
+        let max_x = ((disp.0 - vp.0) * 0.5).max(0.0);
+        let max_y = ((disp.1 - vp.1) * 0.5).max(0.0);
 
         let (mut ax, mut ay) = (false, false);
         // Only integrate axes with active inertial velocity so diagonal release never clobbers
@@ -823,9 +828,10 @@ impl LumaViewApp {
         } else {
             (24.0, 16.0)
         };
-        let cw = (vp.0 - pad_w).max(100.0);
-        let ch = (vp.1 - pad_h).max(100.0);
-        (cw / iw).min(ch / ih).min(1.0)
+        let dpi = self.display_scale_factor.max(1.0);
+        let cw_phys = (vp.0 - pad_w).max(100.0) * dpi;
+        let ch_phys = (vp.1 - pad_h).max(100.0) * dpi;
+        (cw_phys / iw).min(ch_phys / ih).min(1.0)
     }
 
     pub fn effective_zoom(&self) -> f32 {
@@ -855,10 +861,9 @@ impl LumaViewApp {
         let Some(photo) = &self.current_photo else {
             return false;
         };
-        let z = self.target_zoom();
-        let (w, h) = self.photo_size(photo);
+        let disp = self.display_size_for_zoom(photo, self.target_zoom());
         let vp = self.active_pan_viewport();
-        w * z > vp.0 + 1.0 || h * z > vp.1 + 1.0
+        disp.0 > vp.0 + 1.0 || disp.1 > vp.1 + 1.0
     }
 
     pub fn is_unzoomed(&self) -> bool {

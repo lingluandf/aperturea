@@ -295,9 +295,9 @@ pub fn clamp_pan_offset(
     (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
 }
 
-/// Industry-standard geometric wheel zoom factor per physical mouse-wheel detent (`1.25x`),
-/// matching ImageGlass / qView / JPEGView / Lightroom / Windows Photos ergonomics.
-pub const WHEEL_ZOOM_BASE: f32 = 1.25;
+/// Fine multiplicative wheel zoom factor per physical mouse-wheel detent (`1.12x`),
+/// tuned directly from live Windows 11 Photos (`1.10x`) measurement for smooth precision control.
+pub const WHEEL_ZOOM_BASE: f32 = 1.12;
 pub const MAX_ZOOM_FACTOR: f32 = 16.0;
 
 /// Normalizes a scroll wheel / touchpad delta into detent notches:

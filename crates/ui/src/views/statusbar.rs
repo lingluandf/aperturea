@@ -46,13 +46,9 @@ impl LumaViewApp {
             .map(|a| a.metadata.compact_telemetry())
             .unwrap_or_default();
 
-        // While dragging slider, lock thumb directly to target_zoom() for 0ms cursor tracking;
-        // when released or animated by clicks, follow smooth effective_zoom() spring.
-        let display_zoom = if self.slider_dragging {
-            self.target_zoom()
-        } else {
-            self.effective_zoom()
-        };
+        // Match Windows 11 Photos: show the target zoom % and slider position immediately
+        // on click/double-click/wheel so the numeric readout stays steady while the canvas glides.
+        let display_zoom = self.target_zoom();
         let zoom_pct = (display_zoom * 100.0).round() as u32;
         let slider_t = zoom_to_slider_t(display_zoom);
         let track_w = 112.0f32;

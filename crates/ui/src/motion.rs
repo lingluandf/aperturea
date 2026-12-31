@@ -59,11 +59,12 @@ impl SpringConfig {
     }
 }
 
-/// Responsive log-zoom exponential ease-out rate (`lambda = 18.0 s^-1`, half-life ~38ms):
-/// moves ~14% on the very first 120Hz frame (~26% at 60Hz) for instant tactile feedback,
-/// glides smoothly to rest with zero overshoot, zero direction-reversal lag, and 100%
-/// frame-rate independence across 60Hz / 120Hz / 144Hz / 240Hz monitors.
-pub const ZOOM_EASE_RATE: f32 = 18.0;
+/// Responsive log-zoom exponential ease-out rate (`lambda = 13.5 s^-1`, half-life ~51ms,
+/// ~260–280ms visual settle matching measured Windows 11 Photos double-click curve):
+/// moves ~10.6% on the first 120Hz frame (~20% at 60Hz) for instant response, glides
+/// monotonically to rest (~95% by 220ms) with zero overshoot, zero direction-reversal lag,
+/// and 100% frame-rate independence across 60Hz / 120Hz / 144Hz / 240Hz displays.
+pub const ZOOM_EASE_RATE: f32 = 13.5;
 pub const ZOOM_EPSILON: f32 = 0.0004;
 
 /// Computes a hitch-free animation delta:

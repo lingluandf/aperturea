@@ -237,6 +237,7 @@ unsafe fn run_ole_copy_drag(payload: Vec<u8>) -> Result<DragOutcome, PlatformErr
     }
 
     unsafe {
+        #[link(name = "user32")]
         unsafe extern "system" {
             fn GetAsyncKeyState(vkey: i32) -> i16;
         }
