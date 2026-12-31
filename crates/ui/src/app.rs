@@ -155,11 +155,15 @@ pub struct LumaViewApp {
     pub last_pan_move_at: Instant,
     pub double_click_tracker: DoubleClickTracker,
     pub canvas_dragging: bool,
+    pub pan_drag_engaged: bool,
+    pub pan_drag_total_travel: f32,
     pub drag_origin: Option<(f32, f32)>,
     pub drag_pan_start: (f32, f32),
     pub drag_out_dispatched: bool,
     pub pending_drag_out: Option<(PhotoEntry, (f32, f32))>,
     pub slider_dragging: bool,
+    pub slider_drag_origin_x: f32,
+    pub slider_drag_engaged: bool,
     pub slider_track_bounds: Arc<Mutex<(f32, f32)>>,
     pub viewport_size: (f32, f32),
     pub canvas_size: (f32, f32),
@@ -352,11 +356,15 @@ impl LumaViewApp {
             last_pan_move_at: Instant::now(),
             double_click_tracker: DoubleClickTracker::new(),
             canvas_dragging: false,
+            pan_drag_engaged: false,
+            pan_drag_total_travel: 0.0,
             drag_origin: None,
             drag_pan_start: (0.0, 0.0),
             drag_out_dispatched: false,
             pending_drag_out: None,
             slider_dragging: false,
+            slider_drag_origin_x: 0.0,
+            slider_drag_engaged: false,
             slider_track_bounds: Arc::new(Mutex::new((1078.0, 112.0))),
             viewport_size: (1280.0, 820.0),
             canvas_size: (1280.0, 680.0),
@@ -1033,15 +1041,22 @@ impl LumaViewApp {
                 .step_exponential(dt, ZOOM_EASE_RATE, ZOOM_EPSILON);
             animating |= zoom_moving;
             if let Some(link) = self.zoom_pan_link {
-                if zoom_moving {
-                    let z = self.zoom_value();
-                    let raw_pan = link.pan_for_zoom(z);
-                    let (px, py) = self.clamp_pan_for_zoom(raw_pan, z);
-                    self.pan_x.snap_to(px);
-                    self.pan_y.snap_to(py);
-                } else {
-                    self.pan_x.snap_to(link.target_pan.0);
-                    self.pan_y.snap_to(link.target_pan.1);
+                let z = self.zoom_value();
+                let disp = self
+                    .current_photo
+                    .as_ref()
+                    .map(|p| self.display_size_for_zoom(p, z))
+                    .unwrap_or((1.0, 1.0));
+                let (px, py) = crate::interaction::compute_zoom_pan_for_frame(
+                    link,
+                    z,
+                    zoom_moving,
+                    disp,
+                    self.active_pan_viewport(),
+                );
+                self.pan_x.snap_to(px);
+                self.pan_y.snap_to(py);
+                if !zoom_moving {
                     self.zoom_pan_link = None;
                     if self.zoom_fit_animating {
                         self.zoom_fit_animating = false;
@@ -1315,14 +1330,8 @@ impl LumaViewApp {
                 }
             }
             "1" if !ctrl && has_photo && !is_video => self.zoom_to_actual(cx),
-            "=" | "+" if has_photo && !is_video => {
-                let z = self.target_zoom() * 1.25;
-                self.set_zoom_target(z, cx);
-            }
-            "-" if has_photo && !is_video => {
-                let z = self.target_zoom() / 1.25;
-                self.set_zoom_target(z, cx);
-            }
+            "=" | "+" if has_photo && !is_video => self.step_zoom_button(true, cx),
+            "-" if has_photo && !is_video => self.step_zoom_button(false, cx),
             "space" | "t" if has_photo && !is_video => self.cycle_active_layer(cx),
             "i" if has_photo => {
                 self.inspector_presence.toggle();
@@ -1827,9 +1836,19 @@ impl Render for LumaViewApp {
                 }
 
                 if this.slider_dragging {
-                    let (left, width) = *this.slider_track_bounds.lock();
-                    let target = slider_x_to_zoom(x, left, width);
-                    this.set_zoom_target_from_slider_drag(target, cx);
+                    if !this.slider_drag_engaged
+                        && crate::interaction::exceeds_slider_drag_threshold(
+                            this.slider_drag_origin_x,
+                            x,
+                        )
+                    {
+                        this.slider_drag_engaged = true;
+                    }
+                    if this.slider_drag_engaged {
+                        let (left, width) = *this.slider_track_bounds.lock();
+                        let target = slider_x_to_zoom(x, left, width);
+                        this.set_zoom_target_from_slider_drag(target, cx);
+                    }
                     return;
                 }
 
@@ -1844,10 +1863,34 @@ impl Render for LumaViewApp {
                     return;
                 }
 
-                // Single clean global zoomed-pan handler (1:1 inside bounds + soft edge rubber-band)
+                // Single clean global zoomed-pan handler (1:1 inside bounds + soft edge rubber-band,
+                // gated by a 4px dead-zone so double-click hand jitter never shoves the photo)
                 if this.canvas_dragging && this.can_pan_current_photo() && !ev.modifiers.alt {
                     this.double_click_tracker.on_mouse_move((x, y));
-                    this.apply_pan_drag((x, y), cx);
+                    if !this.pan_drag_engaged {
+                        if let Some(origin) = this.drag_origin
+                            && crate::interaction::exceeds_pan_drag_threshold(origin, (x, y))
+                        {
+                            this.pan_drag_engaged = true;
+                            this.pan_drag_total_travel = 0.0;
+                            this.zoom_pan_link = None;
+                            this.pan_inertia_active = false;
+                            this.pan_samples.clear();
+                            let px_now = this.pan_x.value();
+                            let py_now = this.pan_y.value();
+                            this.pan_x.snap_to(px_now);
+                            this.pan_y.snap_to(py_now);
+                            this.drag_origin = Some((x, y));
+                            this.drag_pan_start = (px_now, py_now);
+                            this.pan_velocity = (0.0, 0.0);
+                            this.last_pan_move_at = Instant::now();
+                            this.pan_samples
+                                .push_back((Instant::now(), (px_now, py_now)));
+                            this.apply_pan_drag((x, y), cx);
+                        }
+                    } else {
+                        this.apply_pan_drag((x, y), cx);
+                    }
                     return;
                 }
 
@@ -1861,7 +1904,9 @@ impl Render for LumaViewApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
-                    let was_panning = this.canvas_dragging && this.can_pan_current_photo();
+                    let was_panning = this.canvas_dragging
+                        && this.pan_drag_engaged
+                        && this.can_pan_current_photo();
                     let was_filmstrip_pan = this.filmstrip_dragging
                         && this.filmstrip_drag_intent == FilmstripDragIntent::PanStrip;
                     this.double_click_tracker.on_mouse_up(Instant::now());
@@ -1869,6 +1914,7 @@ impl Render for LumaViewApp {
                     this.drag_origin = None;
                     this.pending_drag_out = None;
                     this.slider_dragging = false;
+                    this.slider_drag_engaged = false;
                     this.filmstrip_dragging = false;
                     this.filmstrip_scrollbar_dragging = false;
                     this.filmstrip_drag_origin = None;
@@ -1876,6 +1922,8 @@ impl Render for LumaViewApp {
                     if was_panning {
                         this.finish_pan_drag(cx);
                     }
+                    this.pan_drag_engaged = false;
+                    this.pan_drag_total_travel = 0.0;
                     if was_filmstrip_pan {
                         this.finish_filmstrip_drag(cx);
                     }

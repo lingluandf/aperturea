@@ -512,3 +512,138 @@ fn test_double_click_tracker_handles_back_to_back_jitter_long_press_and_small_ph
     assert!(compute_double_click_zoom(0.85) >= 2.0);
     assert!(compute_double_click_zoom(1.0) >= 2.0);
 }
+
+#[test]
+fn test_linked_zoom_pan_has_zero_lateral_whiplash_on_portrait_zoom_in_and_out() {
+    use lumaview_ui::interaction::{
+        clamp_pan_offset, compute_cursor_zoom_pan, compute_zoom_pan_for_frame,
+    };
+    use lumaview_ui::motion::{ZOOM_EASE_RATE, ZOOM_EPSILON, ZoomPanLink};
+
+    // Reproduce Portrait 3648x5472 @ 150% DPI inside 1066x500 logical viewport:
+    // At Fit (z ~ 0.132), disp_w = 321 < vp_w = 1066 (letterboxed horizontally).
+    // Double-clicking off-center on the top-left red dot (-100, -120) zooms to 100% (disp = 2432x3648).
+    let orig_logical_100 = (3648.0 / 1.5, 5472.0 / 1.5);
+    let vp = (1066.0f32, 500.0f32);
+    let fit_z = ((vp.0 - 24.0) / orig_logical_100.0).min((vp.1 - 16.0) / orig_logical_100.1);
+    let cursor_rel = (-100.0f32, -120.0f32);
+
+    // 1. Zoom IN: Fit -> 100%
+    let raw_target_pan = compute_cursor_zoom_pan((0.0, 0.0), cursor_rel, fit_z, 1.0);
+    let disp_100 = (orig_logical_100.0 * 1.0, orig_logical_100.1 * 1.0);
+    let target_pan = clamp_pan_offset(raw_target_pan, disp_100, vp);
+    let link_in = ZoomPanLink {
+        start_zoom: fit_z,
+        target_zoom: 1.0,
+        start_pan: (0.0, 0.0),
+        target_pan,
+    };
+
+    // Track a fiducial at (-25%, -25%) of image width/height across every 60Hz frame
+    let u = (-0.25 * orig_logical_100.0, -0.25 * orig_logical_100.1);
+    let mut spring = SpringState::new(fit_z.ln());
+    spring.set_target(1.0f32.ln());
+    let mut prev_sx = u.0 * fit_z;
+    let mut sign_x = 0.0f32;
+    for frame in 0..80 {
+        let moving = spring.step_exponential(1.0 / 60.0, ZOOM_EASE_RATE, ZOOM_EPSILON);
+        let z = spring.value().exp();
+        let disp = (orig_logical_100.0 * z, orig_logical_100.1 * z);
+        let pan = compute_zoom_pan_for_frame(link_in, z, moving, disp, vp);
+        let sx = pan.0 + u.0 * z;
+        let dx = sx - prev_sx;
+        if dx.abs() > 0.05 {
+            if sign_x == 0.0 {
+                sign_x = dx.signum();
+            } else {
+                assert_eq!(
+                    dx.signum(),
+                    sign_x,
+                    "Zoom-IN lateral whiplash detected at frame {frame}: prev_sx={prev_sx:.2} -> sx={sx:.2} (dx={dx:+.2})"
+                );
+            }
+        }
+        prev_sx = sx;
+        if !moving {
+            break;
+        }
+    }
+
+    // 2. Zoom OUT: 100% -> Fit
+    let link_out = ZoomPanLink {
+        start_zoom: 1.0,
+        target_zoom: fit_z,
+        start_pan: target_pan,
+        target_pan: (0.0, 0.0),
+    };
+    let mut spring_out = SpringState::new(1.0f32.ln());
+    spring_out.set_target(fit_z.ln());
+    let mut prev_sx_out = target_pan.0 + u.0 * 1.0;
+    let mut sign_x_out = 0.0f32;
+    for frame in 0..80 {
+        let moving = spring_out.step_exponential(1.0 / 60.0, ZOOM_EASE_RATE, ZOOM_EPSILON);
+        let z = spring_out.value().exp();
+        let disp = (orig_logical_100.0 * z, orig_logical_100.1 * z);
+        let pan = compute_zoom_pan_for_frame(link_out, z, moving, disp, vp);
+        let sx = pan.0 + u.0 * z;
+        let dx = sx - prev_sx_out;
+        if dx.abs() > 0.05 {
+            if sign_x_out == 0.0 {
+                sign_x_out = dx.signum();
+            } else {
+                assert_eq!(
+                    dx.signum(),
+                    sign_x_out,
+                    "Zoom-OUT lateral whiplash detected at frame {frame}: prev_sx={prev_sx_out:.2} -> sx={sx:.2} (dx={dx:+.2})"
+                );
+            }
+        }
+        prev_sx_out = sx;
+        if !moving {
+            break;
+        }
+    }
+}
+
+#[test]
+fn test_pan_drag_deadzone_and_inertia_guard_block_double_click_jitter() {
+    use lumaview_ui::interaction::{
+        exceeds_pan_drag_threshold, exceeds_slider_drag_threshold, should_launch_pan_inertia,
+    };
+
+    // Tiny 2-3.5 logical px hand tremor during Click 1 of a double-click must NOT engage pan
+    assert!(!exceeds_pan_drag_threshold((500.0, 300.0), (502.5, 302.0)));
+    assert!(exceeds_pan_drag_threshold((500.0, 300.0), (504.5, 300.0)));
+
+    // Tiny 5px click jitter with apparent high velocity (200 px/s over 25ms) must NEVER launch flick inertia!
+    assert!(!should_launch_pan_inertia(true, 5.0, 220.0, true, false));
+    assert!(!should_launch_pan_inertia(false, 25.0, 400.0, true, false));
+    // Genuine flick drag (>= 12px travel, > 140 px/s, recent release) DOES coast smoothly
+    assert!(should_launch_pan_inertia(true, 45.0, 420.0, true, false));
+
+    // Clicking the zoom slider track with 2px finger jitter must NOT snap into immediate drag mode!
+    assert!(!exceeds_slider_drag_threshold(900.0, 902.0));
+    assert!(exceeds_slider_drag_threshold(900.0, 904.5));
+}
+
+#[test]
+fn test_button_zoom_out_magnetically_snaps_back_to_fit() {
+    use lumaview_ui::interaction::{MAX_ZOOM_FACTOR, compute_button_zoom_step};
+
+    let fit = 0.236f32;
+    // Zooming IN once from Fit -> 1.25 * fit, not fit mode
+    let (z_in, snap_in) = compute_button_zoom_step(fit, fit, true, 0.10, MAX_ZOOM_FACTOR);
+    assert!(!snap_in);
+    assert!((z_in - fit * 1.25).abs() < 0.001);
+
+    // Clicking (-) once from 1.25 * fit -> snaps cleanly back to exact Fit mode!
+    let (z_out, snap_out) = compute_button_zoom_step(z_in, fit, false, 0.10, MAX_ZOOM_FACTOR);
+    assert!(snap_out, "clicking (-) from 1 step above Fit must restore Fit mode");
+    assert!((z_out - fit).abs() < 0.0005);
+
+    // Clicking (-) again FROM exact Fit cleanly zooms below Fit without getting stuck
+    let (z_below, snap_below) = compute_button_zoom_step(fit, fit, false, 0.10, MAX_ZOOM_FACTOR);
+    assert!(!snap_below);
+    assert!((z_below - fit / 1.25).abs() < 0.001);
+}
+

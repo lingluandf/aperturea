@@ -13,8 +13,9 @@ use lumaview_core::state::TransformState;
 
 use super::{LumaViewApp, RenderedPhoto, frame_to_render_image};
 use crate::interaction::{
-    MAX_ZOOM_FACTOR, clamp_pan_offset, compute_cursor_zoom_pan, compute_double_click_zoom,
-    compute_rubber_band_pan_drag, compute_wheel_zoom_target, step_inertial_coast,
+    MAX_ZOOM_FACTOR, clamp_pan_offset, compute_button_zoom_step, compute_cursor_zoom_pan,
+    compute_double_click_zoom, compute_rubber_band_pan_drag, compute_wheel_zoom_target,
+    should_launch_pan_inertia, step_inertial_coast,
 };
 use crate::motion::{ZOOM_EPSILON, ZoomPanLink};
 
@@ -359,6 +360,23 @@ impl LumaViewApp {
         (self.zoom_spring.value() - self.zoom_spring.target()).abs() <= ZOOM_EPSILON
     }
 
+    /// Steps zoom via +/- buttons or keyboard +/- with magnetic Fit-to-Window snap on zoom-out.
+    pub fn step_zoom_button(&mut self, zoom_in: bool, cx: &mut Context<Self>) {
+        if self.current_photo.is_none() {
+            return;
+        }
+        let fit = self.compute_fit_zoom();
+        let old_target = self.target_zoom();
+        let min_zoom = (fit * 0.5).clamp(0.05, 0.25);
+        let (new_zoom, snap_to_fit) =
+            compute_button_zoom_step(old_target, fit, zoom_in, min_zoom, MAX_ZOOM_FACTOR);
+        if snap_to_fit {
+            self.zoom_to_fit(cx);
+        } else {
+            self.set_zoom_target(new_zoom, cx);
+        }
+    }
+
     /// Zooms smoothly around the current viewport center (used by +/- buttons, keyboard +/-,
     /// ZoomMenu presets, and clicking the bottom zoom slider track), scaling `(pan_x, pan_y)`
     /// in exact geometric lockstep so whatever detail sits at viewport center stays locked.
@@ -409,12 +427,16 @@ impl LumaViewApp {
                 self.zoom_spring.snap_to(old_visual.ln());
             }
             self.zoom_spring.set_target(clamped.ln());
-            self.zoom_pan_link = Some(ZoomPanLink {
-                start_zoom: old_visual,
-                target_zoom: clamped,
-                start_pan: cur_pan,
-                target_pan: (clamped_x, clamped_y),
-            });
+            if (clamped.ln() - old_visual.ln()).abs() > ZOOM_EPSILON {
+                self.zoom_pan_link = Some(ZoomPanLink {
+                    start_zoom: old_visual,
+                    target_zoom: clamped,
+                    start_pan: cur_pan,
+                    target_pan: (clamped_x, clamped_y),
+                });
+            } else {
+                self.zoom_pan_link = None;
+            }
             self.pan_x.set_target(clamped_x);
             self.pan_y.set_target(clamped_y);
         }
@@ -508,12 +530,16 @@ impl LumaViewApp {
                 self.zoom_spring.snap_to(old_visual.ln());
             }
             self.zoom_spring.set_target(new_zoom.ln());
-            self.zoom_pan_link = Some(ZoomPanLink {
-                start_zoom: old_visual,
-                target_zoom: new_zoom,
-                start_pan: cur_pan,
-                target_pan: (clamped_x, clamped_y),
-            });
+            if (new_zoom.ln() - old_visual.ln()).abs() > ZOOM_EPSILON {
+                self.zoom_pan_link = Some(ZoomPanLink {
+                    start_zoom: old_visual,
+                    target_zoom: new_zoom,
+                    start_pan: cur_pan,
+                    target_pan: (clamped_x, clamped_y),
+                });
+            } else {
+                self.zoom_pan_link = None;
+            }
             self.pan_x.set_target(clamped_x);
             self.pan_y.set_target(clamped_y);
         }
@@ -534,6 +560,14 @@ impl LumaViewApp {
     }
 
     fn zoom_anchor_center(&self, cursor_x: f32) -> (f32, f32) {
+        let top_h = if self.is_fullscreen
+            && !self.fullscreen_chrome_presence.should_render()
+            && !self.has_blocking_overlay()
+        {
+            0.0
+        } else {
+            48.0
+        };
         if self.state.compare.is_some() {
             let half_w = self.canvas_size.0 * 0.5;
             let cx = if cursor_x < half_w {
@@ -541,14 +575,14 @@ impl LumaViewApp {
             } else {
                 half_w * 1.5
             };
-            let cy = 48.0 + 44.0 + (self.canvas_size.1 - 50.0) * 0.5;
+            let cy = top_h + 44.0 + (self.canvas_size.1 - 50.0) * 0.5;
             (cx, cy)
         } else {
-            (self.canvas_size.0 * 0.5, 48.0 + self.canvas_size.1 * 0.5)
+            (self.canvas_size.0 * 0.5, top_h + self.canvas_size.1 * 0.5)
         }
     }
 
-    fn active_pan_viewport(&self) -> (f32, f32) {
+    pub(super) fn active_pan_viewport(&self) -> (f32, f32) {
         if self.state.compare.is_some() {
             (
                 ((self.canvas_size.0 - 20.0) * 0.5).max(120.0),
@@ -577,6 +611,8 @@ impl LumaViewApp {
             return;
         };
         let disp = self.display_size_for_zoom(photo, self.effective_zoom());
+        let travel = (pointer.0 - origin.0).hypot(pointer.1 - origin.1);
+        self.pan_drag_total_travel = self.pan_drag_total_travel.max(travel);
         let next = compute_rubber_band_pan_drag(
             pointer,
             origin,
@@ -651,7 +687,13 @@ impl LumaViewApp {
             self.pan_y.set_target(clamped.1);
         }
         let speed = (self.pan_velocity.0.powi(2) + self.pan_velocity.1.powi(2)).sqrt();
-        self.pan_inertia_active = speed > 90.0 && (!over_x || !over_y);
+        self.pan_inertia_active = should_launch_pan_inertia(
+            self.pan_drag_engaged,
+            self.pan_drag_total_travel,
+            speed,
+            recent_motion,
+            over_x && over_y,
+        );
         if over_x || over_y || self.pan_inertia_active {
             cx.notify();
         }
@@ -814,6 +856,8 @@ impl LumaViewApp {
         self.pan_y.snap_to(0.0);
         self.pan_velocity = (0.0, 0.0);
         self.pan_inertia_active = false;
+        self.pan_drag_engaged = false;
+        self.pan_drag_total_travel = 0.0;
         self.pan_samples.clear();
     }
 

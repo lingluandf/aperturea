@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::motion::ZoomPanLink;
+
 /// Queues retired `Arc<T>` GPU texture handles and only yields them for `window.drop_image`
 /// once `Arc::strong_count == 1` (no other pane, crossfade, or cache holds a reference).
 pub struct TextureRetirementQueue<T> {
@@ -129,6 +131,43 @@ pub fn exceeds_drag_threshold(origin: (f32, f32), current: (f32, f32)) -> bool {
     let dx = current.0 - origin.0;
     let dy = current.1 - origin.1;
     (dx * dx + dy * dy).sqrt() >= 8.0
+}
+
+/// Minimum logical-pixel travel before a zoomed left-press engages panning, preventing
+/// natural 2–3px hand tremor during Click 1 of a double-click from shoving the photo.
+pub const PAN_DRAG_THRESHOLD_PX: f32 = 4.0;
+
+pub fn exceeds_pan_drag_threshold(origin: (f32, f32), current: (f32, f32)) -> bool {
+    let dx = current.0 - origin.0;
+    let dy = current.1 - origin.1;
+    (dx * dx + dy * dy).sqrt() >= PAN_DRAG_THRESHOLD_PX
+}
+
+/// Minimum horizontal travel before clicking the zoom slider track switches from smooth
+/// click-glide into immediate 1:1 thumb tracking (prevents 2px click tremor from teleporting).
+pub const SLIDER_DRAG_THRESHOLD_PX: f32 = 4.0;
+
+pub fn exceeds_slider_drag_threshold(origin_x: f32, current_x: f32) -> bool {
+    (current_x - origin_x).abs() >= SLIDER_DRAG_THRESHOLD_PX
+}
+
+/// Minimum drag travel & release velocity required to launch post-release flick inertia,
+/// so micro-jitter clicks never flick the photo right before Click 2 of a double-click.
+pub const FLICK_MIN_TRAVEL_PX: f32 = 12.0;
+pub const FLICK_MIN_SPEED_PX: f32 = 140.0;
+
+pub fn should_launch_pan_inertia(
+    pan_engaged: bool,
+    total_travel_px: f32,
+    speed_px_per_sec: f32,
+    recent_motion: bool,
+    over_both_axes: bool,
+) -> bool {
+    pan_engaged
+        && recent_motion
+        && !over_both_axes
+        && total_travel_px >= FLICK_MIN_TRAVEL_PX
+        && speed_px_per_sec > FLICK_MIN_SPEED_PX
 }
 
 /// Computes the smart zoom-in target when double-clicking a photo at Fit-to-Window:
@@ -293,6 +332,49 @@ pub fn clamp_pan_offset(
     let max_x = ((disp_size.0 - viewport_size.0) * 0.5).max(0.0);
     let max_y = ((disp_size.1 - viewport_size.1) * 0.5).max(0.0);
     (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
+}
+
+/// Computes the exact `(pan_x, pan_y)` for a single animation frame of a `ZoomPanLink`:
+/// - While animating (`zoom_moving == true`), evaluates `link.pan_for_zoom(zoom)` WITHOUT
+///   mid-flight viewport clamping. Because both endpoints are already valid and both pan and
+///   edge positions are affine in `zoom`, every pixel and edge glides in a strictly monotonic
+///   straight line with zero letterbox-boundary whiplash ("弹一下/抽一下").
+/// - Once settled (`zoom_moving == false`), clamps `link.target_pan` safely against the live
+///   viewport in case the window resized mid-animation.
+pub fn compute_zoom_pan_for_frame(
+    link: ZoomPanLink,
+    zoom: f32,
+    zoom_moving: bool,
+    disp_size: (f32, f32),
+    viewport_size: (f32, f32),
+) -> (f32, f32) {
+    if zoom_moving {
+        link.pan_for_zoom(zoom)
+    } else {
+        clamp_pan_offset(link.target_pan, disp_size, viewport_size)
+    }
+}
+
+/// Computes the target zoom factor for +/- toolbar buttons & keyboard +/- shortcuts (`1.25x` step),
+/// magnetically snapping cleanly back into Fit-to-Window mode when zooming out onto/across Fit.
+/// Returns `(new_target_zoom, snap_to_fit)`.
+pub fn compute_button_zoom_step(
+    old_target: f32,
+    fit_zoom: f32,
+    zoom_in: bool,
+    min_zoom: f32,
+    max_zoom: f32,
+) -> (f32, bool) {
+    let factor = if zoom_in { 1.25 } else { 1.0 / 1.25 };
+    let raw = (old_target * factor).clamp(min_zoom, max_zoom);
+    if !zoom_in
+        && old_target > fit_zoom * 1.02
+        && raw <= fit_zoom * 1.04
+        && raw >= fit_zoom * 0.72
+    {
+        return (fit_zoom, true);
+    }
+    (raw, false)
 }
 
 /// Fine multiplicative wheel zoom factor per physical mouse-wheel detent (`1.12x`),

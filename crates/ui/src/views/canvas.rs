@@ -151,18 +151,20 @@ impl LumaViewApp {
                     }
                     let can_pan = this.can_pan_current_photo();
                     this.canvas_dragging = can_pan || this.pointer_over_single_photo(x, y);
+                    this.pan_drag_engaged = false;
+                    this.pan_drag_total_travel = 0.0;
                     this.drag_out_dispatched = false;
                     this.drag_origin = this.canvas_dragging.then_some((x, y));
-                    if can_pan {
-                        this.zoom_pan_link = None;
+                    // Catch-to-stop any active flick coasting on press, but keep an in-flight
+                    // zoom_pan_link intact until pointer travel passes the 4px pan dead-zone
+                    // so Click 1 of a double-click never shoves or breaks an active zoom glide.
+                    if can_pan && this.pan_inertia_active {
                         this.pan_inertia_active = false;
                         this.pan_samples.clear();
                         let px_now = this.pan_x.value();
                         let py_now = this.pan_y.value();
                         this.pan_x.snap_to(px_now);
                         this.pan_y.snap_to(py_now);
-                        this.pan_samples
-                            .push_back((std::time::Instant::now(), (px_now, py_now)));
                     }
                     this.drag_pan_start = (this.pan_x.value(), this.pan_y.value());
                     this.pan_velocity = (0.0, 0.0);
@@ -228,15 +230,20 @@ impl LumaViewApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
-                    let was_panning = this.canvas_dragging && this.can_pan_current_photo();
+                    let was_panning = this.canvas_dragging
+                        && this.pan_drag_engaged
+                        && this.can_pan_current_photo();
                     this.double_click_tracker.on_mouse_up(std::time::Instant::now());
                     this.canvas_dragging = false;
                     this.drag_origin = None;
                     this.pending_drag_out = None;
                     this.slider_dragging = false;
+                    this.slider_drag_engaged = false;
                     if was_panning {
                         this.finish_pan_drag(cx);
                     }
+                    this.pan_drag_engaged = false;
+                    this.pan_drag_total_travel = 0.0;
                     if this.video_player.is_scrubbing() {
                         this.video_player.end_scrub();
                         cx.notify();

@@ -255,8 +255,22 @@ impl LumaViewApp {
                         b.on_click(cx.listener(|this, _, _, cx| {
                             if this.zoom_fit_mode {
                                 this.zoom_to_actual(cx);
+                                this.set_hover_tooltip_id(
+                                    "btn-fit-actual",
+                                    true,
+                                    "适应窗口大小",
+                                    Some("0"),
+                                    cx,
+                                );
                             } else {
                                 this.zoom_to_fit(cx);
+                                this.set_hover_tooltip_id(
+                                    "btn-fit-actual",
+                                    true,
+                                    "切换到 100% 原始像素",
+                                    Some("1"),
+                                    cx,
+                                );
                             }
                         }))
                     }),
@@ -275,6 +289,8 @@ impl LumaViewApp {
                         !has_photo,
                         palette,
                     )
+                    .w(px(74.0))
+                    .justify_between()
                     .on_hover(cx.listener(|this, hovered, _, cx| {
                         this.set_hover_tooltip(*hovered, "选择缩放比例预设", None, cx);
                     }))
@@ -291,8 +307,7 @@ impl LumaViewApp {
                         }))
                         .when(has_photo, |b| {
                             b.on_click(cx.listener(|this, _, _, cx| {
-                                let z = this.target_zoom() / 1.25;
-                                this.set_zoom_target(z, cx);
+                                this.step_zoom_button(false, cx);
                             }))
                         }),
                 )
@@ -308,10 +323,12 @@ impl LumaViewApp {
                             s.cursor_pointer().on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                    let click_x = f32::from(ev.position.x);
                                     this.slider_dragging = true;
+                                    this.slider_drag_origin_x = click_x;
+                                    this.slider_drag_engaged = false;
                                     let (left, width) = *this.slider_track_bounds.lock();
-                                    let target =
-                                        slider_x_to_zoom(f32::from(ev.position.x), left, width);
+                                    let target = slider_x_to_zoom(click_x, left, width);
                                     this.set_zoom_target_from_slider(target, cx);
                                 }),
                             )
@@ -364,8 +381,7 @@ impl LumaViewApp {
                         }))
                         .when(has_photo, |b| {
                             b.on_click(cx.listener(|this, _, _, cx| {
-                                let z = this.target_zoom() * 1.25;
-                                this.set_zoom_target(z, cx);
+                                this.step_zoom_button(true, cx);
                             }))
                         }),
                 )
