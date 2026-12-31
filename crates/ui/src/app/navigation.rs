@@ -27,25 +27,41 @@ impl LumaViewApp {
         }
     }
 
-    fn finish_navigation(&mut self, animate_slide: bool, cx: &mut Context<Self>) {
+    fn finish_navigation(&mut self, _animate_slide: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
         let rapid_scrub = self
             .last_nav_at
             .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(120));
         self.last_nav_at = Some(now);
 
-        self.trigger_page_transition(self.state.last_direction, animate_slide);
-        // Both panes share the zoom and pan while browsing candidates.
+        // Strict 0ms hard-cut photo switching: zero fade dip, zero horizontal slide!
+        self.toast.dismiss();
+        self.begin_display_request();
+        // Reset zoom/pan AFTER clearing old photo (compare mode shares zoom & re-clamps on decode).
         if self.state.compare.is_none() {
             self.reset_zoom_pan_instant();
         }
-        self.toast.dismiss();
-        self.begin_display_request();
+
+        let is_video = self.current_video_path().is_some();
         if let Some(path) = self.current_video_path() {
             self.video_player.open(path);
+            self.last_video_activity_at = Instant::now();
+            self.video_hud_presence.open();
+            // Avoid 3-tier bottom pileup: gracefully yield filmstrip while watching video,
+            // remembering user's preference so returning to a photo restores it cleanly.
+            if self.filmstrip_presence.is_open() {
+                self.video_auto_hid_filmstrip = true;
+                self.filmstrip_presence.close();
+            }
+        } else if self.video_auto_hid_filmstrip {
+            self.video_auto_hid_filmstrip = false;
+            if self.config.show_filmstrip {
+                self.filmstrip_presence.open();
+            }
         }
-        self.filmstrip_scroll_x
-            .set_target(self.state.current_index as f32 * 98.0);
+        let _ = is_video;
+
+        self.center_filmstrip_on_active(false);
         self.cache.update_navigation_with_mode(
             self.state.current_index,
             self.state.last_direction,
@@ -101,23 +117,6 @@ impl LumaViewApp {
         self.last_decode_error = None;
         self.release_detail();
         self.current_metadata = None;
-    }
-
-    fn trigger_page_transition(&mut self, _direction: isize, animate: bool) {
-        // Never kick the image sideways (eliminates visual twitching / jitter while browsing).
-        self.page_slide_spring.snap_to(0.0);
-        if !animate || self.config.reduced_motion {
-            self.page_fade = 1.0;
-            return;
-        }
-        let dur = self.flip_timer.record_flip();
-        if dur.is_zero() {
-            // Continuous / fast flipping -> 100% instant crisp frame swap, zero animation.
-            self.page_fade = 1.0;
-        } else {
-            // Isolated slow browsing -> subtle, calm optical clarity fade-in (no position shift).
-            self.page_fade = 0.90;
-        }
     }
 
     pub fn cycle_active_layer(&mut self, cx: &mut Context<Self>) {
@@ -238,8 +237,7 @@ impl LumaViewApp {
             photo.generation = self.state.generation;
             self.state.transform = photo.transform;
         }
-        self.filmstrip_scroll_x
-            .set_target(self.state.current_index as f32 * 98.0);
+        self.center_filmstrip_on_active(false);
         self.show_toast("已交换左右对比照片", None, cx);
     }
 

@@ -282,17 +282,14 @@ impl LumaViewApp {
                                 start.elapsed().as_millis()
                             );
                         }
-                        // Seamless in-place swap from thumbnail preview to HD frame (no dark fade dip).
-                        if self.loading_preview.is_some() {
-                            self.page_fade = 1.0;
-                            self.page_slide_spring.snap_to(0.0);
-                        }
                         self.reset_loading_preview();
                         self.pending_nav_since = None;
                         self.last_decode_error = None;
-                        if self.zoom_fit_mode {
+                        if self.zoom_fit_mode && !self.zoom_fit_animating {
                             let fit = self.compute_fit_zoom();
                             self.zoom_spring.snap_to(fit);
+                        } else if self.state.compare.is_some() {
+                            self.clamp_current_pan();
                         }
                         if !self.startup_logged {
                             self.startup_logged = true;

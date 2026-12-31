@@ -42,9 +42,9 @@ impl LumaViewApp {
         let vp_w = self.viewport_size.0;
         let (raw_x, anchor_y) = match self.active_menu {
             ActiveMenu::EditPopover => (10.0, 50.0),
-            ActiveMenu::MoreMenu => (230.0, 50.0),
-            // Right-align cleanly underneath [打开方式 ⌄] (left of 144px window caption controls)
-            ActiveMenu::OpenWithMenu => ((vp_w - 144.0 - menu_w).max(12.0), 50.0),
+            ActiveMenu::MoreMenu => (286.0, 50.0),
+            // Right-align cleanly underneath [打开方式 ⌄] (left of 146px window caption controls)
+            ActiveMenu::OpenWithMenu => ((vp_w - 146.0 - menu_w).max(12.0), 50.0),
             // Centered directly above bottom-center (i) + [focus] buttons
             ActiveMenu::SmartToolsPopover => (((vp_w - menu_w) * 0.5).max(12.0), 0.0),
             // Aligned directly above bottom-right [xx% ⌄] zoom dropdown pill
@@ -53,7 +53,7 @@ impl LumaViewApp {
                 self.context_menu_pos.0,
                 self.context_menu_pos
                     .1
-                    .clamp(52.0, (self.viewport_size.1 - 280.0).max(52.0)),
+                    .clamp(52.0, (self.viewport_size.1 - 332.0).max(52.0)),
             ),
             ActiveMenu::None => (0.0, 0.0),
         };
@@ -110,7 +110,7 @@ impl LumaViewApp {
                     )
                     .child(menu_divider(palette))
                     .child(
-                        menu_item_row("edit-save", "另存当前视图...", None, false, false, palette)
+                        menu_item_row("edit-save", "另存当前视图...", Some("Ctrl+S"), false, false, palette)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_menus(cx);
                                 this.save_visible_dialog(cx);
@@ -311,6 +311,7 @@ impl LumaViewApp {
                     ("100% (1:1 实际像素)", Some(1.0)),
                     ("200%", Some(2.0)),
                     ("400%", Some(4.0)),
+                    ("800%", Some(8.0)),
                 ];
                 for (i, (label, val)) in presets.iter().enumerate() {
                     let v = *val;
@@ -331,65 +332,63 @@ impl LumaViewApp {
                 }
             }
             ActiveMenu::ContextMenu => {
+                let is_video = self.current_video_path().is_some();
+                if !is_video {
+                    primary = primary.child(
+                        menu_item_row("ctx-sub-transform", "预览变换 (镜像 / 翻转 / 旋转)", None, false, true, palette)
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                if *hovered {
+                                    this.open_submenu_directed(ActiveSubmenu::Transform, flip_left, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_submenu_directed(ActiveSubmenu::Transform, flip_left, cx);
+                            })),
+                    );
+                }
                 primary = primary
                     .child(
-                        menu_item_row("ctx-sub-transform", "预览变换 (镜像 / 翻转 / 旋转)", None, false, true, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
-                                if *hovered {
-                                    this.open_submenu(ActiveSubmenu::Transform, cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_submenu(ActiveSubmenu::Transform, cx);
-                            })),
-                    )
-                    .child(
                         menu_item_row("ctx-sub-openwith", "打开方式", None, false, true, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
                                 if *hovered {
-                                    this.open_submenu(ActiveSubmenu::OpenWith, cx);
+                                    this.open_submenu_directed(ActiveSubmenu::OpenWith, flip_left, cx);
                                 }
                             }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_submenu(ActiveSubmenu::OpenWith, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_submenu_directed(ActiveSubmenu::OpenWith, flip_left, cx);
                             })),
                     )
-                    .child(
-                        menu_item_row("ctx-sub-drag", "拖拽复制目标策略", None, false, true, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
-                                if *hovered {
-                                    this.open_submenu(ActiveSubmenu::DragPolicy, cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_submenu(ActiveSubmenu::DragPolicy, cx);
-                            })),
-                    )
-                    .child(menu_divider(palette))
-                    .child(
-                        menu_item_row("ctx-copy-img", "复制当前图像到剪贴板", Some("Ctrl+C"), false, false, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
-                                if *hovered {
-                                    this.maybe_close_submenu_on_non_sub_hover(cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.copy_image_to_clipboard(cx);
-                                this.close_menus(cx);
-                            })),
-                    )
-                    .child(
-                        menu_item_row("ctx-save-vis", "另存当前视图...", None, false, false, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
-                                if *hovered {
-                                    this.maybe_close_submenu_on_non_sub_hover(cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_menus(cx);
-                                this.save_visible_dialog(cx);
-                            })),
-                    )
+                    .child(menu_divider(palette));
+
+                if !is_video {
+                    primary = primary
+                        .child(
+                            menu_item_row("ctx-copy-img", "复制当前图像到剪贴板", Some("Ctrl+C"), false, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_image_to_clipboard(cx);
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("ctx-save-vis", "另存当前视图...", Some("Ctrl+S"), false, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_menus(cx);
+                                    this.save_visible_dialog(cx);
+                                })),
+                        );
+                }
+
+                primary = primary
                     .child(
                         menu_item_row("ctx-rename", "重命名", Some("F2"), false, false, palette)
                             .on_hover(cx.listener(|this, hovered, _, cx| {
@@ -425,7 +424,7 @@ impl LumaViewApp {
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_menus(cx);
-                                this.delete_current_to_trash(cx);
+                                this.request_delete_current(cx);
                             })),
                     );
             }
@@ -662,17 +661,32 @@ impl LumaViewApp {
                 }
                 ActiveSubmenu::OpenWith => {
                     for (i, ed) in self.editors.iter().cloned().enumerate() {
+                        let label = if ed.is_pro_raw_editor
+                            && self.state.current_entry().is_some_and(|e| e.has_raw())
+                        {
+                            format!("{} (传 RAW)", ed.name)
+                        } else {
+                            ed.name.clone()
+                        };
                         sub = sub.child(
-                            menu_item_row(("ctx-ed", i), ed.name.clone(), None, false, false, palette)
+                            menu_item_row(("ctx-ed", i), label, None, false, false, palette)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.launch_external_editor(&ed, cx);
                                 })),
                         );
                     }
-                    sub = sub.child(menu_divider(palette)).child(
-                        menu_item_row("ctx-sys-open", "系统打开方式对话框...", None, false, false, palette)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_system_open_with(cx))),
-                    );
+                    if !self.editors.is_empty() {
+                        sub = sub.child(menu_divider(palette));
+                    }
+                    sub = sub
+                        .child(
+                            menu_item_row("ctx-sys-open", "选择其他系统应用...", None, false, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| this.open_system_open_with(cx))),
+                        )
+                        .child(
+                            menu_item_row("ctx-custom-ed", "添加自定义外部编辑器...", None, false, false, palette)
+                                .on_click(cx.listener(|this, _, _, cx| this.pick_custom_editor(cx))),
+                        );
                 }
                 ActiveSubmenu::None => {}
             }

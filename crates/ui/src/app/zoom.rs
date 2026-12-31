@@ -13,8 +13,8 @@ use lumaview_core::state::TransformState;
 
 use super::{LumaViewApp, RenderedPhoto, frame_to_render_image};
 use crate::interaction::{
-    MAX_ZOOM_FACTOR, clamp_pan_offset, compute_clamped_pan_drag, compute_cursor_zoom_pan,
-    compute_wheel_zoom_target,
+    MAX_ZOOM_FACTOR, clamp_pan_offset, compute_cursor_zoom_pan, compute_rubber_band_pan_drag,
+    compute_wheel_zoom_target, step_inertial_coast,
 };
 
 const DETAIL_ZOOM: f32 = 0.70;
@@ -107,10 +107,7 @@ impl LumaViewApp {
         let sx = self.flip_h_anim.value().clamp(0.05, 1.05);
         let sy = self.flip_v_anim.value().clamp(0.05, 1.05);
         let display = ((w * scale * sx).max(1.0), (h * scale * sy).max(1.0));
-        let pan = (
-            self.pan_x.value() + self.page_slide_spring.value(),
-            self.pan_y.value(),
-        );
+        let pan = (self.pan_x.value(), self.pan_y.value());
         (display, pan)
     }
 
@@ -229,17 +226,48 @@ impl LumaViewApp {
             .collect()
     }
 
+    /// Zooms smoothly around the current viewport center (used by +/- buttons, keyboard +/-,
+    /// ZoomMenu presets, and the bottom zoom slider), scaling `(pan_x, pan_y)` proportionally
+    /// so whatever detail sits at viewport center stays locked in place instead of drifting.
     pub fn set_zoom_target(&mut self, factor: f32, cx: &mut Context<Self>) {
+        self.set_zoom_target_inner(factor, false, cx);
+    }
+
+    /// Immediate/smooth zoom helper for live slider dragging vs discrete button clicks.
+    pub fn set_zoom_target_from_slider(&mut self, factor: f32, cx: &mut Context<Self>) {
+        self.set_zoom_target_inner(factor, false, cx);
+    }
+
+    fn set_zoom_target_inner(&mut self, factor: f32, immediate: bool, cx: &mut Context<Self>) {
         let fit = self.compute_fit_zoom();
+        let old_visual = self.effective_zoom();
+        let old_target = self.target_zoom();
         let min_zoom = (fit * 0.5).clamp(0.05, 0.25);
         let clamped = factor.clamp(min_zoom, MAX_ZOOM_FACTOR);
+
+        // Preserve viewport center anchor when scaling from a panned view.
+        let ratio = clamped / old_target.max(0.001);
+        let scaled_pan = (self.pan_x.target() * ratio, self.pan_y.target() * ratio);
+        let (clamped_x, clamped_y) = self.clamp_pan_for_zoom(scaled_pan, clamped);
+
+        let was_settled_fit = self.zoom_fit_mode && !self.zoom_fit_animating;
         self.zoom_fit_mode = false;
-        if self.config.reduced_motion {
+        self.zoom_fit_animating = false;
+        self.pan_inertia_active = false;
+        self.pan_velocity = (0.0, 0.0);
+
+        if self.config.reduced_motion || immediate {
             self.zoom_spring.snap_to(clamped);
+            self.pan_x.snap_to(clamped_x);
+            self.pan_y.snap_to(clamped_y);
         } else {
+            if was_settled_fit {
+                self.zoom_spring.snap_to(old_visual);
+            }
             self.zoom_spring.set_target(clamped);
+            self.pan_x.set_target(clamped_x);
+            self.pan_y.set_target(clamped_y);
         }
-        self.clamp_current_pan();
         self.maybe_request_full_res_roi(clamped);
         cx.notify();
     }
@@ -248,7 +276,7 @@ impl LumaViewApp {
     /// - Accumulates cleanly on `target_zoom()` (rapid wheel spins never swallow ticks)
     /// - Continuous exponential scaling (`1.25^notches`) works smoothly for both discrete
     ///   mouse wheels and high-frequency Windows Precision Touchpads
-    /// - Magnetically snaps onto exact Fit-to-Window when zooming out from above fit
+    /// - Magnetically snaps onto exact Fit-to-Window WITH smooth spring animation
     /// - Locks the exact image pixel under `cursor_in_viewport` with zero anchor drift.
     pub fn handle_wheel_zoom(
         &mut self,
@@ -267,18 +295,7 @@ impl LumaViewApp {
             compute_wheel_zoom_target(old_target, fit, notches, min_zoom, MAX_ZOOM_FACTOR);
 
         if snap_to_fit {
-            self.zoom_fit_mode = true;
-            self.release_detail();
-            if self.config.reduced_motion || immediate {
-                self.zoom_spring.snap_to(fit);
-                self.pan_x.snap_to(0.0);
-                self.pan_y.snap_to(0.0);
-            } else {
-                self.zoom_spring.set_target(fit);
-                self.pan_x.set_target(0.0);
-                self.pan_y.set_target(0.0);
-            }
-            cx.notify();
+            self.zoom_to_fit_inner(immediate, cx);
             return;
         }
 
@@ -303,6 +320,7 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) {
         let fit = self.compute_fit_zoom();
+        let old_visual = self.effective_zoom();
         let old_target_zoom = self.target_zoom();
         let min_zoom = (fit * 0.5).clamp(0.05, 0.25);
         let new_zoom = factor.clamp(min_zoom, MAX_ZOOM_FACTOR);
@@ -320,17 +338,19 @@ impl LumaViewApp {
             new_zoom,
         );
         let (clamped_x, clamped_y) = self.clamp_pan_for_zoom((nx, ny), new_zoom);
+        let was_settled_fit = self.zoom_fit_mode && !self.zoom_fit_animating;
         self.zoom_fit_mode = false;
+        self.zoom_fit_animating = false;
+        self.pan_inertia_active = false;
+        self.pan_velocity = (0.0, 0.0);
+
         if self.config.reduced_motion || immediate {
             self.zoom_spring.snap_to(new_zoom);
             self.pan_x.snap_to(clamped_x);
             self.pan_y.snap_to(clamped_y);
         } else {
-            // Ensure spring starts from true fit zoom when leaving fit mode cleanly
-            if (self.zoom_spring.value() - old_target_zoom).abs() > 0.001
-                && self.zoom_spring.is_settled()
-            {
-                self.zoom_spring.snap_to(old_target_zoom);
+            if was_settled_fit {
+                self.zoom_spring.snap_to(old_visual);
             }
             self.zoom_spring.set_target(new_zoom);
             self.pan_x.set_target(clamped_x);
@@ -383,8 +403,8 @@ impl LumaViewApp {
         clamp_pan_offset(pan, (w * zoom, h * zoom), self.active_pan_viewport())
     }
 
-    /// Applies strict 1:1 cursor-locked direct-grab panning with hard edge clamping
-    /// and immediate edge re-anchoring (zero spring fighting, zero post-release drift).
+    /// Applies 1:1 cursor-locked pan tracking inside image bounds with gentle Apple-Photos-style
+    /// rubber-band resistance past edges and exponentially smoothed velocity sampling for flick inertia.
     pub fn apply_pan_drag(&mut self, pointer: (f32, f32), cx: &mut Context<Self>) {
         let Some(origin) = self.drag_origin else {
             return;
@@ -394,18 +414,103 @@ impl LumaViewApp {
         };
         let z = self.effective_zoom();
         let (w, h) = self.photo_size(photo);
-        let (clamped, new_origin, new_start) = compute_clamped_pan_drag(
+        let prev = (self.pan_x.value(), self.pan_y.value());
+        let next = compute_rubber_band_pan_drag(
             pointer,
             origin,
             self.drag_pan_start,
             (w * z, h * z),
             self.active_pan_viewport(),
         );
-        self.drag_origin = Some(new_origin);
-        self.drag_pan_start = new_start;
-        self.pan_x.snap_to(clamped.0);
-        self.pan_y.snap_to(clamped.1);
+        let now = std::time::Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_pan_move_at)
+            .as_secs_f32()
+            .clamp(0.004, 0.08);
+        self.last_pan_move_at = now;
+        let inst_vx = (next.0 - prev.0) / dt;
+        let inst_vy = (next.1 - prev.1) / dt;
+        self.pan_velocity = (
+            (self.pan_velocity.0 * 0.45 + inst_vx * 0.55).clamp(-3200.0, 3200.0),
+            (self.pan_velocity.1 * 0.45 + inst_vy * 0.55).clamp(-3200.0, 3200.0),
+        );
+        self.pan_inertia_active = false;
+        self.pan_x.snap_to(next.0);
+        self.pan_y.snap_to(next.1);
         cx.notify();
+    }
+
+    /// Called on left-mouse-up after a zoomed canvas drag:
+    /// - Rebounds overscrolled axes smoothly to the exact image edge via spring
+    /// - Launches smooth exponential flick coasting when released with momentum.
+    pub fn finish_pan_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(photo) = &self.current_photo else {
+            self.pan_velocity = (0.0, 0.0);
+            self.pan_inertia_active = false;
+            return;
+        };
+        let z = self.effective_zoom();
+        let (w, h) = self.photo_size(photo);
+        let vp = self.active_pan_viewport();
+        let cur = (self.pan_x.value(), self.pan_y.value());
+        let clamped = clamp_pan_offset(cur, (w * z, h * z), vp);
+        let over_x = (cur.0 - clamped.0).abs() > 0.5;
+        let over_y = (cur.1 - clamped.1).abs() > 0.5;
+
+        if self.config.reduced_motion {
+            self.pan_x.snap_to(clamped.0);
+            self.pan_y.snap_to(clamped.1);
+            self.pan_velocity = (0.0, 0.0);
+            self.pan_inertia_active = false;
+            cx.notify();
+            return;
+        }
+
+        // Stale drag (user paused mouse >= 80ms before releasing) should stop without coasting.
+        let recent_motion = self.last_pan_move_at.elapsed() < std::time::Duration::from_millis(80);
+        if !recent_motion {
+            self.pan_velocity = (0.0, 0.0);
+        }
+        if over_x {
+            self.pan_velocity.0 = 0.0;
+            self.pan_x.set_target(clamped.0);
+        }
+        if over_y {
+            self.pan_velocity.1 = 0.0;
+            self.pan_y.set_target(clamped.1);
+        }
+        let speed = (self.pan_velocity.0.powi(2) + self.pan_velocity.1.powi(2)).sqrt();
+        self.pan_inertia_active = speed > 90.0 && (!over_x || !over_y);
+        if over_x || over_y || self.pan_inertia_active {
+            cx.notify();
+        }
+    }
+
+    /// Steps smooth post-release pan flick inertia; returns true while still coasting.
+    pub(super) fn step_pan_inertia(&mut self, dt: f32) -> bool {
+        if !self.pan_inertia_active || self.canvas_dragging || self.config.reduced_motion {
+            self.pan_inertia_active = false;
+            return false;
+        }
+        let Some(photo) = &self.current_photo else {
+            self.pan_inertia_active = false;
+            return false;
+        };
+        let z = self.effective_zoom();
+        let (w, h) = self.photo_size(photo);
+        let vp = self.active_pan_viewport();
+        let max_x = ((w * z - vp.0) * 0.5).max(0.0);
+        let max_y = ((h * z - vp.1) * 0.5).max(0.0);
+
+        let (nx, nvx, ax) =
+            step_inertial_coast(self.pan_x.value(), self.pan_velocity.0, -max_x, max_x, dt, 7.5);
+        let (ny, nvy, ay) =
+            step_inertial_coast(self.pan_y.value(), self.pan_velocity.1, -max_y, max_y, dt, 7.5);
+        self.pan_x.snap_to(nx);
+        self.pan_y.snap_to(ny);
+        self.pan_velocity = (nvx, nvy);
+        self.pan_inertia_active = ax || ay;
+        self.pan_inertia_active
     }
 
     pub fn clamp_current_pan(&mut self) {
@@ -464,42 +569,52 @@ impl LumaViewApp {
     }
 
     pub fn zoom_to_fit(&mut self, cx: &mut Context<Self>) {
+        self.zoom_to_fit_inner(false, cx);
+    }
+
+    fn zoom_to_fit_inner(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.release_detail();
-        self.zoom_fit_mode = true;
+        let old_visual = self.effective_zoom();
         let fit = self.compute_fit_zoom();
-        if self.config.reduced_motion {
+        self.zoom_fit_mode = true;
+        self.pan_inertia_active = false;
+        self.pan_velocity = (0.0, 0.0);
+
+        let already_at_fit = (old_visual - fit).abs() < 0.002
+            && self.pan_x.value().abs() < 0.5
+            && self.pan_y.value().abs() < 0.5;
+        if self.config.reduced_motion || immediate || already_at_fit {
+            self.zoom_fit_animating = false;
             self.zoom_spring.snap_to(fit);
             self.pan_x.snap_to(0.0);
             self.pan_y.snap_to(0.0);
         } else {
+            // Smoothly animate BOTH scale AND pan simultaneously back to Fit-to-Window!
+            self.zoom_fit_animating = true;
+            if self.zoom_spring.is_settled() {
+                self.zoom_spring.snap_to(old_visual);
+            }
             self.zoom_spring.set_target(fit);
             self.pan_x.set_target(0.0);
             self.pan_y.set_target(0.0);
         }
-        self.pan_velocity = (0.0, 0.0);
         cx.notify();
     }
 
     pub fn zoom_to_actual(&mut self, cx: &mut Context<Self>) {
-        self.zoom_fit_mode = false;
-        if self.config.reduced_motion {
-            self.zoom_spring.snap_to(1.0);
-        } else {
-            self.zoom_spring.set_target(1.0);
-        }
-        self.clamp_current_pan();
-        self.maybe_request_full_res_roi(1.0);
-        cx.notify();
+        self.set_zoom_target_inner(1.0, false, cx);
     }
 
     pub fn reset_zoom_pan_instant(&mut self) {
         self.release_detail();
         self.zoom_fit_mode = true;
+        self.zoom_fit_animating = false;
         let fit = self.compute_fit_zoom();
         self.zoom_spring.snap_to(fit);
         self.pan_x.snap_to(0.0);
         self.pan_y.snap_to(0.0);
         self.pan_velocity = (0.0, 0.0);
+        self.pan_inertia_active = false;
     }
 
     pub fn compute_fit_zoom(&self) -> f32 {
@@ -507,13 +622,19 @@ impl LumaViewApp {
             return 1.0;
         };
         let (iw, ih) = self.photo_size(photo);
-        let cw = (self.canvas_size.0 - 24.0).max(100.0);
-        let ch = (self.canvas_size.1 - 16.0).max(100.0);
+        let vp = self.active_pan_viewport();
+        let (pad_w, pad_h) = if self.state.compare.is_some() {
+            (12.0, 12.0)
+        } else {
+            (24.0, 16.0)
+        };
+        let cw = (vp.0 - pad_w).max(100.0);
+        let ch = (vp.1 - pad_h).max(100.0);
         (cw / iw).min(ch / ih).min(1.0)
     }
 
     pub fn effective_zoom(&self) -> f32 {
-        if self.zoom_fit_mode {
+        if self.zoom_fit_mode && !self.zoom_fit_animating {
             self.compute_fit_zoom()
         } else {
             self.zoom_spring.value().clamp(0.05, MAX_ZOOM_FACTOR)

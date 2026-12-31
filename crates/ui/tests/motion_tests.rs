@@ -129,14 +129,17 @@ fn test_drag_out_threshold_8px_and_slider_bounds_math() {
     assert!(!exceeds_drag_threshold((100.0, 100.0), (105.0, 105.0))); // dist = 7.07 < 8
     assert!(exceeds_drag_threshold((100.0, 100.0), (108.0, 100.0))); // dist = 8.0 >= 8
 
-    // Dynamic track bounds: left=800, width=112
+    // Dynamic track bounds: left=800, width=112 covering full 5%..1600% logarithmic zoom range
     let z_left = slider_x_to_zoom(800.0, 800.0, 112.0);
     let z_right = slider_x_to_zoom(912.0, 800.0, 112.0);
     assert!((z_left - 0.05).abs() < 0.001);
-    assert!((z_right - 4.0).abs() < 0.001);
+    assert!((z_right - 16.0).abs() < 0.01);
     let t_mid = zoom_to_slider_t(1.0);
     let z_roundtrip = slider_x_to_zoom(800.0 + t_mid * 112.0, 800.0, 112.0);
     assert!((z_roundtrip - 1.0).abs() < 0.01);
+    let t_800 = zoom_to_slider_t(8.0);
+    let z_800 = slider_x_to_zoom(800.0 + t_800 * 112.0, 800.0, 112.0);
+    assert!((z_800 - 8.0).abs() < 0.05);
 }
 
 #[test]
@@ -236,4 +239,82 @@ fn test_wheel_zoom_curve_touchpad_normalization_and_1to1_pan_edge_reanchor() {
     let (pan_rev, _, _) =
         compute_clamped_pan_drag((580.0, 300.0), origin, start, (1600.0, 1000.0), (1000.0, 800.0));
     assert!((pan_rev.0 - 280.0).abs() < 0.01);
+}
+
+#[test]
+fn test_rubber_band_pan_inertia_and_virtualized_filmstrip_gestures() {
+    use lumaview_ui::interaction::{
+        FilmstripDragIntent, RenameTextBuffer, classify_filmstrip_drag,
+        compute_filmstrip_visible_range, compute_rubber_band_pan_drag,
+        filmstrip_center_scroll_for, filmstrip_max_scroll, should_block_canvas_shortcut_any,
+        step_inertial_coast,
+    };
+
+    // 1. Rubber-band pan tracks 1:1 inside bounds and applies soft resistance past edges
+    let inside = compute_rubber_band_pan_drag(
+        (200.0, 300.0),
+        (100.0, 300.0),
+        (0.0, 0.0),
+        (1600.0, 1000.0),
+        (1000.0, 800.0),
+    );
+    assert!((inside.0 - 100.0).abs() < 0.01);
+
+    let over = compute_rubber_band_pan_drag(
+        (600.0, 300.0),
+        (100.0, 300.0),
+        (0.0, 0.0),
+        (1600.0, 1000.0),
+        (1000.0, 800.0),
+    );
+    // max_x = 300, raw = 500 -> overscroll resisted smoothly between 300 and 388
+    assert!(over.0 > 300.0 && over.0 < 388.0, "got {}", over.0);
+
+    // 2. Exponential flick inertia glides smoothly and stops cleanly at edge
+    let (p1, v1, moving1) = step_inertial_coast(0.0, 1200.0, -300.0, 300.0, 1.0 / 60.0, 7.5);
+    assert!(moving1 && p1 > 10.0 && v1 < 1200.0);
+    let (p_edge, v_edge, moving_edge) = step_inertial_coast(295.0, 1200.0, -300.0, 300.0, 1.0 / 60.0, 7.5);
+    assert!(!moving_edge && (p_edge - 300.0).abs() < 0.01 && v_edge == 0.0);
+
+    // 3. Virtualized filmstrip handles 1,000 photos in O(1) visible range!
+    let max_s = filmstrip_max_scroll(1000, 1200.0);
+    assert!(max_s > 90_000.0);
+    let center_500 = filmstrip_center_scroll_for(500, 1000, 1200.0);
+    let vis = compute_filmstrip_visible_range(center_500, 1200.0, 1000, 2);
+    assert!(vis.contains(&500));
+    assert!(vis.len() <= 20, "must virtualize visible slice, got {} tiles", vis.len());
+
+    // 4. Filmstrip drag disambiguation: horizontal = pan strip, strong pull upward = OLE copy!
+    assert_eq!(
+        classify_filmstrip_drag((400.0, 700.0), (402.0, 701.0), 660.0),
+        FilmstripDragIntent::Undecided
+    );
+    assert_eq!(
+        classify_filmstrip_drag((400.0, 700.0), (360.0, 698.0), 660.0),
+        FilmstripDragIntent::PanStrip
+    );
+    assert_eq!(
+        classify_filmstrip_drag((400.0, 700.0), (403.0, 650.0), 660.0),
+        FilmstripDragIntent::DragOutFile
+    );
+
+    // 5. Rename auto-select-all & replace-on-type + Shift selection
+    let mut rbuf = RenameTextBuffer::default();
+    rbuf.set_text_selected_all("DSC_0123");
+    assert!(rbuf.has_selection());
+    assert_eq!(rbuf.selected_text(), "DSC_0123");
+    assert_eq!(rbuf.visual_segments(), ("", "DSC_0123", ""));
+    rbuf.insert_str("夜景封面");
+    assert_eq!(rbuf.text(), "夜景封面");
+    assert!(!rbuf.has_selection());
+    rbuf.move_left_ext(true);
+    rbuf.move_left_ext(true);
+    assert_eq!(rbuf.selected_text(), "封面");
+    rbuf.backspace();
+    assert_eq!(rbuf.text(), "夜景");
+
+    // 6. Extended shortcut guard blocks canvas shortcuts behind Delete Confirm and popup menus
+    assert!(should_block_canvas_shortcut_any(false, false, true, false, "right"));
+    assert!(should_block_canvas_shortcut_any(false, false, false, true, "delete"));
+    assert!(!should_block_canvas_shortcut_any(false, false, false, true, "escape"));
 }

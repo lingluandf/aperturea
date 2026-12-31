@@ -19,43 +19,99 @@ pub fn icon_button(
     active: bool,
     palette: &ThemePalette,
 ) -> Stateful<Div> {
-    let bg = if active {
+    icon_button_state(id, icon, active, false, false, palette)
+}
+
+pub fn icon_button_disabled(
+    id: impl Into<ElementId>,
+    icon: &'static [u8],
+    active: bool,
+    disabled: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    icon_button_state(id, icon, active, disabled, false, palette)
+}
+
+pub fn danger_icon_button(
+    id: impl Into<ElementId>,
+    icon: &'static [u8],
+    disabled: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    icon_button_state(id, icon, false, disabled, true, palette)
+}
+
+fn icon_button_state(
+    id: impl Into<ElementId>,
+    icon: &'static [u8],
+    active: bool,
+    disabled: bool,
+    danger: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    let bg = if active && !disabled {
         palette.accent_soft
     } else {
         gpui::rgba(0x00000000)
     };
-    let fg = if active {
+    let fg = if disabled {
+        palette.text_muted
+    } else if active {
         palette.accent
     } else {
         palette.text_primary
     };
-    let hover_bg = if active {
-        palette.accent_soft
+    let hover_bg = if danger {
+        crate::theme::with_alpha(palette.danger_hover, 0.22)
+    } else if active {
+        palette.accent_soft.into()
     } else {
-        palette.pill_hover
+        palette.pill_hover.into()
     };
-    div()
+    let danger_fg = if palette.is_dark {
+        gpui::rgb(0xFF7B7B)
+    } else {
+        gpui::rgb(0xDC2626)
+    };
+    let mut btn = div()
         .id(id.into())
-        .w(px(34.0))
+        .w(px(32.0))
         .h(px(30.0))
         .rounded(px(6.0))
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
         .bg(bg)
         .border_1()
-        .border_color(if active {
+        .border_color(if active && !disabled {
             palette.accent
         } else {
             gpui::rgba(0x00000000)
-        })
-        .hover(move |s| s.bg(hover_bg))
-        .active({
-            let active_bg = palette.pill_active;
-            move |s| s.bg(active_bg).pt(px(1.0))
-        })
-        .child(svg_icon(icon, 16.0, fg))
+        });
+
+    if disabled {
+        btn = btn.opacity(0.36).cursor_default();
+    } else {
+        let active_bg = palette.pill_active;
+        btn = btn
+            .cursor_pointer()
+            .hover(move |s| {
+                let s = s.bg(hover_bg);
+                if danger { s.text_color(danger_fg) } else { s }
+            })
+            .active(move |s| s.bg(active_bg).pt(px(1.0)));
+    }
+    btn.child(svg_icon(icon, 15.5, fg))
+}
+
+pub fn toolbar_divider(palette: &ThemePalette) -> AnyElement {
+    div()
+        .w(px(1.0))
+        .h(px(18.0))
+        .mx(px(4.0))
+        .bg(palette.border_subtle)
+        .flex_shrink_0()
+        .into_any_element()
 }
 
 pub fn pill_button(
@@ -66,17 +122,31 @@ pub fn pill_button(
     active: bool,
     palette: &ThemePalette,
 ) -> Stateful<Div> {
-    let bg = if active {
+    pill_button_disabled(id, label, leading_icon, trailing_icon, active, false, palette)
+}
+
+pub fn pill_button_disabled(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    leading_icon: Option<&'static [u8]>,
+    trailing_icon: Option<&'static [u8]>,
+    active: bool,
+    disabled: bool,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    let bg = if active && !disabled {
         palette.accent_soft
     } else {
         palette.pill_bg
     };
-    let border = if active {
+    let border = if active && !disabled {
         palette.accent
     } else {
         palette.border
     };
-    let fg = if active {
+    let fg = if disabled {
+        palette.text_muted
+    } else if active {
         palette.accent
     } else {
         palette.text_primary
@@ -87,28 +157,68 @@ pub fn pill_button(
     let mut el = div()
         .id(id.into())
         .h(px(30.0))
-        .px(px(11.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(12.5))
+        .text_color(fg);
+
+    if disabled {
+        el = el.opacity(0.38).cursor_default();
+    } else {
+        el = el
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .active(move |s| s.bg(active_bg).pt(px(1.0)));
+    }
+
+    if let Some(ic) = leading_icon {
+        el = el.child(svg_icon(ic, 15.0, fg));
+    }
+    el = el.child(label.into());
+    if let Some(ic) = trailing_icon {
+        el = el.child(svg_icon(ic, 12.0, palette.text_secondary));
+    }
+    el
+}
+
+/// Solid high-contrast danger CTA button for destructive confirmation dialogs.
+pub fn danger_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    let white = gpui::rgb(0xFFFFFF);
+    let bg = if palette.is_dark {
+        gpui::rgb(0xD9383A)
+    } else {
+        gpui::rgb(0xDC2626)
+    };
+    let hover_bg = if palette.is_dark {
+        gpui::rgb(0xEF4444)
+    } else {
+        gpui::rgb(0xB91C1C)
+    };
+    div()
+        .id(id.into())
+        .h(px(32.0))
+        .px(px(14.0))
         .rounded(px(6.0))
         .flex()
         .items_center()
         .gap(px(6.0))
         .cursor_pointer()
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .text_size(px(12.5))
-        .text_color(fg)
+        .text_color(white)
         .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(active_bg).pt(px(1.0)));
-
-    if let Some(ic) = leading_icon {
-        el = el.child(svg_icon(ic, 15.5, fg));
-    }
-    el = el.child(label.into());
-    if let Some(ic) = trailing_icon {
-        el = el.child(svg_icon(ic, 12.5, palette.text_secondary));
-    }
-    el
+        .active(|s| s.opacity(0.9).pt(px(1.0)))
+        .child(label.into())
 }
 
 /// Solid high-contrast accent CTA button for modal primary confirmation actions.

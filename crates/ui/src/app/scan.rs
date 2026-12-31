@@ -150,8 +150,7 @@ impl LumaViewApp {
                             // the full album list, update index/scroll, and launch neighbor prefetch.
                             app.state.entries = entries;
                             app.state.current_index = initial_index;
-                            app.filmstrip_scroll_x
-                                .snap_to(initial_index as f32 * 98.0);
+                            app.center_filmstrip_on_active(true);
                             app.cache.update_navigation(
                                 app.state.current_index,
                                 app.state.last_direction,

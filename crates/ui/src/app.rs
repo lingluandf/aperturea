@@ -40,13 +40,14 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use crate::components::toast::ToastState;
+use crate::icons;
 use crate::interaction::{
-    BoundedThumbAtlas, RenameTextBuffer, TextureRetirementQueue,
-    exceeds_drag_threshold, should_block_canvas_shortcut,
+    BoundedThumbAtlas, FilmstripDragIntent, RenameTextBuffer, TextureRetirementQueue,
+    classify_filmstrip_drag, exceeds_drag_threshold, should_block_canvas_shortcut_any,
     slider_x_to_zoom, video_track_x_to_timestamp_ms,
 };
-use crate::motion::{AdaptiveFlipTimer, PresenceAnim, SafeTriangle, SpringConfig, SpringState};
-use crate::theme::{ThemePalette, brand_accent, palette_for};
+use crate::motion::{PresenceAnim, SafeTriangle, SpringConfig, SpringState};
+use crate::theme::{ThemePalette, brand_accent, palette_for, with_alpha};
 
 #[derive(Clone, Debug)]
 pub struct LaunchOptions {
@@ -135,12 +136,14 @@ pub struct LumaViewApp {
     pub slideshow_running: bool,
     pub last_slideshow_tick: Instant,
 
-    // Zoom & Pan physics (120Hz interruptible springs)
+    // Zoom & Pan physics (120Hz interruptible springs + flick inertia + rubber-band edge bounce)
     pub zoom_fit_mode: bool,
+    pub zoom_fit_animating: bool,
     pub zoom_spring: SpringState,
     pub pan_x: SpringState,
     pub pan_y: SpringState,
     pub pan_velocity: (f32, f32),
+    pub pan_inertia_active: bool,
     pub last_pan_move_at: Instant,
     pub canvas_dragging: bool,
     pub drag_origin: Option<(f32, f32)>,
@@ -153,16 +156,37 @@ pub struct LumaViewApp {
     pub canvas_size: (f32, f32),
     pub pointer_pos: (f32, f32),
 
-    // Flip, Rotate & Page Transition animations
-    pub flip_timer: AdaptiveFlipTimer,
-    pub page_slide_spring: SpringState,
-    pub page_fade: f32,
+    // Transform micro-animations & virtualized draggable filmstrip state
     pub flip_h_anim: SpringState,
     pub flip_v_anim: SpringState,
     pub rotate_pulse: SpringState,
     pub filmstrip_scroll_x: SpringState,
+    pub filmstrip_viewport_bounds: Arc<Mutex<(f32, f32, f32)>>,
+    pub filmstrip_scrollbar_bounds: Arc<Mutex<(f32, f32)>>,
+    pub filmstrip_dragging: bool,
+    pub filmstrip_scrollbar_dragging: bool,
+    pub filmstrip_drag_origin: Option<(f32, f32)>,
+    pub filmstrip_drag_scroll_start: f32,
+    pub filmstrip_drag_intent: FilmstripDragIntent,
+    pub filmstrip_drag_entry: Option<PhotoEntry>,
+    pub filmstrip_velocity: f32,
+    pub filmstrip_inertia_active: bool,
+    pub last_filmstrip_move_at: Instant,
+    pub filmstrip_hovered_index: Option<usize>,
+    pub(crate) filmstrip_thumb_in_flight: HashSet<PathBuf>,
+    pub(crate) video_auto_hid_filmstrip: bool,
     pub left_arrow_hover: PresenceAnim,
     pub right_arrow_hover: PresenceAnim,
+
+    // Universal hover tooltips, auto-hiding video HUD, and immersive fullscreen chrome
+    pub active_tooltip: Option<(&'static str, &'static str, Option<&'static str>)>,
+    pub video_hud_presence: PresenceAnim,
+    pub video_hud_hovered: bool,
+    pub last_video_activity_at: Instant,
+    pub video_hover_ratio: Option<f32>,
+    pub video_center_osd: Option<(&'static [u8], Instant)>,
+    pub fullscreen_chrome_presence: PresenceAnim,
+    pub fullscreen_chrome_hovered: bool,
 
     // Animated UI panels, menus, submenus, modals & toast
     pub active_menu: ActiveMenu,
@@ -177,6 +201,9 @@ pub struct LumaViewApp {
     pub shortcuts_presence: PresenceAnim,
     pub first_run_presence: PresenceAnim,
     pub rename_presence: PresenceAnim,
+    pub delete_confirm_presence: PresenceAnim,
+    pub pending_delete_confirm: Option<file_ops::PendingDeleteConfirm>,
+    pub skip_delete_confirm_session: bool,
     pub toast: ToastState,
 
     // First-run & settings data
@@ -303,10 +330,12 @@ impl LumaViewApp {
             slideshow_running: false,
             last_slideshow_tick: Instant::now(),
             zoom_fit_mode: true,
+            zoom_fit_animating: false,
             zoom_spring: SpringState::new(1.0),
             pan_x: SpringState::new(0.0),
             pan_y: SpringState::new(0.0),
             pan_velocity: (0.0, 0.0),
+            pan_inertia_active: false,
             last_pan_move_at: Instant::now(),
             canvas_dragging: false,
             drag_origin: None,
@@ -318,15 +347,34 @@ impl LumaViewApp {
             viewport_size: (1280.0, 820.0),
             canvas_size: (1280.0, 680.0),
             pointer_pos: (640.0, 340.0),
-            flip_timer: AdaptiveFlipTimer::new(),
-            page_slide_spring: SpringState::new(0.0),
-            page_fade: 1.0,
             flip_h_anim: SpringState::new(1.0),
             flip_v_anim: SpringState::new(1.0),
             rotate_pulse: SpringState::new(1.0),
             filmstrip_scroll_x: SpringState::new(0.0),
+            filmstrip_viewport_bounds: Arc::new(Mutex::new((16.0, 680.0, 1200.0))),
+            filmstrip_scrollbar_bounds: Arc::new(Mutex::new((30.0, 1160.0))),
+            filmstrip_dragging: false,
+            filmstrip_scrollbar_dragging: false,
+            filmstrip_drag_origin: None,
+            filmstrip_drag_scroll_start: 0.0,
+            filmstrip_drag_intent: FilmstripDragIntent::Undecided,
+            filmstrip_drag_entry: None,
+            filmstrip_velocity: 0.0,
+            filmstrip_inertia_active: false,
+            last_filmstrip_move_at: Instant::now(),
+            filmstrip_hovered_index: None,
+            filmstrip_thumb_in_flight: HashSet::new(),
+            video_auto_hid_filmstrip: false,
             left_arrow_hover: PresenceAnim::closed(),
             right_arrow_hover: PresenceAnim::closed(),
+            active_tooltip: None,
+            video_hud_presence: PresenceAnim::opened().with_config(SpringConfig::gentle()),
+            video_hud_hovered: false,
+            last_video_activity_at: Instant::now(),
+            video_hover_ratio: None,
+            video_center_osd: None,
+            fullscreen_chrome_presence: PresenceAnim::closed().with_config(SpringConfig::snappy()),
+            fullscreen_chrome_hovered: false,
             active_menu: ActiveMenu::None,
             menu_presence: PresenceAnim::closed(),
             active_submenu: ActiveSubmenu::None,
@@ -339,6 +387,9 @@ impl LumaViewApp {
             shortcuts_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
             first_run_presence,
             rename_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
+            delete_confirm_presence: PresenceAnim::closed().with_config(SpringConfig::snappy()),
+            pending_delete_confirm: None,
+            skip_delete_confirm_session: false,
             toast: ToastState::default(),
             first_run_preset: AssocPreset::AllWithRaw,
             editors,
@@ -430,6 +481,44 @@ impl LumaViewApp {
             || self.shortcuts_presence.is_open()
             || self.first_run_presence.is_open()
             || self.rename_presence.is_open()
+            || self.delete_confirm_presence.is_open()
+    }
+
+    pub fn set_hover_tooltip(
+        &mut self,
+        hovered: bool,
+        label: &'static str,
+        shortcut: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_hover_tooltip_id(label, hovered, label, shortcut, cx);
+    }
+
+    pub fn set_hover_tooltip_id(
+        &mut self,
+        owner_id: &'static str,
+        hovered: bool,
+        label: &'static str,
+        shortcut: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if hovered {
+            self.active_tooltip = Some((owner_id, label, shortcut));
+            cx.notify();
+        } else if self
+            .active_tooltip
+            .is_some_and(|(cur_id, _, _)| cur_id == owner_id)
+        {
+            self.active_tooltip = None;
+            cx.notify();
+        }
+    }
+
+    pub fn note_video_activity(&mut self) {
+        self.last_video_activity_at = Instant::now();
+        if !self.video_hud_presence.is_open() {
+            self.video_hud_presence.open();
+        }
     }
 
     pub fn retire_image(&mut self, img: Arc<RenderImage>) {
@@ -460,9 +549,12 @@ impl LumaViewApp {
     }
 
     pub fn display_max_edge(&self) -> u32 {
-        // Screen-matched 2.5K QHD+ proxy (~17.5 MB vs 39.3 MB at 4K) — 2.25x less RAM/VRAM
-        // and 2.25x faster GPU upload while zooming past 70% seamlessly loads FullRes 1:1 tiles.
-        2560
+        // Match the proxy to the actual viewport instead of decoding every photo to a fixed
+        // 2.5K surface. A normal 1280px window now uses a 1920px proxy, while large/QHD
+        // windows retain the 2560px ceiling. This cuts cold decode, RAM and GPU upload work
+        // on laptops without reducing the detail budget on large displays.
+        let viewport_edge = self.viewport_size.0.max(self.viewport_size.1).max(1.0);
+        ((viewport_edge * 1.5).round() as u32).clamp(1536, 2560)
     }
 
     pub fn apply_transform_action(
@@ -577,6 +669,15 @@ impl LumaViewApp {
     }
 
     pub fn open_submenu(&mut self, sub: ActiveSubmenu, cx: &mut Context<Self>) {
+        self.open_submenu_directed(sub, false, cx);
+    }
+
+    pub fn open_submenu_directed(
+        &mut self,
+        sub: ActiveSubmenu,
+        flip_left: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_submenu == sub && self.submenu_presence.is_open() {
             return;
         }
@@ -584,10 +685,11 @@ impl LumaViewApp {
         self.submenu_presence.snap(false);
         self.submenu_presence.open();
         let (px, py) = self.pointer_pos;
+        let dx = if flip_left { -250.0 } else { 250.0 };
         self.submenu_safe_triangle = Some(SafeTriangle::new(
             (px, py),
-            (px + 250.0, (py - 180.0).max(0.0)),
-            (px + 250.0, py + 260.0),
+            (px + dx, (py - 180.0).max(0.0)),
+            (px + dx, py + 260.0),
         ));
         cx.notify();
     }
@@ -670,14 +772,10 @@ impl LumaViewApp {
                                 start.elapsed().as_millis()
                             );
                         }
-                        if self.loading_preview.is_some() {
-                            self.page_fade = 1.0;
-                            self.page_slide_spring.snap_to(0.0);
-                        }
                         self.reset_loading_preview();
                         self.pending_nav_since = None;
                         self.last_decode_error = None;
-                        if self.zoom_fit_mode {
+                        if self.zoom_fit_mode && !self.zoom_fit_animating {
                             let fit = self.compute_fit_zoom();
                             self.zoom_spring.snap_to(fit);
                         }
@@ -722,10 +820,22 @@ impl LumaViewApp {
         if self.video_player.current_path() != Some(path.as_path()) {
             self.video_player.open(path);
         }
+        self.note_video_activity();
         self.video_player.toggle_play();
         if !self.video_player.is_playing() && (self.focus_peaking || self.clipping_warning) {
             self.refresh_overlay(false, cx);
         }
+        cx.notify();
+    }
+
+    pub fn toggle_video_playback_with_osd(&mut self, cx: &mut Context<Self>) {
+        self.toggle_video_playback(cx);
+        let ic = if self.video_player.is_playing() {
+            icons::ICON_PLAY
+        } else {
+            icons::ICON_PAUSE
+        };
+        self.video_center_osd = Some((ic, Instant::now()));
         cx.notify();
     }
 
@@ -736,14 +846,22 @@ impl LumaViewApp {
         if self.video_player.current_path() != Some(path.as_path()) {
             self.video_player.open(path);
         }
+        self.note_video_activity();
         self.video_player.seek_by(delta_ms);
-        cx.notify();
+        let secs = delta_ms / 1000;
+        let msg = if secs > 0 {
+            format!("快进 +{secs} 秒")
+        } else {
+            format!("快退 {secs} 秒")
+        };
+        self.show_toast(msg, None, cx);
     }
 
     pub fn toggle_video_mute(&mut self, cx: &mut Context<Self>) {
-        if self.current_video_path().is_none() {
+        if self.current_video_path().is_none() || !self.video_player.has_audio() {
             return;
         }
+        self.note_video_activity();
         let muted = self.video_player.toggle_mute();
         self.show_toast(
             if muted { "视频已静音" } else { "已恢复视频音量" },
@@ -783,9 +901,10 @@ impl LumaViewApp {
             dirty = true;
         }
 
-        // 3. Slideshow timer
+        // 3. Slideshow timer (video-aware: never abruptly interrupts an actively playing video!)
         if self.slideshow_running
-            && !self.state.entries.is_empty()
+            && self.state.entries.len() > 1
+            && !(self.current_video_path().is_some() && self.video_player.is_playing())
             && self.last_slideshow_tick.elapsed()
                 >= Duration::from_secs(self.config.slideshow_interval_secs.max(1) as u64)
         {
@@ -868,22 +987,66 @@ impl LumaViewApp {
         animating |= self.shortcuts_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.first_run_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.rename_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.delete_confirm_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.left_arrow_hover.tick_with_reduced_motion(dt, rm);
         animating |= self.right_arrow_hover.tick_with_reduced_motion(dt, rm);
+        animating |= self.video_hud_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.fullscreen_chrome_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.toast.tick(dt);
 
-        animating |= self.zoom_spring.step(dt, SpringConfig::zoom());
-        animating |= self.pan_x.step(dt, SpringConfig::zoom());
-        animating |= self.pan_y.step(dt, SpringConfig::zoom());
-        animating |= self.page_slide_spring.step(dt, SpringConfig::snappy());
-        animating |= self.flip_h_anim.step(dt, SpringConfig::transform());
-        animating |= self.flip_v_anim.step(dt, SpringConfig::transform());
-        animating |= self.rotate_pulse.step(dt, SpringConfig::transform());
-        animating |= self.filmstrip_scroll_x.step(dt, SpringConfig::gentle());
+        // Smooth click/wheel/Fit zoom, pan inertia & rubber-band edge bounce, and filmstrip physics
+        if rm {
+            let zt = self.zoom_spring.target();
+            self.zoom_spring.snap_to(zt);
+            let pxt = self.pan_x.target();
+            let pyt = self.pan_y.target();
+            self.pan_x.snap_to(pxt);
+            self.pan_y.snap_to(pyt);
+            self.flip_h_anim.snap_to(1.0);
+            self.flip_v_anim.snap_to(1.0);
+            self.rotate_pulse.snap_to(1.0);
+            let fst = self.filmstrip_scroll_x.target();
+            self.filmstrip_scroll_x.snap_to(fst);
+            self.zoom_fit_animating = false;
+            self.pan_inertia_active = false;
+            self.filmstrip_inertia_active = false;
+        } else {
+            let zoom_moving = self.zoom_spring.step(dt, SpringConfig::zoom());
+            animating |= zoom_moving;
+            if self.zoom_fit_animating && !zoom_moving {
+                self.zoom_fit_animating = false;
+            }
+            animating |= self.pan_x.step(dt, SpringConfig::pan_bounce());
+            animating |= self.pan_y.step(dt, SpringConfig::pan_bounce());
+            animating |= self.step_pan_inertia(dt);
+            animating |= self.flip_h_anim.step(dt, SpringConfig::transform());
+            animating |= self.flip_v_anim.step(dt, SpringConfig::transform());
+            animating |= self.rotate_pulse.step(dt, SpringConfig::transform());
+            animating |= self.filmstrip_scroll_x.step(dt, SpringConfig::filmstrip());
+            animating |= self.step_filmstrip_inertia(dt);
+        }
 
-        if self.page_fade < 1.0 {
-            self.page_fade = (self.page_fade + dt * 9.5).min(1.0);
-            animating = true;
+        // Auto-hide Video HUD after 2.5s of mouse stillness while actively playing
+        if self.current_video_path().is_some() {
+            let should_auto_hide = self.video_player.is_playing()
+                && !self.video_hud_hovered
+                && !self.video_player.is_scrubbing()
+                && !self.has_blocking_overlay()
+                && self.last_video_activity_at.elapsed() >= Duration::from_millis(2500);
+            if should_auto_hide && self.video_hud_presence.is_open() {
+                self.video_hud_presence.close();
+                animating = true;
+            } else if !self.video_player.is_playing() && !self.video_hud_presence.is_open() {
+                self.video_hud_presence.open();
+                animating = true;
+            }
+        }
+        if let Some((_, since)) = self.video_center_osd {
+            if since.elapsed() < Duration::from_millis(460) {
+                animating = true;
+            } else {
+                self.video_center_osd = None;
+            }
         }
 
         // Drain cache & video stream events at full VSync cadence while actively playing/scrubbing video
@@ -920,10 +1083,24 @@ impl LumaViewApp {
         let ctrl = ev.keystroke.modifiers.control;
         let shift = ev.keystroke.modifiers.shift;
 
+        // Safe Delete Confirmation Modal keyboard handling (Enter confirms, Esc cancels)
+        if self.delete_confirm_presence.is_open() {
+            match key {
+                "escape" => {
+                    cx.stop_propagation();
+                    self.cancel_pending_delete(cx);
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    self.confirm_pending_delete(cx);
+                }
+                _ => cx.stop_propagation(),
+            }
+            return;
+        }
+
         // If Rename modal is open, route editing keys cleanly (IME composition flows through EntityInputHandler)
         if self.rename_presence.is_open() {
-            // While an IME composition is active (e.g. Microsoft Pinyin), let the IME handle
-            // Enter/Escape/Backspace/Arrows first instead of prematurely confirming or closing.
             if self.rename_buffer.marked_utf16_range().is_some() {
                 cx.propagate();
                 return;
@@ -937,6 +1114,36 @@ impl LumaViewApp {
                 "enter" => {
                     cx.stop_propagation();
                     self.confirm_rename(cx);
+                }
+                "a" if ctrl => {
+                    cx.stop_propagation();
+                    self.rename_buffer.select_all();
+                    cx.notify();
+                }
+                "c" if ctrl => {
+                    cx.stop_propagation();
+                    let sel = if self.rename_buffer.has_selection() {
+                        self.rename_buffer.selected_text().to_owned()
+                    } else {
+                        self.rename_buffer.text().to_owned()
+                    };
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(sel);
+                    }
+                }
+                "x" if ctrl => {
+                    cx.stop_propagation();
+                    if self.rename_buffer.has_selection() {
+                        let sel = self.rename_buffer.selected_text().to_owned();
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(sel);
+                        }
+                        self.rename_buffer.backspace();
+                        self.rename_error = validate_windows_stem(self.rename_buffer.text())
+                            .err()
+                            .map(|e| e.to_string());
+                        cx.notify();
+                    }
                 }
                 "backspace" => {
                     cx.stop_propagation();
@@ -956,22 +1163,22 @@ impl LumaViewApp {
                 }
                 "left" => {
                     cx.stop_propagation();
-                    self.rename_buffer.move_left();
+                    self.rename_buffer.move_left_ext(shift);
                     cx.notify();
                 }
                 "right" => {
                     cx.stop_propagation();
-                    self.rename_buffer.move_right();
+                    self.rename_buffer.move_right_ext(shift);
                     cx.notify();
                 }
                 "home" => {
                     cx.stop_propagation();
-                    self.rename_buffer.move_home();
+                    self.rename_buffer.move_home_ext(shift);
                     cx.notify();
                 }
                 "end" => {
                     cx.stop_propagation();
-                    self.rename_buffer.move_end();
+                    self.rename_buffer.move_end_ext(shift);
                     cx.notify();
                 }
                 "v" if ctrl => {
@@ -987,7 +1194,6 @@ impl LumaViewApp {
                     }
                 }
                 _ => {
-                    // Propagate printable keys so Windows TranslateMessage emits WM_CHAR into EntityInputHandler!
                     if !ctrl && !ev.keystroke.modifiers.alt {
                         cx.propagate();
                     } else {
@@ -1006,25 +1212,30 @@ impl LumaViewApp {
             return;
         }
 
-        // Prevent canvas shortcuts (Delete, Arrows, Rotate, Space, etc.) from leaking behind Settings/First-Run modals!
-        if should_block_canvas_shortcut(
+        // Prevent canvas shortcuts from leaking behind ANY open modal or popup menu!
+        if should_block_canvas_shortcut_any(
             self.settings_presence.is_open(),
             self.first_run_presence.is_open(),
+            self.delete_confirm_presence.is_open(),
+            self.menu_presence.is_open(),
             key,
         ) {
             return;
         }
 
+        let is_video = self.current_video_path().is_some();
+        let has_photo = self.active_entry().is_some();
+
         match key {
-            "space" if self.current_video_path().is_some() => self.toggle_video_playback(cx),
-            "up" if self.current_video_path().is_some() => self.seek_video_by(10_000, cx),
-            "down" if self.current_video_path().is_some() => self.seek_video_by(-10_000, cx),
-            "m" if !ctrl && self.current_video_path().is_some() => self.toggle_video_mute(cx),
+            "space" if is_video => self.toggle_video_playback_with_osd(cx),
+            "up" if is_video => self.seek_video_by(10_000, cx),
+            "down" if is_video => self.seek_video_by(-10_000, cx),
+            "m" if !ctrl && is_video => self.toggle_video_mute(cx),
             "right" | "pagedown" => self.step_image(1, cx),
             "left" | "pageup" => self.step_image(-1, cx),
-            "home" => self.navigate_to(0, true, cx),
+            "home" => self.navigate_to(0, false, cx),
             "end" if !self.state.entries.is_empty() => {
-                self.navigate_to(self.state.entries.len() - 1, true, cx);
+                self.navigate_to(self.state.entries.len() - 1, false, cx);
             }
             "escape" => {
                 if self.settings_presence.is_open() {
@@ -1045,46 +1256,55 @@ impl LumaViewApp {
                 }
                 cx.notify();
             }
-            "h" if !ctrl => self.apply_transform_action(|t| t.toggle_flip_h(), "flip_h", cx),
-            "v" if !ctrl => self.apply_transform_action(|t| t.toggle_flip_v(), "flip_v", cx),
-            "r" => {
+            "h" if !ctrl && has_photo && !is_video => {
+                self.apply_transform_action(|t| t.toggle_flip_h(), "flip_h", cx);
+            }
+            "v" if !ctrl && has_photo && !is_video => {
+                self.apply_transform_action(|t| t.toggle_flip_v(), "flip_v", cx);
+            }
+            "r" if has_photo && !is_video => {
                 if shift {
                     self.apply_transform_action(|t| t.rotate_ccw(), "rotate", cx);
                 } else {
                     self.apply_transform_action(|t| t.rotate_cw(), "rotate", cx);
                 }
             }
-            "0" => {
+            "s" if ctrl && has_photo && !is_video => self.save_visible_dialog(cx),
+            "0" if has_photo && !is_video => {
                 if ctrl {
                     self.apply_transform_action(|t| t.reset(), "reset", cx);
                 } else {
                     self.zoom_to_fit(cx);
                 }
             }
-            "1" if !ctrl => self.zoom_to_actual(cx),
-            "=" | "+" => {
+            "1" if !ctrl && has_photo && !is_video => self.zoom_to_actual(cx),
+            "=" | "+" if has_photo && !is_video => {
                 let z = self.target_zoom() * 1.25;
                 self.set_zoom_target(z, cx);
             }
-            "-" => {
+            "-" if has_photo && !is_video => {
                 let z = self.target_zoom() / 1.25;
                 self.set_zoom_target(z, cx);
             }
-            "space" | "t" => self.cycle_active_layer(cx),
-            "i" => {
+            "space" | "t" if has_photo && !is_video => self.cycle_active_layer(cx),
+            "i" if has_photo => {
                 self.inspector_presence.toggle();
                 cx.notify();
             }
-            "g" => {
+            "g" if has_photo => {
+                self.video_auto_hid_filmstrip = false;
                 self.filmstrip_presence.toggle();
                 self.config.show_filmstrip = self.filmstrip_presence.is_open();
                 self.persist_config();
+                if self.filmstrip_presence.is_open() {
+                    self.center_filmstrip_on_active(false);
+                }
                 cx.notify();
             }
-            "p" if !ctrl => self.toggle_focus_peaking(cx),
-            "e" if !ctrl => self.toggle_clipping_warning(cx),
-            "c" if ctrl => self.copy_image_to_clipboard(cx),
-            "c" => self.toggle_compare_2up(cx),
+            "p" if !ctrl && has_photo && !is_video => self.toggle_focus_peaking(cx),
+            "e" if !ctrl && has_photo && !is_video => self.toggle_clipping_warning(cx),
+            "c" if ctrl && has_photo && !is_video => self.copy_image_to_clipboard(cx),
+            "c" if has_photo && !is_video => self.toggle_compare_2up(cx),
             "l" if !ctrl => {
                 self.config.theme = match self.config.theme {
                     ThemeMode::Dark => ThemeMode::Light,
@@ -1112,8 +1332,8 @@ impl LumaViewApp {
                 self.shortcuts_presence.open();
                 cx.notify();
             }
-            "f2" => self.open_rename_modal(cx),
-            "f5" => {
+            "f2" if has_photo => self.open_rename_modal(cx),
+            "f5" if self.state.entries.len() > 1 => {
                 self.slideshow_running = !self.slideshow_running;
                 self.last_slideshow_tick = Instant::now();
                 self.show_toast(
@@ -1131,7 +1351,7 @@ impl LumaViewApp {
                 self.is_fullscreen = !self.is_fullscreen;
                 cx.notify();
             }
-            "delete" => self.delete_current_to_trash(cx),
+            "delete" if has_photo => self.request_delete_current(cx),
             _ => {}
         }
     }
@@ -1276,6 +1496,7 @@ impl Render for LumaViewApp {
         self.tick_animations(window, cx);
         match window.window_bounds() {
             gpui::WindowBounds::Windowed(b) => {
+                self.is_fullscreen = false;
                 let w = (f32::from(b.size.width).round() as u32).clamp(680, 7680);
                 let h = (f32::from(b.size.height).round() as u32).clamp(460, 4320);
                 if self.config.window_maximized
@@ -1289,22 +1510,35 @@ impl Render for LumaViewApp {
                 }
             }
             gpui::WindowBounds::Maximized(_) => {
+                self.is_fullscreen = false;
                 if !self.config.window_maximized {
                     self.config.window_maximized = true;
                     self.window_bounds_dirty_since = Some(Instant::now());
                 }
             }
-            gpui::WindowBounds::Fullscreen(_) => {}
+            gpui::WindowBounds::Fullscreen(_) => {
+                self.is_fullscreen = true;
+            }
         }
         let vp = window.viewport_size();
         let vp_w = f32::from(vp.width).max(320.0);
         let vp_h = f32::from(vp.height).max(240.0);
         self.viewport_size = (vp_w, vp_h);
-        let filmstrip_h = self.filmstrip_presence.progress() * 88.0;
+
+        let show_chrome = !self.is_fullscreen
+            || self.fullscreen_chrome_presence.should_render()
+            || self.has_blocking_overlay();
+        let top_h = if show_chrome { 48.0 } else { 0.0 };
+        let bottom_h = if show_chrome { 42.0 } else { 0.0 };
+        let filmstrip_h = if show_chrome && !self.state.entries.is_empty() {
+            self.filmstrip_presence.progress() * 94.0
+        } else {
+            0.0
+        };
         let inspector_w = self.inspector_presence.progress() * 304.0;
         self.canvas_size = (
             (vp_w - inspector_w).max(240.0),
-            (vp_h - 48.0 - 44.0 - filmstrip_h).max(200.0),
+            (vp_h - top_h - bottom_h - filmstrip_h).max(200.0),
         );
 
         let palette = self.palette();
@@ -1312,16 +1546,78 @@ impl Render for LumaViewApp {
             self.settings_presence.should_render(),
             self.shortcuts_presence.should_render(),
             self.first_run_presence.should_render(),
-            self.rename_presence.should_render(),
+            self.rename_presence.should_render() || self.delete_confirm_presence.should_render(),
         );
         let video_controls_visible = self.current_video_path().is_some()
             && self.state.compare.is_none()
-            && self.current_photo.is_some();
+            && self.current_photo.is_some()
+            && self.video_hud_presence.should_render();
         let bottom_toast_offset = compute_toast_bottom_offset(
-            self.filmstrip_presence.should_render(),
+            show_chrome && self.filmstrip_presence.should_render() && !self.state.entries.is_empty(),
             filmstrip_h,
             video_controls_visible,
         );
+
+        // Compute optional floating hover tooltip (anchored cleanly without overlapping thumbnails!)
+        enum FloatingTip {
+            Button {
+                label: String,
+                shortcut: Option<&'static str>,
+            },
+            FilmstripTile {
+                label: String,
+                center_x: f32,
+                above_y: f32,
+            },
+        }
+        let floating_tip: Option<FloatingTip> = if !self.has_blocking_overlay()
+            && !self.canvas_dragging
+            && !self.filmstrip_dragging
+            && !self.filmstrip_scrollbar_dragging
+            && !self.slider_dragging
+        {
+            if let Some((_, lbl, sc)) = self.active_tooltip {
+                Some(FloatingTip::Button {
+                    label: lbl.to_owned(),
+                    shortcut: sc,
+                })
+            } else if let Some(idx) = self.filmstrip_hovered_index
+                && self.filmstrip_presence.is_open()
+            {
+                self.state.entries.get(idx).map(|e| {
+                    let (vp_left, vp_top, vp_w_strip) = *self.filmstrip_viewport_bounds.lock();
+                    let total = self.state.entries.len();
+                    let content_w = crate::interaction::filmstrip_content_width(total);
+                    let max_scroll = crate::interaction::filmstrip_max_scroll(total, vp_w_strip);
+                    let scrollable = max_scroll > 1.0;
+                    let scroll_px = if scrollable {
+                        self.filmstrip_scroll_x.value()
+                    } else {
+                        0.0
+                    };
+                    let center_off = if scrollable {
+                        0.0
+                    } else {
+                        ((vp_w_strip - content_w) * 0.5).max(0.0)
+                    };
+                    let tile_center_x = vp_left
+                        + center_off
+                        + crate::interaction::FILMSTRIP_PAD_X
+                        + idx as f32 * crate::interaction::FILMSTRIP_PITCH
+                        + crate::interaction::FILMSTRIP_TILE_W * 0.5
+                        - scroll_px;
+                    FloatingTip::FilmstripTile {
+                        label: format!("{}  ·  {} / {}", e.display_name(), idx + 1, total),
+                        center_x: tile_center_x,
+                        above_y: (vp_top - 36.0).max(56.0),
+                    }
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         div()
             .id("lumaview-root")
@@ -1334,23 +1630,89 @@ impl Render for LumaViewApp {
             .bg(palette.canvas_bg)
             .text_color(palette.text_primary)
             .on_key_down(cx.listener(Self::handle_key_down))
-            // Global mouse-move & mouse-up capture so filmstrip/titlebar drag-out (>=8px),
-            // edge prev/next arrow hover, and zoom slider dragging work reliably across the whole window
+            // Global mouse-move & mouse-up capture for filmstrip drag/scrollbar, zoom slider,
+            // video scrub, zoomed pan, edge arrows, immersive fullscreen reveal, and drag-out copy
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
                 let x = f32::from(ev.position.x);
                 let y = f32::from(ev.position.y);
+                let moved = (x - this.pointer_pos.0).hypot(y - this.pointer_pos.1);
                 this.pointer_pos = (x, y);
 
-                // Update floating edge arrows strictly when cursor is inside the main canvas band
-                let in_canvas_y = y > 48.0 && y < 48.0 + this.canvas_size.1;
+                // Wake auto-hidden Video HUD on purposeful pointer motion
+                if this.current_video_path().is_some() && moved > 2.5 {
+                    let was_hidden = !this.video_hud_presence.is_open();
+                    this.note_video_activity();
+                    if was_hidden {
+                        cx.notify();
+                    }
+                }
+
+                // In immersive fullscreen (F11), hovering near top/bottom edge glides chrome in
+                if this.is_fullscreen {
+                    let near_edge = y < 56.0 || y > this.viewport_size.1 - 64.0;
+                    if near_edge != this.fullscreen_chrome_hovered {
+                        this.fullscreen_chrome_hovered = near_edge;
+                        if near_edge {
+                            this.fullscreen_chrome_presence.open();
+                        } else {
+                            this.fullscreen_chrome_presence.close();
+                        }
+                        cx.notify();
+                    }
+                }
+
+                // 1. Filmstrip bottom scrollbar dragging
+                if this.filmstrip_scrollbar_dragging {
+                    this.apply_filmstrip_scrollbar_scrub(x, cx);
+                    return;
+                }
+
+                // 2. Virtualized Filmstrip horizontal drag vs vertical drag-up OLE copy separation
+                if this.filmstrip_dragging
+                    && let Some(origin) = this.filmstrip_drag_origin
+                {
+                    let (_, strip_top, _) = *this.filmstrip_viewport_bounds.lock();
+                    if this.filmstrip_drag_intent == FilmstripDragIntent::Undecided {
+                        this.filmstrip_drag_intent =
+                            classify_filmstrip_drag(origin, (x, y), strip_top);
+                    }
+                    match this.filmstrip_drag_intent {
+                        FilmstripDragIntent::DragOutFile => {
+                            this.filmstrip_dragging = false;
+                            this.filmstrip_drag_origin = None;
+                            if let Some(entry) = this.filmstrip_drag_entry.take() {
+                                this.trigger_drag_out_for_entry(&entry, cx);
+                            }
+                            return;
+                        }
+                        FilmstripDragIntent::PanStrip => {
+                            this.apply_filmstrip_pan_drag(x, cx);
+                            return;
+                        }
+                        FilmstripDragIntent::Undecided => return,
+                    }
+                }
+
+                // 3. Floating edge arrows (strictly inside canvas width [0..cw], narrow 9% band,
+                //    never stuck open when cursor enters right Inspector drawer or during panning!)
+                let top_offset = if this.is_fullscreen && !this.fullscreen_chrome_presence.is_open() {
+                    0.0
+                } else {
+                    48.0
+                };
+                let in_canvas_y = y > top_offset && y < top_offset + this.canvas_size.1;
+                let cw = this.canvas_size.0.max(200.0);
+                let edge_band = (cw * 0.09).clamp(48.0, 108.0);
                 let allow_arrows = in_canvas_y
+                    && x >= 0.0
+                    && x < cw
                     && this.state.entries.len() > 1
                     && !this.has_blocking_overlay()
+                    && !this.canvas_dragging
                     && !this.slider_dragging
                     && !this.video_player.is_scrubbing();
-                let cw = this.canvas_size.0.max(200.0);
-                let show_left = allow_arrows && x < cw * 0.14;
-                let show_right = allow_arrows && x > cw * 0.86;
+                let show_left = allow_arrows && x < edge_band;
+                let show_right = allow_arrows && x > (cw - edge_band) && x < cw;
                 if show_left != this.left_arrow_hover.is_open() {
                     if show_left {
                         this.left_arrow_hover.open();
@@ -1371,7 +1733,7 @@ impl Render for LumaViewApp {
                 if this.slider_dragging {
                     let (left, width) = *this.slider_track_bounds.lock();
                     let target = slider_x_to_zoom(x, left, width);
-                    this.set_zoom_target(target, cx);
+                    this.set_zoom_target_from_slider(target, cx);
                     return;
                 }
 
@@ -1386,8 +1748,7 @@ impl Render for LumaViewApp {
                     return;
                 }
 
-                // Global zoomed-pan tracking across the whole window so dragging never
-                // stalls if the cursor brushes over the titlebar or filmstrip.
+                // Single clean global zoomed-pan handler (1:1 inside bounds + soft edge rubber-band)
                 if this.canvas_dragging && this.can_pan_current_photo() && !ev.modifiers.alt {
                     this.apply_pan_drag((x, y), cx);
                     return;
@@ -1403,10 +1764,23 @@ impl Render for LumaViewApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    let was_panning = this.canvas_dragging && this.can_pan_current_photo();
+                    let was_filmstrip_pan = this.filmstrip_dragging
+                        && this.filmstrip_drag_intent == FilmstripDragIntent::PanStrip;
                     this.canvas_dragging = false;
                     this.drag_origin = None;
                     this.pending_drag_out = None;
                     this.slider_dragging = false;
+                    this.filmstrip_dragging = false;
+                    this.filmstrip_scrollbar_dragging = false;
+                    this.filmstrip_drag_origin = None;
+                    this.filmstrip_drag_entry = None;
+                    if was_panning {
+                        this.finish_pan_drag(cx);
+                    }
+                    if was_filmstrip_pan {
+                        this.finish_filmstrip_drag(cx);
+                    }
                     if this.video_player.is_scrubbing() {
                         this.video_player.end_scrub();
                         cx.notify();
@@ -1414,8 +1788,6 @@ impl Render for LumaViewApp {
                 }),
             )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                // Ignore drops triggered when releasing our own outbound OLE drag back over
-                // LumaView's window — prevents clearing the canvas or rescanning the folder!
                 let recent_self_drag = this.outbound_drag_active
                     || this
                         .outbound_drag_finished_at
@@ -1428,8 +1800,8 @@ impl Render for LumaViewApp {
                     this.open_path(first, cx);
                 }
             }))
-            // 1. Unified 48px frameless Fluent titlebar + toolbar
-            .child(self.render_titlebar(&palette, cx))
+            // 1. Unified 48px frameless Fluent titlebar + toolbar (auto-hides in F11 fullscreen)
+            .when(show_chrome, |el| el.child(self.render_titlebar(&palette, cx)))
             // 2. Main center darkroom viewport (+ optional sliding right EXIF/histogram drawer)
             .child(
                 div()
@@ -1443,13 +1815,16 @@ impl Render for LumaViewApp {
                         el.child(self.render_inspector(&palette, cx))
                     }),
             )
-            // 3. Bottom floating filmstrip dock (animated spring slide)
-            .when(self.filmstrip_presence.should_render(), |el| {
-                el.child(self.render_filmstrip(&palette, cx))
-            })
-            // 4. Bottom 44px status & zoom control bar
-            .child(self.render_statusbar(&palette, cx))
-            // 5. Floating animated Toast / OSD capsule (anchored cleanly above bottom dock & video controls, BELOW menus!)
+            // 3. Bottom draggable virtualized floating filmstrip dock
+            .when(
+                show_chrome
+                    && self.filmstrip_presence.should_render()
+                    && !self.state.entries.is_empty(),
+                |el| el.child(self.render_filmstrip(&palette, cx)),
+            )
+            // 4. Bottom 42px status & zoom control bar (auto-hides in F11 fullscreen)
+            .when(show_chrome, |el| el.child(self.render_statusbar(&palette, cx)))
+            // 5. Floating animated Toast / OSD capsule (below menus when no modal is open)
             .when_some(
                 (!modal_overlay_visible)
                     .then(|| self.toast.render(&palette))
@@ -1467,11 +1842,11 @@ impl Render for LumaViewApp {
                     )
                 },
             )
-            // 6. Floating animated dropdown menus, context menu & secondary submenus (ALWAYS above canvas toast!)
+            // 6. Floating animated dropdown menus, context menu & secondary submenus
             .when(self.menu_presence.should_render(), |el| {
                 el.child(self.render_active_menus(&palette, cx))
             })
-            // 7. Animated Modals (Settings, Shortcuts Help, First-Run Default App Prompt, Rename)
+            // 7. Animated Modals (Settings, Shortcuts, First-Run, Rename, Safe Delete Confirmation)
             .when(self.settings_presence.should_render(), |el| {
                 el.child(self.render_settings_modal(&palette, cx))
             })
@@ -1484,7 +1859,10 @@ impl Render for LumaViewApp {
             .when(self.rename_presence.should_render(), |el| {
                 el.child(self.render_rename_modal(&palette, cx))
             })
-            // 8. In-modal Toast feedback (renders ABOVE active modals so Settings/Rename actions show instant feedback)
+            .when(self.delete_confirm_presence.should_render(), |el| {
+                el.child(self.render_delete_confirm_modal(&palette, cx))
+            })
+            // 8. In-modal Toast feedback (renders ABOVE active modals)
             .when_some(
                 modal_overlay_visible
                     .then(|| self.toast.render(&palette))
@@ -1502,6 +1880,75 @@ impl Render for LumaViewApp {
                     )
                 },
             )
+            // 9. Universal Hover Tooltip / Filmstrip Thumbnail Filename Preview Pill
+            .when_some(floating_tip, |el, tip| {
+                let (label, shortcut, anchor_x, top_y) = match tip {
+                    FloatingTip::Button { label, shortcut } => {
+                        let (px_x, px_y) = self.pointer_pos;
+                        let ty = if px_y < 76.0 {
+                            (px_y + 22.0).min(vp_h - 36.0)
+                        } else {
+                            (px_y - 42.0).max(54.0)
+                        };
+                        (label, shortcut, px_x, ty)
+                    }
+                    FloatingTip::FilmstripTile {
+                        label,
+                        center_x,
+                        above_y,
+                    } => (label, None, center_x, above_y),
+                };
+
+                let pill = div()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .bg(with_alpha(palette.surface_elevated, 0.96))
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .whitespace_nowrap()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_primary)
+                            .child(label),
+                    )
+                    .when_some(shortcut, |t, sc| {
+                        t.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(palette.pill_bg)
+                                .text_size(px(10.5))
+                                .text_color(palette.text_secondary)
+                                .child(sc),
+                        )
+                    });
+
+                // Exact zero-estimation centering around `anchor_x` using a symmetric flex box,
+                // pinning gracefully to left/right viewport margins near screen edges.
+                let half_box = 180.0f32;
+                let wrapper = if anchor_x < half_box + 12.0 {
+                    div().absolute().left(px(12.0)).top(px(top_y)).child(pill)
+                } else if anchor_x > vp_w - half_box - 12.0 {
+                    div().absolute().right(px(12.0)).top(px(top_y)).child(pill)
+                } else {
+                    div()
+                        .absolute()
+                        .left(px(anchor_x - half_box))
+                        .top(px(top_y))
+                        .w(px(half_box * 2.0))
+                        .flex()
+                        .justify_center()
+                        .child(pill)
+                };
+                el.child(wrapper)
+            })
     }
 }
 
@@ -1533,7 +1980,7 @@ pub fn format_short_duration(ms: u64) -> String {
     format!("{mins}:{secs:02}")
 }
 
-pub const MODAL_TOAST_BOTTOM_OFFSET: f32 = 28.0;
+pub const MODAL_TOAST_BOTTOM_OFFSET: f32 = 54.0;
 
 pub fn toast_should_render_above_modals(
     settings_open: bool,

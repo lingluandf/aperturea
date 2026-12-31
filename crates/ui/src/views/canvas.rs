@@ -12,7 +12,9 @@ use lumaview_core::state::ComparePane;
 use lumaview_platform_win::display::open_ms_store_hevc_page;
 
 use crate::app::{ActiveMenu, LumaViewApp, RenderedPhoto, decode_source_badge, format_video_clock};
-use crate::components::button::{icon_button, pill_button, primary_button, svg_icon};
+use crate::components::button::{
+    icon_button, icon_button_disabled, pill_button, primary_button, svg_icon,
+};
 use crate::icons;
 use crate::interaction::{
     exceeds_drag_threshold, normalize_wheel_lines_to_notches, normalize_wheel_pixels_to_notches,
@@ -85,13 +87,14 @@ impl LumaViewApp {
             .justify_center()
             .when(can_pan && self.canvas_dragging, |el| el.cursor_grabbing())
             .when(can_pan && !self.canvas_dragging, |el| el.cursor_grab())
-            // Reference-grade cursor-anchored wheel & Precision Touchpad zoom
+            // Reference-grade cursor-anchored wheel & Precision Touchpad zoom (images only)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
+                if this.current_video_path().is_some() {
+                    return;
+                }
                 let (notches, immediate) = match ev.delta {
                     ScrollDelta::Lines(p) => {
                         let n = normalize_wheel_lines_to_notches(p.y);
-                        // Small fractional WM_MOUSEWHEEL deltas come from Windows Precision Touchpads:
-                        // track immediately with 0ms lag; full discrete mouse clicks get crisp 80ms glide.
                         (n, n.abs() < 0.35)
                     }
                     ScrollDelta::Pixels(p) => {
@@ -110,13 +113,30 @@ impl LumaViewApp {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.active_tooltip = None;
                     if this.menu_presence.is_open() {
                         this.close_menus(cx);
                     }
                     let x = f32::from(ev.position.x);
                     let y = f32::from(ev.position.y);
+                    // Video canvas follows desktop video player conventions:
+                    // single-click toggles Play/Pause (with crisp center OSD), double-click toggles Fullscreen.
+                    if this.current_video_path().is_some() {
+                        this.note_video_activity();
+                        if ev.click_count == 2 {
+                            window.toggle_fullscreen();
+                            this.is_fullscreen = !this.is_fullscreen;
+                            cx.notify();
+                        } else if this.pointer_over_single_photo(x, y) {
+                            this.toggle_video_playback_with_osd(cx);
+                        }
+                        return;
+                    }
                     if ev.click_count == 2 {
+                        if this.active_entry().is_none() {
+                            return;
+                        }
                         if this.zoom_fit_mode {
                             this.zoom_to_actual_at_cursor((x, y), cx);
                         } else {
@@ -124,15 +144,12 @@ impl LumaViewApp {
                         }
                         return;
                     }
-                    // When zoomed (in single or 2-Up mode), dragging anywhere on the canvas pans 1:1.
-                    // When fitted/unzoomed, only a drag starting inside the displayed single photo
-                    // initiates native Windows OLE Copy Drag-Out so empty canvas margin stays idle.
                     let can_pan = this.can_pan_current_photo();
                     this.canvas_dragging = can_pan || this.pointer_over_single_photo(x, y);
                     this.drag_out_dispatched = false;
                     this.drag_origin = this.canvas_dragging.then_some((x, y));
-                    // Lock pan spring to current visual position when grabbing so there is zero jump.
                     if can_pan {
+                        this.pan_inertia_active = false;
                         let px_now = this.pan_x.value();
                         let py_now = this.pan_y.value();
                         this.pan_x.snap_to(px_now);
@@ -147,6 +164,9 @@ impl LumaViewApp {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                    if this.active_entry().is_none() || this.current_video_path().is_some() {
+                        return;
+                    }
                     if this.zoom_fit_mode {
                         this.zoom_to_actual_at_cursor(
                             (f32::from(ev.position.x), f32::from(ev.position.y)),
@@ -160,6 +180,10 @@ impl LumaViewApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                    // Never open a dead photo context menu on an empty welcome canvas.
+                    if this.active_entry().is_none() {
+                        return;
+                    }
                     this.context_menu_pos = (f32::from(ev.position.x), f32::from(ev.position.y));
                     this.open_menu(ActiveMenu::ContextMenu, cx);
                 }),
@@ -172,10 +196,8 @@ impl LumaViewApp {
                 if this.canvas_dragging
                     && let Some((ox, oy)) = this.drag_origin
                 {
-                    // A fitted single photo (or Alt+drag inside the photo) enters native Windows
-                    // OLE Copy Drag-Out after the 8px movement threshold. Zoomed single/2-Up
-                    // photos retain smooth left-drag panning without Alt.
                     let allow_drag_out = this.state.compare.is_none()
+                        && this.current_video_path().is_none()
                         && (this.is_unzoomed()
                             || (ev.modifiers.alt && this.pointer_over_single_photo(ox, oy)));
                     if allow_drag_out
@@ -187,23 +209,21 @@ impl LumaViewApp {
                         if let Some(entry) = this.active_entry().cloned() {
                             this.trigger_drag_out_for_entry(&entry, cx);
                         }
-                        return;
                     }
-
-                    // Zoomed canvas -> strict 1:1 cursor-locked direct grab (also handled globally on root).
-                    if this.can_pan_current_photo() {
-                        this.apply_pan_drag((x, y), cx);
-                    }
-
+                    // Zoomed panning is applied once in root's global on_mouse_move so it never fires twice.
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    let was_panning = this.canvas_dragging && this.can_pan_current_photo();
                     this.canvas_dragging = false;
                     this.drag_origin = None;
                     this.pending_drag_out = None;
                     this.slider_dragging = false;
+                    if was_panning {
+                        this.finish_pan_drag(cx);
+                    }
                     if this.video_player.is_scrubbing() {
                         this.video_player.end_scrub();
                         cx.notify();
@@ -289,6 +309,9 @@ impl LumaViewApp {
                         let h = palette.pill_hover;
                         move |s| s.bg(h)
                     })
+                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                        this.set_hover_tooltip(*hovered, "上一张", Some("←"), cx);
+                    }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.step_image(-1, cx)))
                     .child(svg_icon(icons::ICON_CHEVRON_LEFT, 20.0, palette.text_primary)),
@@ -318,6 +341,9 @@ impl LumaViewApp {
                         let h = palette.pill_hover;
                         move |s| s.bg(h)
                     })
+                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                        this.set_hover_tooltip(*hovered, "下一张", Some("→"), cx);
+                    }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.step_image(1, cx)))
                     .child(svg_icon(icons::ICON_CHEVRON_RIGHT, 20.0, palette.text_primary)),
@@ -442,11 +468,19 @@ impl LumaViewApp {
         let photo_top = (self.canvas_size.1 - disp_h) * 0.5 + oy;
 
         let is_video = self.current_video_path().is_some();
+        let center_osd = is_video
+            .then_some(self.video_center_osd)
+            .flatten()
+            .and_then(|(ic, since)| {
+                let elapsed = since.elapsed().as_secs_f32();
+                (elapsed < 0.45).then(|| (ic, (1.0 - elapsed / 0.45).clamp(0.0, 1.0)))
+            });
+
         div()
             .size_full()
             .relative()
             .overflow_hidden()
-            // Active crisp GPU photo frame + optional Focus Peaking / Clipping overlay
+            // Active crisp GPU photo frame (0ms hard-cut switching, zero fade dip)
             .child(
                 div()
                     .absolute()
@@ -454,7 +488,6 @@ impl LumaViewApp {
                     .top(px(photo_top))
                     .w(px(disp_w))
                     .h(px(disp_h))
-                    .opacity(self.page_fade)
                     .when(tiles.is_empty(), |el| el.child(
                         img(Arc::clone(&photo.render_image))
                             .w(px(disp_w))
@@ -473,10 +506,11 @@ impl LumaViewApp {
                         )
                     }),
             )
-            // Subtle floating decode-mode badge (JPG 成品 / 内嵌预览 / 真 RAW / 仅预览) in top-left corner of canvas
-            .when(!source_tag.is_empty(), |el| {
+            // Clickable floating decode-mode badge (JPG 成品 / 内嵌预览 / 真 RAW) in top-left
+            .when(!source_tag.is_empty() && !is_video, |el| {
                 el.child(
                     div()
+                        .id("canvas-source-badge")
                         .absolute()
                         .top(px(12.0))
                         .left(px(14.0))
@@ -488,10 +522,43 @@ impl LumaViewApp {
                         .border_color(rgba_white_subtle())
                         .text_size(px(11.5))
                         .text_color(palette.badge_text)
+                        .cursor_pointer()
+                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                            this.set_hover_tooltip(*hovered, "点击切换 JPG / RAW 预览层", Some("Space"), cx);
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cycle_active_layer(cx);
+                        }))
                         .child(source_tag),
                 )
             })
-            .when(is_video, |el| {
+            // Subtle centered Play/Pause flash OSD when clicking video canvas
+            .when_some(center_osd, |el, (ic, alpha)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(px(64.0))
+                                .rounded_full()
+                                .bg(with_alpha(gpui::rgb(0x101318), 0.72 * alpha))
+                                .border_1()
+                                .border_color(with_alpha(gpui::rgb(0xFFFFFF), 0.25 * alpha))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(svg_icon(ic, 28.0, gpui::rgb(0xFFFFFF))),
+                        ),
+                )
+            })
+            .when(is_video && self.video_hud_presence.should_render(), |el| {
+                let hud_p = self.video_hud_presence.progress();
+                let hud_slide = (1.0 - hud_p) * 14.0;
                 let pos_ms = self.video_player.position_ms();
                 let dur_opt = self.video_player.duration_ms();
                 let duration = dur_opt.unwrap_or(1).max(1);
@@ -503,6 +570,12 @@ impl LumaViewApp {
                 let playing = self.video_player.is_playing();
                 let muted = self.video_player.is_muted();
                 let has_audio = self.video_player.has_audio();
+                let hover_ratio = self.video_hover_ratio;
+                let track_h = if hover_ratio.is_some() || self.video_player.is_scrubbing() {
+                    7.0
+                } else {
+                    5.0
+                };
 
                 el.child(
                     div()
@@ -510,16 +583,27 @@ impl LumaViewApp {
                         .absolute()
                         .left(px(20.0))
                         .right(px(20.0))
-                        .bottom(px(14.0))
-                        .h(px(42.0))
+                        .bottom(px(14.0 - hud_slide))
+                        .h(px(44.0))
                         .px(px(12.0))
-                        .rounded(px(10.0))
-                        .bg(with_alpha(palette.surface_elevated, 0.90))
+                        .rounded(px(11.0))
+                        .bg(with_alpha(palette.surface_elevated, 0.92 * hud_p))
                         .border_1()
-                        .border_color(with_alpha(palette.border, 0.85))
+                        .border_color(with_alpha(palette.border, 0.85 * hud_p))
+                        .shadow_md()
+                        .opacity(hud_p)
                         .flex()
                         .items_center()
                         .gap(px(8.0))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.video_hud_hovered = *hovered;
+                            if *hovered {
+                                this.note_video_activity();
+                            } else {
+                                this.video_hover_ratio = None;
+                            }
+                            cx.notify();
+                        }))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
@@ -533,6 +617,15 @@ impl LumaViewApp {
                                 playing,
                                 palette,
                             )
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                this.set_hover_tooltip_id(
+                                    "video-play-toggle",
+                                    *hovered,
+                                    if playing { "暂停播放" } else { "开始播放" },
+                                    Some("Space"),
+                                    cx,
+                                );
+                            }))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -541,6 +634,9 @@ impl LumaViewApp {
                         )
                         .child(
                             pill_button("video-back-10s", "-10s", None, None, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    this.set_hover_tooltip(*hovered, "快退 10 秒", Some("↓"), cx);
+                                }))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
@@ -549,6 +645,9 @@ impl LumaViewApp {
                         )
                         .child(
                             pill_button("video-fwd-10s", "+10s", None, None, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    this.set_hover_tooltip(*hovered, "快进 10 秒", Some("↑"), cx);
+                                }))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
@@ -559,16 +658,31 @@ impl LumaViewApp {
                             div()
                                 .id("video-progress-track")
                                 .flex_1()
-                                .h(px(24.0))
+                                .h(px(26.0))
                                 .mx(px(4.0))
                                 .relative()
                                 .flex()
                                 .items_center()
                                 .cursor_pointer()
+                                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                    let (left, width) = *this.video_track_bounds.lock();
+                                    let r = ((f32::from(ev.position.x) - left) / width.max(1.0))
+                                        .clamp(0.0, 1.0);
+                                    this.video_hover_ratio = Some(r);
+                                    this.note_video_activity();
+                                    cx.notify();
+                                }))
+                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                    if !*hovered {
+                                        this.video_hover_ratio = None;
+                                        cx.notify();
+                                    }
+                                }))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
+                                        this.note_video_activity();
                                         if let Some(dur) = this.video_player.duration_ms() {
                                             let (left, width) = *this.video_track_bounds.lock();
                                             let target_ms = video_track_x_to_timestamp_ms(
@@ -596,10 +710,30 @@ impl LumaViewApp {
                                     .absolute()
                                     .inset_0(),
                                 )
+                                // Floating hover timestamp preview pill above scrub track
+                                .when_some(hover_ratio.filter(|_| dur_opt.is_some()), |t_el, ratio| {
+                                    let hover_ms = ((duration as f64) * (ratio as f64)).round() as u64;
+                                    let pill_x = (ratio * track_w - 24.0).clamp(0.0, (track_w - 48.0).max(0.0));
+                                    t_el.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(pill_x))
+                                            .bottom(px(40.0))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(palette.badge_bg)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .text_size(px(11.0))
+                                            .text_color(palette.badge_text)
+                                            .child(format_video_clock(hover_ms)),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .w_full()
-                                        .h(px(5.0))
+                                        .h(px(track_h))
                                         .rounded_full()
                                         .bg(palette.slider_track),
                                 )
@@ -608,7 +742,7 @@ impl LumaViewApp {
                                         .absolute()
                                         .left_0()
                                         .w(px(thumb_x + 7.0))
-                                        .h(px(5.0))
+                                        .h(px(track_h))
                                         .rounded_full()
                                         .bg(palette.accent),
                                 )
@@ -639,27 +773,39 @@ impl LumaViewApp {
                                 )),
                         )
                         .child(
-                            div()
-                                .opacity(if has_audio { 1.0 } else { 0.45 })
-                                .child(
-                                    icon_button(
-                                        "video-mute-toggle",
-                                        if muted || !has_audio {
-                                            icons::ICON_VOLUME_MUTE
-                                        } else {
-                                            icons::ICON_VOLUME
-                                        },
-                                        muted,
-                                        palette,
-                                    )
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
+                            icon_button_disabled(
+                                "video-mute-toggle",
+                                if muted || !has_audio {
+                                    icons::ICON_VOLUME_MUTE
+                                } else {
+                                    icons::ICON_VOLUME
+                                },
+                                muted && has_audio,
+                                !has_audio,
+                                palette,
+                            )
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                this.set_hover_tooltip_id(
+                                    "video-mute-toggle",
+                                    *hovered,
+                                    if !has_audio {
+                                        "此视频无音轨"
+                                    } else if muted {
+                                        "取消静音"
+                                    } else {
+                                        "静音"
+                                    },
+                                    has_audio.then_some("M"),
+                                    cx,
+                                );
+                            }))
+                            .when(has_audio, |b| {
+                                b.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.toggle_video_mute(cx);
-                                    })),
-                                ),
+                                    }))
+                            }),
                         ),
                 )
             })
@@ -674,7 +820,7 @@ impl LumaViewApp {
         let pane_w = ((self.canvas_size.0 - 20.0) * 0.5).max(120.0);
         // Reserve top 48px band for filename pills & centered Swap/Exit action bar so photos never clip behind badges!
         let pane_h = (self.canvas_size.1 - 62.0).max(120.0);
-        let shared_zoom_fit = self.zoom_fit_mode;
+        let shared_zoom_fit = self.zoom_fit_mode && !self.zoom_fit_animating;
         let shared_zoom = self.effective_zoom();
         let shared_ox = self.pan_x.value();
         let shared_oy = self.pan_y.value();
@@ -753,6 +899,9 @@ impl LumaViewApp {
                         .top(px(8.0))
                         .when(!badge_right_aligned, |el| el.left(px(10.0)))
                         .when(badge_right_aligned, |el| el.right(px(10.0)))
+                        .max_w(px(230.0))
+                        .overflow_hidden()
+                        .truncate()
                         .px(px(9.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
@@ -886,7 +1035,7 @@ impl LumaViewApp {
                 div()
                     .text_size(px(12.5))
                     .text_color(palette.text_secondary)
-                    .child("支持相机 RAW、常见图片与主流视频容器，视频编码由媒体后端自动识别"),
+                    .child("直接拖拽图片、相机 RAW、视频或文件夹到此处即可查看"),
             )
             .child(
                 div()

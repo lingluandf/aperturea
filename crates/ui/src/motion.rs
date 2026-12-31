@@ -32,9 +32,20 @@ impl SpringConfig {
         Self::new(280.0, 28.0, 1.0)
     }
 
-    /// Snappy critically-damped zoom/pan response (~80ms, zeta = 1.0, zero overshoot).
+    /// Silky critically-damped zoom animation (~155ms, zeta = 1.0, zero overshoot) for
+    /// click zoom, double-click, Fit, presets, and mouse-wheel steps.
     pub const fn zoom() -> Self {
-        Self::new(620.0, 49.8, 1.0)
+        Self::new(360.0, 38.0, 1.0)
+    }
+
+    /// Snappy critically-damped rubber-band return when releasing a zoomed pan past edges.
+    pub const fn pan_bounce() -> Self {
+        Self::new(300.0, 34.6, 1.0)
+    }
+
+    /// Smooth horizontal filmstrip scroll & centering spring.
+    pub const fn filmstrip() -> Self {
+        Self::new(260.0, 32.2, 1.0)
     }
 
     /// Playful subtle tactile flip/rotate response (~160ms).
@@ -74,6 +85,10 @@ impl SpringState {
     /// Retargets the spring while preserving instantaneous velocity for butter-smooth interruption.
     pub fn set_target(&mut self, target: f32) {
         self.target = target;
+    }
+
+    pub fn set_velocity(&mut self, velocity: f32) {
+        self.velocity = velocity;
     }
 
     pub fn snap_to(&mut self, value: f32) {

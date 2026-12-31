@@ -9,7 +9,9 @@ use lumaview_core::config::{
 use lumaview_core::formats::all_supported_extensions;
 
 use crate::app::{AssocPreset, LumaViewApp};
-use crate::components::button::{icon_button, pill_button, primary_button, tab_button};
+use crate::components::button::{
+    danger_button, icon_button, pill_button, primary_button, svg_icon, tab_button,
+};
 use crate::icons;
 use crate::theme::{ThemePalette, with_alpha};
 
@@ -191,6 +193,7 @@ impl LumaViewApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap(px(8.0))
                                     .child(
                                         pill_button(
@@ -214,11 +217,34 @@ impl LumaViewApp {
                                     )
                                     .child(
                                         pill_button(
-                                            "set-del-policy",
-                                            match self.config.paired_delete_policy {
-                                                PairedDeletePolicy::BothFiles => "删除时：同时移入回收站 (RAW+JPG)",
-                                                PairedDeletePolicy::ActiveOnly => "删除时：仅删除当前查看层",
+                                            "set-sticky-raw",
+                                            if self.config.sticky_true_raw {
+                                                "翻图保持真 RAW：已开启"
+                                            } else {
+                                                "翻图保持真 RAW：已关闭"
                                             },
+                                            self.config.sticky_true_raw.then_some(icons::ICON_CHECK),
+                                            None,
+                                            self.config.sticky_true_raw,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.sticky_true_raw = !this.config.sticky_true_raw;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .child(hint_text("配对照片移入回收站时：".into()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(
+                                        pill_button(
+                                            "set-del-both",
+                                            "同时移入回收站 (RAW + JPG)",
                                             (self.config.paired_delete_policy
                                                 == PairedDeletePolicy::BothFiles)
                                                 .then_some(icons::ICON_CHECK),
@@ -229,14 +255,26 @@ impl LumaViewApp {
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.config.paired_delete_policy =
-                                                match this.config.paired_delete_policy {
-                                                    PairedDeletePolicy::BothFiles => {
-                                                        PairedDeletePolicy::ActiveOnly
-                                                    }
-                                                    PairedDeletePolicy::ActiveOnly => {
-                                                        PairedDeletePolicy::BothFiles
-                                                    }
-                                                };
+                                                PairedDeletePolicy::BothFiles;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-del-active",
+                                            "仅删除当前查看层",
+                                            (self.config.paired_delete_policy
+                                                == PairedDeletePolicy::ActiveOnly)
+                                                .then_some(icons::ICON_CHECK),
+                                            None,
+                                            self.config.paired_delete_policy
+                                                == PairedDeletePolicy::ActiveOnly,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.paired_delete_policy =
+                                                PairedDeletePolicy::ActiveOnly;
                                             this.persist_config();
                                             cx.notify();
                                         })),
@@ -455,7 +493,7 @@ impl LumaViewApp {
                                 })),
                             ),
                     )
-                    .child(section_title("界面细节与 120Hz 动效"))
+                    .child(section_title("界面细节、缩放动效与幻灯片"))
                     .child(
                         div()
                             .flex()
@@ -485,13 +523,13 @@ impl LumaViewApp {
                                 pill_button(
                                     "set-reduced-motion",
                                     if self.config.reduced_motion {
-                                        "减弱动效：已开启"
+                                        "减弱界面与缩放动效：已开启"
                                     } else {
-                                        "120Hz 全域弹簧动画：已开启"
+                                        "减弱界面与缩放动效：已关闭"
                                     },
-                                    (!self.config.reduced_motion).then_some(icons::ICON_CHECK),
+                                    self.config.reduced_motion.then_some(icons::ICON_CHECK),
                                     None,
-                                    !self.config.reduced_motion,
+                                    self.config.reduced_motion,
                                     palette,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -500,6 +538,29 @@ impl LumaViewApp {
                                     cx.notify();
                                 })),
                             ),
+                    )
+                    .child(hint_text("幻灯片自动切换间隔（切图始终为 0ms 硬切）：".into()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .children([2u32, 3, 5, 8].into_iter().map(|secs| {
+                                let selected = self.config.slideshow_interval_secs == secs;
+                                pill_button(
+                                    ("set-slide-secs", secs as usize),
+                                    format!("{secs} 秒"),
+                                    selected.then_some(icons::ICON_CHECK),
+                                    None,
+                                    selected,
+                                    palette,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.config.slideshow_interval_secs = secs;
+                                    this.persist_config();
+                                    cx.notify();
+                                }))
+                            })),
                     )
                     .child(section_title("诊断与帮助"))
                     .child(
@@ -558,7 +619,9 @@ impl LumaViewApp {
                 div()
                     .id("settings-modal-card")
                     .w(px(640.0))
-                    .min_h(px(420.0))
+                    .max_w(px((self.viewport_size.0 - 40.0).max(360.0)))
+                    .max_h(px((self.viewport_size.1 - 64.0).max(340.0)))
+                    .min_h(px(400.0))
                     .mt(px(slide_y))
                     .p(px(22.0))
                     .rounded(px(14.0))
@@ -569,10 +632,11 @@ impl LumaViewApp {
                     .opacity(p)
                     .flex()
                     .flex_col()
-                    .gap(px(16.0))
+                    .gap(px(14.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -600,11 +664,10 @@ impl LumaViewApp {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
-                                        primary_button("btn-close-settings", "完成", None, palette)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.settings_presence.close();
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(palette.text_muted)
+                                            .child("修改即时生效"),
                                     )
                                     .child(
                                         icon_button(
@@ -623,12 +686,13 @@ impl LumaViewApp {
                     // Sleek underline Tab bar
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .gap(px(4.0))
                             .border_b_1()
                             .border_color(palette.border_subtle)
                             .children(
-                                ["拖拽与配对", "高速缓存", "默认打开方式", "外观与动效"]
+                                ["拖拽与配对", "高速缓存", "默认打开方式", "外观与体验"]
                                     .into_iter()
                                     .enumerate()
                                     .map(|(idx, title)| {
@@ -645,7 +709,14 @@ impl LumaViewApp {
                                     }),
                             ),
                     )
-                    .child(body),
+                    .child(
+                        div()
+                            .id("settings-scroll-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(body),
+                    ),
             )
     }
 
@@ -801,6 +872,12 @@ impl LumaViewApp {
         let focus_handle = self.focus_handle.clone();
         let view_entity = cx.entity();
 
+        let (before_sel, selected_txt, after_sel) = self.rename_buffer.visual_segments();
+        let before_str = before_sel.to_owned();
+        let sel_str = selected_txt.to_owned();
+        let after_str = after_sel.to_owned();
+        let has_sel = !sel_str.is_empty();
+
         div()
             .id("rename-backdrop")
             .absolute()
@@ -819,7 +896,7 @@ impl LumaViewApp {
             .child(
                 div()
                     .id("rename-card")
-                    .w(px(420.0))
+                    .w(px(440.0))
                     .mt(px(slide_y))
                     .p(px(20.0))
                     .rounded(px(12.0))
@@ -834,13 +911,26 @@ impl LumaViewApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .text_size(px(15.0))
-                            .text_color(palette.text_primary)
-                            .child(if is_paired {
-                                "重命名照片（同步重命名 RAW + JPG 配对）"
-                            } else {
-                                "重命名照片"
-                            }),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .text_color(palette.text_primary)
+                                    .child(if is_paired {
+                                        "重命名文件（同步重命名 RAW + JPG 配对）"
+                                    } else {
+                                        "重命名文件"
+                                    }),
+                            )
+                            .child(
+                                icon_button("btn-x-rename", icons::ICON_WIN_CLOSE, false, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rename_presence.close();
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -849,11 +939,13 @@ impl LumaViewApp {
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .id("rename-input-box")
                                     .relative()
                                     .flex_1()
                                     .h(px(36.0))
                                     .px(px(10.0))
                                     .rounded(px(7.0))
+                                    .overflow_hidden()
                                     .bg(palette.canvas_bg)
                                     .border_1()
                                     .border_color(if self.rename_error.is_some() {
@@ -865,6 +957,19 @@ impl LumaViewApp {
                                     .items_center()
                                     .text_size(px(13.0))
                                     .text_color(palette.text_primary)
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            if ev.click_count >= 2 {
+                                                this.rename_buffer.select_all();
+                                            } else {
+                                                this.rename_buffer.clear_selection();
+                                                this.rename_buffer.move_end();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
                                     // Bind native Windows IME / EntityInputHandler onto the rename input field
                                     .child(
                                         canvas(
@@ -880,7 +985,33 @@ impl LumaViewApp {
                                         .absolute()
                                         .inset_0(),
                                     )
-                                    .child(self.rename_buffer.display_with_caret()),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .whitespace_nowrap()
+                                            .when(!before_str.is_empty(), |el| el.child(before_str))
+                                            .when(has_sel, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(2.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(palette.accent)
+                                                        .text_color(gpui::rgb(0xFFFFFF))
+                                                        .child(sel_str),
+                                                )
+                                            })
+                                            .when(!has_sel, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(1.5))
+                                                        .h(px(16.0))
+                                                        .bg(palette.accent)
+                                                        .flex_shrink_0(),
+                                                )
+                                            })
+                                            .when(!after_str.is_empty(), |el| el.child(after_str)),
+                                    ),
                             )
                             .when(!suffix_hint.is_empty(), |el| {
                                 el.child(
@@ -896,6 +1027,12 @@ impl LumaViewApp {
                                         .child(suffix_hint),
                                 )
                             }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(palette.text_muted)
+                            .child("支持直接输入替换全选文件名、Ctrl+A 全选、Ctrl+C/V 复制粘贴"),
                     )
                     .when_some(self.rename_error.clone(), |el, err| {
                         el.child(
@@ -922,6 +1059,153 @@ impl LumaViewApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_rename(cx);
                                     })),
+                            ),
+                    ),
+            )
+    }
+
+    pub(crate) fn render_delete_confirm_modal(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.delete_confirm_presence.progress();
+        let slide_y = (1.0 - p) * 12.0;
+        let Some(pending) = &self.pending_delete_confirm else {
+            return div().id("delete-confirm-empty");
+        };
+        let title = pending.title.clone();
+        let detail = pending.detail.clone();
+        let is_paired = pending.is_paired_both;
+        let skip_session = self.skip_delete_confirm_session;
+        let warn_color = if palette.is_dark {
+            gpui::rgb(0xF59E0B)
+        } else {
+            gpui::rgb(0xD97706)
+        };
+
+        div()
+            .id("delete-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(with_alpha(palette.backdrop, p))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.cancel_pending_delete(cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("delete-confirm-card")
+                    .w(px(448.0))
+                    .mt(px(slide_y))
+                    .p(px(22.0))
+                    .rounded(px(14.0))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_lg()
+                    .opacity(p)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .child(svg_icon(icons::ICON_WARNING, 19.0, warn_color))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.5))
+                                            .text_color(palette.text_primary)
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                icon_button("btn-x-delete-confirm", icons::ICON_WIN_CLOSE, false, palette)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_pending_delete(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(palette.canvas_bg)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_size(px(12.5))
+                            .text_color(palette.text_primary)
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(palette.text_secondary)
+                            .child(if is_paired {
+                                "文件将安全移入 Windows 回收站（后续可在系统回收站还原；如需仅删当前层可在偏好设置中调整）。"
+                            } else {
+                                "文件将安全移入 Windows 回收站，随时可从系统回收站还原。"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .mt(px(4.0))
+                            .child(
+                                pill_button(
+                                    "del-skip-session",
+                                    "本次运行不再提示",
+                                    skip_session.then_some(icons::ICON_CHECK),
+                                    None,
+                                    skip_session,
+                                    palette,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.skip_delete_confirm_session =
+                                        !this.skip_delete_confirm_session;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        pill_button(
+                                            "del-cancel",
+                                            "取消 (Esc)",
+                                            None,
+                                            None,
+                                            false,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_pending_delete(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        danger_button("del-confirm", "移入回收站 (Enter)", palette)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_pending_delete(cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )

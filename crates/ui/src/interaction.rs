@@ -130,15 +130,19 @@ pub fn exceeds_drag_threshold(origin: (f32, f32), current: (f32, f32)) -> bool {
     (dx * dx + dy * dy).sqrt() >= 8.0
 }
 
+pub const SLIDER_MIN_ZOOM: f32 = 0.05;
+pub const SLIDER_MAX_ZOOM: f32 = MAX_ZOOM_FACTOR;
+
 pub fn zoom_to_slider_t(zoom: f32) -> f32 {
-    let clamped = zoom.clamp(0.05, 4.0);
-    ((clamped.ln() - 0.05f32.ln()) / (4.0f32.ln() - 0.05f32.ln())).clamp(0.0, 1.0)
+    let clamped = zoom.clamp(SLIDER_MIN_ZOOM, SLIDER_MAX_ZOOM);
+    ((clamped.ln() - SLIDER_MIN_ZOOM.ln()) / (SLIDER_MAX_ZOOM.ln() - SLIDER_MIN_ZOOM.ln()))
+        .clamp(0.0, 1.0)
 }
 
 pub fn slider_x_to_zoom(pointer_x: f32, track_left: f32, track_width: f32) -> f32 {
     let w = track_width.max(1.0);
     let local = ((pointer_x - track_left) / w).clamp(0.0, 1.0);
-    (0.05f32.ln() + local * (4.0f32.ln() - 0.05f32.ln())).exp()
+    (SLIDER_MIN_ZOOM.ln() + local * (SLIDER_MAX_ZOOM.ln() - SLIDER_MIN_ZOOM.ln())).exp()
 }
 
 /// Maps a pointer X coordinate over the painted video timeline track (`[track_left, track_left + track_width]`)
@@ -157,13 +161,24 @@ pub fn video_track_x_to_timestamp_ms(
     ((duration_ms as f64) * (ratio as f64)).round() as u64
 }
 
-/// Returns true when an open Settings or First-Run modal must swallow canvas shortcuts (allowing only Escape).
+/// Returns true when an open modal or popup menu must swallow canvas shortcuts (allowing only Escape).
 pub fn should_block_canvas_shortcut(
     settings_open: bool,
     first_run_open: bool,
     key: &str,
 ) -> bool {
     (settings_open || first_run_open) && key != "escape"
+}
+
+/// Extended guard that also swallows canvas shortcuts while Delete Confirm modal or any popup menu is open.
+pub fn should_block_canvas_shortcut_any(
+    settings_open: bool,
+    first_run_open: bool,
+    delete_confirm_open: bool,
+    menu_open: bool,
+    key: &str,
+) -> bool {
+    (settings_open || first_run_open || delete_confirm_open || menu_open) && key != "escape"
 }
 
 /// Adjusts `(pan_x, pan_y)` when zooming from `old_zoom` to `new_zoom` so the image pixel under
@@ -259,6 +274,148 @@ pub fn compute_clamped_pan_drag(
     (clamped, new_origin, new_start)
 }
 
+/// Applies soft rubber-band resistance past an axis boundary (Apple Photos / macOS feel).
+pub fn rubber_band_axis(raw: f32, limit: f32, max_overscroll: f32) -> f32 {
+    if raw >= -limit && raw <= limit {
+        return raw;
+    }
+    let edge = raw.clamp(-limit, limit);
+    let over = raw - edge;
+    let resisted = over * 0.28 / (1.0 + over.abs() / 180.0);
+    edge + resisted.clamp(-max_overscroll, max_overscroll)
+}
+
+/// Computes 1:1 cursor-locked pan position inside image bounds with gentle rubber-band
+/// resistance when pulled slightly past an edge (smoothly rebounds on release).
+pub fn compute_rubber_band_pan_drag(
+    pointer: (f32, f32),
+    drag_origin: (f32, f32),
+    drag_pan_start: (f32, f32),
+    disp_size: (f32, f32),
+    viewport_size: (f32, f32),
+) -> (f32, f32) {
+    let raw_x = drag_pan_start.0 + (pointer.0 - drag_origin.0);
+    let raw_y = drag_pan_start.1 + (pointer.1 - drag_origin.1);
+    let max_x = ((disp_size.0 - viewport_size.0) * 0.5).max(0.0);
+    let max_y = ((disp_size.1 - viewport_size.1) * 0.5).max(0.0);
+    (
+        rubber_band_axis(raw_x, max_x, 88.0),
+        rubber_band_axis(raw_y, max_y, 88.0),
+    )
+}
+
+/// Advances smooth exponential flick inertia after releasing a zoomed canvas pan or filmstrip drag.
+/// Returns `(next_pos, next_velocity, still_moving)`.
+pub fn step_inertial_coast(
+    pos: f32,
+    velocity: f32,
+    min_bound: f32,
+    max_bound: f32,
+    dt: f32,
+    friction: f32,
+) -> (f32, f32, bool) {
+    let decay = (-dt * friction).exp();
+    let next_vel = velocity * decay;
+    let raw = pos + next_vel * dt;
+    if raw < min_bound {
+        return (min_bound, 0.0, false);
+    }
+    if raw > max_bound {
+        return (max_bound, 0.0, false);
+    }
+    if next_vel.abs() < 18.0 {
+        return (raw, 0.0, false);
+    }
+    (raw, next_vel, true)
+}
+
+// ============================================================================
+// Virtualized Draggable Floating Filmstrip Geometry & Gesture Disambiguation
+// ============================================================================
+
+pub const FILMSTRIP_TILE_W: f32 = 92.0;
+pub const FILMSTRIP_TILE_H: f32 = 64.0;
+pub const FILMSTRIP_TILE_GAP: f32 = 6.0;
+pub const FILMSTRIP_PITCH: f32 = FILMSTRIP_TILE_W + FILMSTRIP_TILE_GAP;
+pub const FILMSTRIP_PAD_X: f32 = 14.0;
+
+pub fn filmstrip_content_width(total: usize) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    FILMSTRIP_PAD_X * 2.0 + total as f32 * FILMSTRIP_TILE_W
+        + (total.saturating_sub(1)) as f32 * FILMSTRIP_TILE_GAP
+}
+
+pub fn filmstrip_max_scroll(total: usize, viewport_w: f32) -> f32 {
+    (filmstrip_content_width(total) - viewport_w.max(1.0)).max(0.0)
+}
+
+pub fn filmstrip_center_scroll_for(index: usize, total: usize, viewport_w: f32) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    let idx = index.min(total - 1);
+    let tile_center = FILMSTRIP_PAD_X + idx as f32 * FILMSTRIP_PITCH + FILMSTRIP_TILE_W * 0.5;
+    let desired = tile_center - viewport_w * 0.5;
+    desired.clamp(0.0, filmstrip_max_scroll(total, viewport_w))
+}
+
+/// Computes the exact virtualized `[start..end)` thumbnail slice visible in the filmstrip viewport
+/// (plus `overscan` tiles on each side so dragging reveals cached thumbnails without popping).
+pub fn compute_filmstrip_visible_range(
+    scroll_px: f32,
+    viewport_w: f32,
+    total: usize,
+    overscan: usize,
+) -> Range<usize> {
+    if total == 0 {
+        return 0..0;
+    }
+    let clamped_scroll = scroll_px.clamp(0.0, filmstrip_max_scroll(total, viewport_w));
+    let first_vis = ((clamped_scroll - FILMSTRIP_PAD_X) / FILMSTRIP_PITCH)
+        .floor()
+        .max(0.0) as usize;
+    let last_vis = (((clamped_scroll + viewport_w.max(1.0) - FILMSTRIP_PAD_X) / FILMSTRIP_PITCH)
+        .ceil()
+        .max(0.0) as usize)
+        .min(total);
+    let start = first_vis.saturating_sub(overscan).min(total);
+    let end = (last_vis + overscan).min(total);
+    start..end
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilmstripDragIntent {
+    Undecided,
+    PanStrip,
+    DragOutFile,
+}
+
+/// Disambiguates dragging inside the floating filmstrip:
+/// - Horizontal left/right drag (`|dx| >= 6px`) smoothly pans/scrolls the thumbnail strip.
+/// - Pulling a thumbnail strongly UPWARD out of the strip (`dy <= -22px` and vertical dominates,
+///   or moving above `strip_top_y - 6px`) cleanly initiates native Windows OLE file drag-out copy!
+pub fn classify_filmstrip_drag(
+    origin: (f32, f32),
+    current: (f32, f32),
+    strip_top_y: f32,
+) -> FilmstripDragIntent {
+    let dx = current.0 - origin.0;
+    let dy = current.1 - origin.1;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 6.0 {
+        return FilmstripDragIntent::Undecided;
+    }
+    if (dy <= -20.0 && dy.abs() > dx.abs() * 1.25) || (dy <= -10.0 && current.1 < strip_top_y - 4.0) {
+        FilmstripDragIntent::DragOutFile
+    } else if dx.abs() >= 6.0 || dist >= 10.0 {
+        FilmstripDragIntent::PanStrip
+    } else {
+        FilmstripDragIntent::Undecided
+    }
+}
+
 /// Computes clamped primary menu X anchor and whether the secondary submenu must flip to the left side.
 pub fn compute_submenu_layout(
     desired_x: f32,
@@ -273,11 +430,13 @@ pub fn compute_submenu_layout(
     (primary_x, flip_left)
 }
 
-/// UTF-8 + UTF-16 CJK/IME-aware text buffer backing the F2 Rename modal and GPUI `EntityInputHandler`.
+/// UTF-8 + UTF-16 CJK/IME-aware text buffer backing the F2 Rename modal and GPUI `EntityInputHandler`,
+/// with full text selection (auto-select-all on open, Ctrl+A, Shift+Arrows, replace-on-type).
 #[derive(Clone, Debug, Default)]
 pub struct RenameTextBuffer {
     text: String,
     cursor_byte: usize,
+    selection_anchor: Option<usize>,
     marked_byte_range: Option<Range<usize>>,
 }
 
@@ -288,6 +447,7 @@ impl RenameTextBuffer {
         Self {
             text,
             cursor_byte,
+            selection_anchor: None,
             marked_byte_range: None,
         }
     }
@@ -295,7 +455,47 @@ impl RenameTextBuffer {
     pub fn set_text(&mut self, initial: impl Into<String>) {
         self.text = initial.into();
         self.cursor_byte = self.text.len();
+        self.selection_anchor = None;
         self.marked_byte_range = None;
+    }
+
+    /// Replaces the text and immediately selects all characters (standard Windows F2 rename UX).
+    pub fn set_text_selected_all(&mut self, initial: impl Into<String>) {
+        self.text = initial.into();
+        self.cursor_byte = self.text.len();
+        self.selection_anchor = (!self.text.is_empty()).then_some(0);
+        self.marked_byte_range = None;
+    }
+
+    pub fn select_all(&mut self) {
+        self.marked_byte_range = None;
+        self.cursor_byte = self.text.len();
+        self.selection_anchor = (!self.text.is_empty()).then_some(0);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    pub fn selected_byte_range(&self) -> Range<usize> {
+        let c = self.cursor_byte();
+        if let Some(anchor) = self.selection_anchor {
+            let a = self.clamp_char_boundary(anchor);
+            if a != c {
+                return a.min(c)..a.max(c);
+            }
+        }
+        c..c
+    }
+
+    pub fn has_selection(&self) -> bool {
+        let r = self.selected_byte_range();
+        r.start < r.end
+    }
+
+    pub fn selected_text(&self) -> &str {
+        let r = self.selected_byte_range();
+        &self.text[r]
     }
 
     pub fn text(&self) -> &str {
@@ -335,12 +535,15 @@ impl RenameTextBuffer {
     }
 
     pub fn selected_utf16_range(&self) -> Range<usize> {
-        let pos = self.byte_to_utf16(self.cursor_byte);
-        pos..pos
+        let r = self.selected_byte_range();
+        self.byte_to_utf16(r.start)..self.byte_to_utf16(r.end)
     }
 
     pub fn set_selected_utf16_range(&mut self, range_utf16: Range<usize>) {
-        self.cursor_byte = self.utf16_to_byte(range_utf16.end);
+        let s = self.utf16_to_byte(range_utf16.start);
+        let e = self.utf16_to_byte(range_utf16.end);
+        self.cursor_byte = e;
+        self.selection_anchor = (s != e).then_some(s);
     }
 
     pub fn marked_utf16_range(&self) -> Option<Range<usize>> {
@@ -371,10 +574,10 @@ impl RenameTextBuffer {
             let e = self.clamp_char_boundary(marked.end).max(s);
             s..e
         } else {
-            let c = self.cursor_byte();
-            c..c
+            self.selected_byte_range()
         };
         self.marked_byte_range = None;
+        self.selection_anchor = None;
         self.text.replace_range(replace_bytes.clone(), &clean);
         self.cursor_byte = replace_bytes.start + clean.len();
     }
@@ -394,10 +597,9 @@ impl RenameTextBuffer {
             let e = self.clamp_char_boundary(marked.end).max(s);
             s..e
         } else {
-            let c = self.cursor_byte();
-            c..c
+            self.selected_byte_range()
         };
-
+        self.selection_anchor = None;
         self.text.replace_range(replace_bytes.clone(), new_text);
         let mark_start = replace_bytes.start;
         let mark_end = mark_start + new_text.len();
@@ -420,29 +622,90 @@ impl RenameTextBuffer {
     }
 
     pub fn move_left(&mut self) {
+        self.move_left_ext(false);
+    }
+
+    pub fn move_left_ext(&mut self, extend_selection: bool) {
+        if !extend_selection && self.has_selection() {
+            let r = self.selected_byte_range();
+            self.cursor_byte = r.start;
+            self.selection_anchor = None;
+            return;
+        }
+        if extend_selection && self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.cursor_byte());
+        }
         let c = self.cursor_byte();
         if let Some((prev_i, _)) = self.text[..c].char_indices().next_back() {
             self.cursor_byte = prev_i;
         }
+        if !extend_selection {
+            self.selection_anchor = None;
+        }
     }
 
     pub fn move_right(&mut self) {
+        self.move_right_ext(false);
+    }
+
+    pub fn move_right_ext(&mut self, extend_selection: bool) {
+        if !extend_selection && self.has_selection() {
+            let r = self.selected_byte_range();
+            self.cursor_byte = r.end;
+            self.selection_anchor = None;
+            return;
+        }
+        if extend_selection && self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.cursor_byte());
+        }
         let c = self.cursor_byte();
         if let Some(ch) = self.text[c..].chars().next() {
             self.cursor_byte = c + ch.len_utf8();
         }
+        if !extend_selection {
+            self.selection_anchor = None;
+        }
     }
 
     pub fn move_home(&mut self) {
+        self.move_home_ext(false);
+    }
+
+    pub fn move_home_ext(&mut self, extend_selection: bool) {
+        if extend_selection {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_byte());
+            }
+        } else {
+            self.selection_anchor = None;
+        }
         self.cursor_byte = 0;
     }
 
     pub fn move_end(&mut self) {
+        self.move_end_ext(false);
+    }
+
+    pub fn move_end_ext(&mut self, extend_selection: bool) {
+        if extend_selection {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_byte());
+            }
+        } else {
+            self.selection_anchor = None;
+        }
         self.cursor_byte = self.text.len();
     }
 
     pub fn backspace(&mut self) {
         self.marked_byte_range = None;
+        if self.has_selection() {
+            let r = self.selected_byte_range();
+            self.text.replace_range(r.clone(), "");
+            self.cursor_byte = r.start;
+            self.selection_anchor = None;
+            return;
+        }
         let c = self.cursor_byte();
         if let Some((prev_i, _)) = self.text[..c].char_indices().next_back() {
             self.text.replace_range(prev_i..c, "");
@@ -452,10 +715,24 @@ impl RenameTextBuffer {
 
     pub fn delete_forward(&mut self) {
         self.marked_byte_range = None;
+        if self.has_selection() {
+            let r = self.selected_byte_range();
+            self.text.replace_range(r.clone(), "");
+            self.cursor_byte = r.start;
+            self.selection_anchor = None;
+            return;
+        }
         let c = self.cursor_byte();
         if let Some(ch) = self.text[c..].chars().next() {
             self.text.replace_range(c..c + ch.len_utf8(), "");
         }
+    }
+
+    /// Splits text into `(before_sel, selected, after_sel)` for crisp highlight rendering
+    /// without mutating characters or jittering layout with an injected ASCII `|`.
+    pub fn visual_segments(&self) -> (&str, &str, &str) {
+        let r = self.selected_byte_range();
+        (&self.text[..r.start], &self.text[r.start..r.end], &self.text[r.end..])
     }
 
     /// Formats the text with a visible caret (`|`) at the current cursor byte position for display.

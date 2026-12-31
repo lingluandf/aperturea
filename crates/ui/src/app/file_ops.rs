@@ -34,6 +34,16 @@ struct DeletePlan {
     toast_msg: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct PendingDeleteConfirm {
+    pub primary_path: PathBuf,
+    pub paths: Vec<PathBuf>,
+    pub title: String,
+    pub detail: String,
+    pub is_paired_both: bool,
+    pub toast_msg: String,
+}
+
 fn plan_delete_action(
     entries: &[PhotoEntry],
     target_idx: usize,
@@ -172,7 +182,10 @@ impl LumaViewApp {
         .detach();
     }
 
-    pub fn delete_current_to_trash(&mut self, cx: &mut Context<Self>) {
+    /// Humane delete entry point: opens a lightweight confirmation modal showing exact file(s)
+    /// (and whether RAW+JPG will both be moved to Recycle Bin), unless the user opted into
+    /// session-wide skip ("本次运行不再提示") during fast culling.
+    pub fn request_delete_current(&mut self, cx: &mut Context<Self>) {
         if self.delete_in_flight {
             return;
         }
@@ -190,6 +203,83 @@ impl LumaViewApp {
             return;
         };
 
+        if self.skip_delete_confirm_session {
+            self.execute_delete_plan(plan, cx);
+            return;
+        }
+
+        let pane_prefix = self.state.compare.map(|c| match c.focused {
+            ComparePane::Left => "【左侧钉选图】",
+            ComparePane::Right => "【右侧候选图】",
+        });
+        let file_names: Vec<String> = plan
+            .paths
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(ToOwned::to_owned))
+            .collect();
+        let is_paired_both = plan.paths.len() > 1;
+        let title = if is_paired_both {
+            format!("{}将 RAW + JPG 双文件移入回收站？", pane_prefix.unwrap_or(""))
+        } else {
+            format!("{}将此文件移入回收站？", pane_prefix.unwrap_or(""))
+        };
+        let detail = file_names.join("  +  ");
+        self.close_menus(cx);
+        self.pending_delete_confirm = Some(PendingDeleteConfirm {
+            primary_path: plan.primary_path,
+            paths: plan.paths,
+            title,
+            detail,
+            is_paired_both,
+            toast_msg: plan.toast_msg,
+        });
+        self.delete_confirm_presence.open();
+        cx.notify();
+    }
+
+    pub fn confirm_pending_delete(&mut self, cx: &mut Context<Self>) {
+        self.delete_confirm_presence.close();
+        let Some(pending) = self.pending_delete_confirm.take() else {
+            cx.notify();
+            return;
+        };
+        self.execute_delete_plan(
+            DeletePlan {
+                primary_path: pending.primary_path,
+                paths: pending.paths,
+                toast_msg: pending.toast_msg,
+            },
+            cx,
+        );
+    }
+
+    pub fn cancel_pending_delete(&mut self, cx: &mut Context<Self>) {
+        self.delete_confirm_presence.close();
+        self.pending_delete_confirm = None;
+        cx.notify();
+    }
+
+    pub fn delete_current_to_trash(&mut self, cx: &mut Context<Self>) {
+        if self.delete_in_flight {
+            return;
+        }
+        let Some(layer) = self.visible_delete_layer() else {
+            self.show_toast("尚未显示目标照片，已取消删除", None, cx);
+            return;
+        };
+        let target_idx = self
+            .state
+            .compare
+            .map(|c| c.active_index())
+            .unwrap_or(self.state.current_index);
+        let Some(plan) = plan_delete_action(&self.state.entries, target_idx, layer, &self.config)
+        else {
+            return;
+        };
+        self.execute_delete_plan(plan, cx);
+    }
+
+    fn execute_delete_plan(&mut self, plan: DeletePlan, cx: &mut Context<Self>) {
         self.delete_in_flight = true;
         let paths = plan.paths.clone();
         let job = cx.background_spawn(async move {
@@ -355,7 +445,7 @@ impl LumaViewApp {
             return;
         };
         self.close_menus(cx);
-        self.rename_buffer.set_text(stem);
+        self.rename_buffer.set_text_selected_all(stem);
         self.rename_error = None;
         self.rename_presence.open();
         cx.notify();

@@ -1,10 +1,17 @@
-//! 48px unified custom frameless Fluent titlebar & toolbar faithfully matching the reference screenshot.
+//! 46px unified custom frameless Fluent titlebar & toolbar:
+//! - Logically grouped controls separated by subtle 1px dividers (Open | Transform | Danger/File | More)
+//! - Every icon carries a live Chinese hover Tooltip + shortcut badge
+//! - Center filename + `N / Total` index pill is a genuine Windows window-drag area (zero hijack)
+//! - Clean disabled states when empty or viewing video; destructive Trash visually separated.
 
 use gpui::prelude::*;
 use gpui::{Context, MouseButton, MouseDownEvent, WindowControlArea, div, px};
 
 use crate::app::{ActiveMenu, LumaViewApp};
-use crate::components::button::{icon_button, pill_button, svg_icon};
+use crate::components::button::{
+    danger_icon_button, icon_button, icon_button_disabled, pill_button_disabled, svg_icon,
+    toolbar_divider,
+};
 use crate::icons;
 use crate::theme::ThemePalette;
 
@@ -15,83 +22,173 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let has_photo = self.active_entry().is_some();
+        let is_video = self.current_video_path().is_some();
+        let can_transform = has_photo && !is_video;
+        let has_transform = !self.state.transform.is_identity();
         let entry = self.active_entry().cloned();
         let title_text = self
             .active_layer_display_info()
             .map(|(name, _, _)| name)
-            .unwrap_or_else(|| "LumaView — 拖入图片或按 Ctrl+O 打开".to_owned());
+            .unwrap_or_else(|| "LumaView — 拖入图片/视频或按 Ctrl+O 打开".to_owned());
         let badge_text = entry.as_ref().map(|e| e.badge_label());
         let brand_dot = self.active_brand_dot();
+        let total = self.state.entries.len();
+        let index_badge = (total > 0).then(|| format!("{} / {}", self.state.current_index + 1, total));
 
         let left_cluster = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(2.0))
             .pl(px(10.0))
-            // [编辑] primary Fluent pill matching screenshot top-left
+            // Open File / Folder
             .child(
-                pill_button(
-                    "btn-edit-popover",
-                    "编辑",
-                    Some(icons::ICON_EDIT),
-                    None,
-                    self.active_menu == ActiveMenu::EditPopover && self.menu_presence.is_open(),
-                    palette,
-                )
-                .when(!has_photo, |el| el.opacity(0.45))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.active_entry().is_some() {
-                        this.open_menu(ActiveMenu::EditPopover, cx);
-                    }
-                })),
-            )
-            // Rotate 90° CW
-            .child(
-                icon_button("btn-rotate-cw", icons::ICON_ROTATE_CW, false, palette)
-                    .when(!has_photo, |el| el.opacity(0.45))
+                icon_button("btn-open-file", icons::ICON_FOLDER, false, palette)
+                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                        this.set_hover_tooltip(*hovered, "打开图片 / 视频", Some("Ctrl+O"), cx);
+                    }))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.apply_transform_action(|t| t.rotate_cw(), "rotate", cx);
+                        this.open_file_picker(cx);
                     })),
             )
-            // Mirror Horizontal
+            .child(toolbar_divider(palette))
+            // Image Transform Group (disabled cleanly on video or empty canvas)
             .child(
-                icon_button(
+                icon_button_disabled(
+                    "btn-rotate-ccw",
+                    icons::ICON_ROTATE_CCW,
+                    false,
+                    !can_transform,
+                    palette,
+                )
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    this.set_hover_tooltip(
+                        *hovered,
+                        if is_video { "视频暂不支持旋转" } else { "逆时针旋转 90°" },
+                        (!is_video).then_some("Shift+R"),
+                        cx,
+                    );
+                }))
+                .when(can_transform, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_transform_action(|t| t.rotate_ccw(), "rotate", cx);
+                    }))
+                }),
+            )
+            .child(
+                icon_button_disabled(
+                    "btn-rotate-cw",
+                    icons::ICON_ROTATE_CW,
+                    false,
+                    !can_transform,
+                    palette,
+                )
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    this.set_hover_tooltip(
+                        *hovered,
+                        if is_video { "视频暂不支持旋转" } else { "顺时针旋转 90°" },
+                        (!is_video).then_some("R"),
+                        cx,
+                    );
+                }))
+                .when(can_transform, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_transform_action(|t| t.rotate_cw(), "rotate", cx);
+                    }))
+                }),
+            )
+            .child(
+                icon_button_disabled(
                     "btn-flip-h",
                     icons::ICON_FLIP_H,
                     self.state.transform.flip_h,
+                    !can_transform,
                     palette,
                 )
-                .when(!has_photo, |el| el.opacity(0.45))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.apply_transform_action(|t| t.toggle_flip_h(), "flip_h", cx);
-                })),
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    this.set_hover_tooltip(
+                        *hovered,
+                        if is_video { "视频暂不支持镜像" } else { "水平镜像" },
+                        (!is_video).then_some("H"),
+                        cx,
+                    );
+                }))
+                .when(can_transform, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_transform_action(|t| t.toggle_flip_h(), "flip_h", cx);
+                    }))
+                }),
             )
-            // Flip Vertical
             .child(
-                icon_button(
+                icon_button_disabled(
                     "btn-flip-v",
                     icons::ICON_FLIP_V,
                     self.state.transform.flip_v,
+                    !can_transform,
                     palette,
                 )
-                .when(!has_photo, |el| el.opacity(0.45))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.apply_transform_action(|t| t.toggle_flip_v(), "flip_v", cx);
-                })),
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    this.set_hover_tooltip(
+                        *hovered,
+                        if is_video { "视频暂不支持翻转" } else { "垂直翻转" },
+                        (!is_video).then_some("V"),
+                        cx,
+                    );
+                }))
+                .when(can_transform, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_transform_action(|t| t.toggle_flip_v(), "flip_v", cx);
+                    }))
+                }),
             )
-            // Delete to Recycle Bin
+            .when(can_transform && has_transform, |el| {
+                el.child(
+                    icon_button("btn-reset-transform", icons::ICON_RESET, false, palette)
+                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                            this.set_hover_tooltip(*hovered, "重置预览变换", Some("Ctrl+0"), cx);
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.apply_transform_action(|t| t.reset(), "reset", cx);
+                        })),
+                )
+            })
             .child(
-                icon_button("btn-trash", icons::ICON_TRASH, false, palette)
-                    .when(!has_photo, |el| el.opacity(0.45))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.delete_current_to_trash(cx);
-                    })),
+                icon_button_disabled(
+                    "btn-save-visible",
+                    icons::ICON_SAVE,
+                    false,
+                    !can_transform,
+                    palette,
+                )
+                .on_hover(cx.listener(|this, hovered, _, cx| {
+                    this.set_hover_tooltip(*hovered, "另存当前视图", Some("Ctrl+S"), cx);
+                }))
+                .when(can_transform, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.save_visible_dialog(cx);
+                    }))
+                }),
             )
-            // Quick Drag-Out Copy Handle (armed with >=8px drag threshold; click shows helpful hint)
+            .child(toolbar_divider(palette))
+            // Dedicated Drag-Out File Copy handle (clear file-copy icon + tooltip)
             .child(
-                icon_button("btn-drag-copy", icons::ICON_DRAG_COPY, false, palette)
-                    .when(!has_photo, |el| el.opacity(0.45))
-                    .on_mouse_down(
+                icon_button_disabled(
+                    "btn-drag-copy",
+                    icons::ICON_DRAG_COPY,
+                    false,
+                    !has_photo,
+                    palette,
+                )
+                .on_hover(cx.listener(|this, hovered, _, cx| {
+                    this.set_hover_tooltip(
+                        *hovered,
+                        "按住拖向任意文件夹复制文件",
+                        Some("Alt+拖拽"),
+                        cx,
+                    );
+                }))
+                .when(has_photo, |el| {
+                    el.on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, _window, _cx| {
                             if let Some(entry) = this.active_entry().cloned() {
@@ -104,12 +201,27 @@ impl LumaViewApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.pending_drag_out = None;
-                        if this.active_entry().is_some() {
-                            this.show_toast("按住此图标或文件名并拖向任意文件夹即可复制文件", None, cx);
-                        }
-                    })),
+                        this.show_toast(
+                            "按住此按钮（或在画布/缩略图向上拖）拖到文件夹即可复制文件",
+                            None,
+                            cx,
+                        );
+                    }))
+                }),
             )
-            // Overflow ••• Menu (with animated secondary submenus)
+            // Visually isolated Danger Delete button -> opens safe confirmation modal
+            .child(
+                danger_icon_button("btn-trash", icons::ICON_TRASH, !has_photo, palette)
+                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                        this.set_hover_tooltip(*hovered, "移入回收站", Some("Del"), cx);
+                    }))
+                    .when(has_photo, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| {
+                            this.request_delete_current(cx);
+                        }))
+                    }),
+            )
+            // Overflow ••• Menu
             .child(
                 icon_button(
                     "btn-more-menu",
@@ -117,91 +229,106 @@ impl LumaViewApp {
                     self.active_menu == ActiveMenu::MoreMenu && self.menu_presence.is_open(),
                     palette,
                 )
+                .on_hover(cx.listener(|this, hovered, _, cx| {
+                    this.set_hover_tooltip(*hovered, "更多操作与设置", Some("Ctrl+,"), cx);
+                }))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_menu(ActiveMenu::MoreMenu, cx);
                 })),
             );
 
-        // Center draggable filename pill OUTSIDE WindowControlArea::Drag (armed with >=8px threshold)
-        let mut center_pill = div()
-            .id("title-filename-drag")
+        // Center area: TRUE native Windows window-drag surface with truncated filename + N/Total counter!
+        let mut center_title = div()
+            .id("title-filename-strip")
+            .min_w_0()
+            .max_w(px(460.0))
             .px(px(10.0))
             .py(px(4.0))
-            .rounded(px(6.0))
             .flex()
             .items_center()
+            .justify_center()
             .gap(px(7.0))
-            .cursor_grab()
-            .hover({
-                let h = palette.pill_hover;
-                move |s| s.bg(h)
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _window, _cx| {
-                    if let Some(entry) = this.active_entry().cloned() {
-                        this.pending_drag_out = Some((
-                            entry,
-                            (f32::from(ev.position.x), f32::from(ev.position.y)),
-                        ));
-                    }
-                }),
-            );
+            .overflow_hidden()
+            .window_control_area(WindowControlArea::Drag);
 
         if let Some(dot) = brand_dot {
-            center_pill = center_pill.child(div().size(px(7.0)).rounded_full().bg(dot));
+            center_title = center_title.child(
+                div()
+                    .size(px(7.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(dot),
+            );
         }
-        center_pill = center_pill.child(
+        center_title = center_title.child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(px(12.5))
                 .text_color(palette.text_primary)
                 .child(title_text),
         );
         if let Some(b) = badge_text {
-            center_pill = center_pill.child(
+            center_title = center_title.child(
                 div()
+                    .flex_shrink_0()
                     .px(px(5.0))
                     .py(px(1.0))
                     .rounded(px(4.0))
                     .bg(palette.pill_bg)
                     .border_1()
-                    .border_color(palette.border)
+                    .border_color(palette.border_subtle)
                     .text_size(px(10.0))
                     .text_color(palette.text_secondary)
                     .child(b),
             );
         }
+        if let Some(idx_text) = index_badge {
+            center_title = center_title.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(palette.accent_soft)
+                    .text_size(px(10.5))
+                    .text_color(palette.accent)
+                    .child(idx_text),
+            );
+        }
 
         let right_cluster = div()
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            // [打开方式 ⌄] matching screenshot top-right
+            .gap(px(8.0))
+            // [打开方式 ⌄] — cleanly disabled when empty (never hijacks into Open File dialog!)
             .child(
-                pill_button(
+                pill_button_disabled(
                     "btn-open-with",
                     "打开方式",
                     None,
                     Some(icons::ICON_CHEVRON_DOWN),
                     self.active_menu == ActiveMenu::OpenWithMenu && self.menu_presence.is_open(),
+                    !has_photo,
                     palette,
                 )
-                .when(!has_photo, |el| el.opacity(0.45))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.state.current_entry().is_some() {
+                .on_hover(cx.listener(|this, hovered, _, cx| {
+                    this.set_hover_tooltip(*hovered, "使用外部修图软件 / 播放器打开", None, cx);
+                }))
+                .when(has_photo, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
                         this.open_menu(ActiveMenu::OpenWithMenu, cx);
-                    } else {
-                        this.open_file_picker(cx);
-                    }
-                })),
+                    }))
+                }),
             )
-            // Native-feel Windows caption controls (Min / Max / Close)
+            // Native-feel Windows caption controls (Min / Max / Close) with generous separation
             .child(
                 div()
                     .flex()
                     .items_center()
                     .h(px(48.0))
-                    .ml(px(4.0))
+                    .ml(px(6.0))
                     .child(
                         div()
                             .id("win-min")
@@ -264,20 +391,20 @@ impl LumaViewApp {
             .items_center()
             .justify_between()
             .bg(palette.chrome_bg)
-            .when(!palette.is_dark, |el| {
-                el.border_b_1().border_color(palette.border_subtle)
-            })
+            .border_b_1()
+            .border_color(palette.border_subtle)
             .child(left_cluster)
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(64.0))
                     .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-                    .child(center_pill)
-                    .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag)),
+                    .overflow_hidden()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(center_title),
             )
             .child(right_cluster)
     }
