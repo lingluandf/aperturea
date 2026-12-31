@@ -45,6 +45,17 @@ fn test_memory_cache_enforces_byte_budget_and_lru_eviction() {
 }
 
 #[test]
+fn test_memory_cache_drops_a_single_frame_larger_than_the_budget() {
+    let mut cache = MemoryCache::new(16 * 1024);
+    let key = CacheKey::new("oversized.jpg".into(), 1, 10, ResolutionTier::DisplayProxy(100), false);
+
+    cache.insert(key.clone(), dummy_frame(100, 100));
+
+    assert!(!cache.contains(&key));
+    assert_eq!(cache.stats().used_bytes, 0);
+}
+
+#[test]
 fn test_disk_cache_redb_persists_thumbnail_and_metadata_with_blake3_invalidation() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("cache.redb");

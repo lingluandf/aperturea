@@ -169,7 +169,7 @@ pub struct RawVideoFrame {
     pub bgra: Arc<Vec<u8>>,
 }
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ProbeError {
     #[error("媒体解码工具 (ffmpeg/ffprobe) 不可用")]
     ToolUnavailable,
@@ -180,11 +180,15 @@ pub enum ProbeError {
 }
 
 struct ProbeCache {
-    entries: HashMap<(PathBuf, u64, u64), VideoProbeInfo>,
-    order: VecDeque<(PathBuf, u64, u64)>,
+    entries: HashMap<ProbeKey, VideoProbeInfo>,
+    order: VecDeque<ProbeKey>,
 }
 
+type ProbeKey = (PathBuf, u64, u64);
+type ProbeFlight = Arc<OnceLock<Result<VideoProbeInfo, ProbeError>>>;
+
 static PROBE_CACHE: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
+static PROBE_INFLIGHT: OnceLock<Mutex<HashMap<ProbeKey, ProbeFlight>>> = OnceLock::new();
 
 fn probe_cache() -> &'static Mutex<ProbeCache> {
     PROBE_CACHE.get_or_init(|| {
@@ -195,6 +199,10 @@ fn probe_cache() -> &'static Mutex<ProbeCache> {
     })
 }
 
+fn probe_inflight() -> &'static Mutex<HashMap<ProbeKey, ProbeFlight>> {
+    PROBE_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn file_version_key(path: &Path) -> (PathBuf, u64, u64) {
     match std::fs::metadata(path) {
         Ok(m) => {
@@ -202,7 +210,7 @@ fn file_version_key(path: &Path) -> (PathBuf, u64, u64) {
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
+                .map_or(0, |d| d.as_nanos().min(u64::MAX as u128) as u64);
             (path.to_path_buf(), m.len(), mtime)
         }
         Err(_) => (path.to_path_buf(), 0, 0),
@@ -219,18 +227,33 @@ pub fn probe_cached(path: &Path) -> Result<VideoProbeInfo, ProbeError> {
     if let Some(hit) = probe_cache().lock().entries.get(&key).cloned() {
         return Ok(hit);
     }
-    let info = probe_with_ffprobe(path)?;
-    let mut cache = probe_cache().lock();
-    if !cache.entries.contains_key(&key) {
-        cache.order.push_back(key.clone());
-        if cache.order.len() > 512
-            && let Some(oldest) = cache.order.pop_front()
-        {
-            cache.entries.remove(&oldest);
+
+    // Coalesce concurrent first opens of the same file. The poster, stream setup and
+    // scrub-strip worker can all ask for probe data at once, so only one ffprobe process
+    // should touch a cold file while the other callers wait on the same result.
+    let flight = {
+        let mut inflight = probe_inflight().lock();
+        inflight
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(OnceLock::new()))
+            .clone()
+    };
+    let result = flight.get_or_init(|| probe_with_ffprobe(path)).clone();
+
+    if let Ok(info) = &result {
+        let mut cache = probe_cache().lock();
+        if !cache.entries.contains_key(&key) {
+            cache.order.push_back(key.clone());
+            if cache.order.len() > 512
+                && let Some(oldest) = cache.order.pop_front()
+            {
+                cache.entries.remove(&oldest);
+            }
         }
+        cache.entries.insert(key.clone(), info.clone());
     }
-    cache.entries.insert(key, info.clone());
-    Ok(info)
+    probe_inflight().lock().remove(&key);
+    result
 }
 
 pub(crate) fn resolve_tool(name: &str) -> Option<PathBuf> {

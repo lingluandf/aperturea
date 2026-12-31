@@ -398,7 +398,6 @@ impl VideoPlayer {
         self.duration_ms = self.probe.as_ref().and_then(|p| p.duration_ms);
         self.path = Some(path.clone());
         self.enqueue_latest_preview(path.clone(), 0, self.max_edge, false);
-        self.scrub_strip = Some(ScrubStripTask::spawn(path, self.probe.clone()));
     }
 
     pub fn close(&mut self) {
@@ -596,6 +595,15 @@ impl VideoPlayer {
         }
     }
 
+    fn start_scrub_strip_if_needed(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if self.scrub_strip.is_none() {
+            self.scrub_strip = Some(ScrubStripTask::spawn(path, self.probe.clone()));
+        }
+    }
+
     fn start_stream_from(&mut self, path: PathBuf, start_ms: u64) {
         self.stop_active_stream();
         self.session_id = self.session_id.wrapping_add(1);
@@ -711,6 +719,11 @@ impl VideoPlayer {
                             probe: info,
                         });
                     }
+                    // Give the poster frame priority on cold storage. The timeline strip is
+                    // useful after the first image is visible, but starting a second ffmpeg
+                    // decode at open time can otherwise contend with the poster for disk and
+                    // decoder bandwidth.
+                    self.start_scrub_strip_if_needed();
                     // Reject stale preview frames from older drag positions!
                     if session_id == self.session_id
                         && !self.playing

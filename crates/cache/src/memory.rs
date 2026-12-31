@@ -115,7 +115,10 @@ impl MemoryCache {
     fn evict_to_budget(&mut self) {
         let mut attempts = 0usize;
         let max_attempts = self.order.len().saturating_add(2);
-        while self.used_bytes > self.budget_bytes && self.entries.len() > 1 && attempts < max_attempts {
+        while self.used_bytes > self.budget_bytes
+            && !self.order.is_empty()
+            && attempts < max_attempts
+        {
             attempts += 1;
             let Some(candidate) = self.order.pop_front() else {
                 break;
