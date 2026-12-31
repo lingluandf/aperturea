@@ -421,3 +421,94 @@ fn test_idle_frame_dt_avoids_33ms_lunge_and_zoom_pan_link_locks_cursor_anchor() 
     assert!((pan_overshoot.0 - expected_overshoot.0).abs() < 0.02);
     assert!((pan_overshoot.1 - expected_overshoot.1).abs() < 0.02);
 }
+
+#[test]
+fn test_zoom_first_frame_is_immediately_responsive_with_no_sluggish_ease_in() {
+    use lumaview_ui::motion::{ZOOM_EASE_RATE, ZOOM_EPSILON};
+
+    // Exponential log-zoom ease-out responds immediately on Frame 0 (no sluggish S-curve delay)
+    // and is mathematically frame-rate independent across 60Hz and 120Hz!
+    let start = 0.15f32.ln();
+    let target = 1.0f32.ln();
+    let total = (target - start).abs();
+
+    let mut s120 = SpringState::new(start);
+    s120.set_target(target);
+    assert!(s120.step_exponential(1.0 / 120.0, ZOOM_EASE_RATE, ZOOM_EPSILON));
+    let first_frame_frac = (s120.value() - start).abs() / total;
+    assert!(
+        first_frame_frac >= 0.10,
+        "first 120Hz frame must respond immediately (>=10% of log-zoom travel), got {:.1}%",
+        first_frame_frac * 100.0
+    );
+
+    // 2 steps at 120Hz must match 1 step at 60Hz identically (< 1e-5)!
+    s120.step_exponential(1.0 / 120.0, ZOOM_EASE_RATE, ZOOM_EPSILON);
+    let mut s60 = SpringState::new(start);
+    s60.set_target(target);
+    s60.step_exponential(1.0 / 60.0, ZOOM_EASE_RATE, ZOOM_EPSILON);
+    assert!(
+        (s120.value() - s60.value()).abs() < 1e-5,
+        "60Hz ({}) vs 120Hz ({}) mismatch",
+        s60.value(),
+        s120.value()
+    );
+
+    // Reversing direction mid-flight turns around on Frame 0 with ZERO fighting old momentum!
+    let mid_val = s120.value();
+    s120.set_target(start);
+    s120.step_exponential(1.0 / 120.0, ZOOM_EASE_RATE, ZOOM_EPSILON);
+    assert!(
+        s120.value() < mid_val,
+        "reversing double-click mid-flight must shrink immediately on Frame 0"
+    );
+}
+
+#[test]
+fn test_double_click_tracker_handles_back_to_back_jitter_long_press_and_small_photos() {
+    use lumaview_ui::interaction::{DoubleClickTracker, compute_double_click_zoom};
+
+    let mut dc = DoubleClickTracker::new();
+    let t0 = Instant::now();
+
+    // 1. Back-to-back double-clicks (zoom in -> immediately zoom out 180ms later) MUST BOTH fire!
+    //    (Previously GPUI's ClickState counted 3, 4 and locked out the second double-click!)
+    assert!(!dc.on_mouse_down(t0, (500.0, 400.0)));
+    dc.on_mouse_up(t0 + Duration::from_millis(40));
+    assert!(
+        dc.on_mouse_down(t0 + Duration::from_millis(140), (508.0, 404.0)),
+        "natural 9px hand jitter must still register as double-click"
+    );
+    dc.on_mouse_up(t0 + Duration::from_millis(180));
+
+    // Only 160ms after previous double-click -> immediate 2nd double-click!
+    assert!(!dc.on_mouse_down(t0 + Duration::from_millis(340), (508.0, 404.0)));
+    dc.on_mouse_up(t0 + Duration::from_millis(380));
+    assert!(
+        dc.on_mouse_down(t0 + Duration::from_millis(480), (505.0, 400.0)),
+        "back-to-back double-click must NEVER be locked out by 500ms ClickState count"
+    );
+
+    // 2. Relaxed slightly longer Click 1 (240ms hold, then Click 2 280ms after release = 520ms down-to-down)
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(!dc.on_mouse_down(t1, (300.0, 300.0)));
+    dc.on_mouse_up(t1 + Duration::from_millis(240));
+    assert!(
+        dc.on_mouse_down(t1 + Duration::from_millis(520), (303.0, 301.0)),
+        "slightly longer click-1 press followed promptly by click-2 must still trigger"
+    );
+
+    // 3. Real pan drag (> 14px) cancels pending click so clicking after a drag never false-triggers
+    let t2 = t0 + Duration::from_secs(4);
+    assert!(!dc.on_mouse_down(t2, (300.0, 300.0)));
+    dc.on_mouse_move((340.0, 300.0));
+    dc.on_mouse_up(t2 + Duration::from_millis(80));
+    assert!(!dc.on_mouse_down(t2 + Duration::from_millis(160), (340.0, 300.0)));
+
+    // 4. Smart double-click zoom target: 4K–45MP photo (fit<=50%) -> 100%, 1080p/small photo (fit>50%) -> >=200%!
+    assert!((compute_double_click_zoom(0.15) - 1.0).abs() < 0.001);
+    assert!((compute_double_click_zoom(0.45) - 1.0).abs() < 0.001);
+    assert!(compute_double_click_zoom(0.68) >= 2.0);
+    assert!(compute_double_click_zoom(0.85) >= 2.0);
+    assert!(compute_double_click_zoom(1.0) >= 2.0);
+}

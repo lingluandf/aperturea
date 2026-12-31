@@ -42,12 +42,13 @@ use smallvec::SmallVec;
 use crate::components::toast::ToastState;
 use crate::icons;
 use crate::interaction::{
-    BoundedThumbAtlas, FilmstripDragIntent, RenameTextBuffer, TextureRetirementQueue,
-    classify_filmstrip_drag, exceeds_drag_threshold, should_block_canvas_shortcut_any,
-    slider_x_to_zoom, video_track_x_to_timestamp_ms,
+    BoundedThumbAtlas, DoubleClickTracker, FilmstripDragIntent, RenameTextBuffer,
+    TextureRetirementQueue, classify_filmstrip_drag, exceeds_drag_threshold,
+    should_block_canvas_shortcut_any, slider_x_to_zoom, video_track_x_to_timestamp_ms,
 };
 use crate::motion::{
-    PresenceAnim, SafeTriangle, SpringConfig, SpringState, ZoomPanLink, compute_frame_dt,
+    PresenceAnim, SafeTriangle, SpringConfig, SpringState, ZOOM_EASE_RATE, ZOOM_EPSILON,
+    ZoomPanLink, compute_frame_dt,
 };
 use crate::theme::{ThemePalette, brand_accent, palette_for, with_alpha};
 
@@ -151,6 +152,7 @@ pub struct LumaViewApp {
     pub pan_inertia_active: bool,
     pub pan_samples: VecDeque<(Instant, (f32, f32))>,
     pub last_pan_move_at: Instant,
+    pub double_click_tracker: DoubleClickTracker,
     pub canvas_dragging: bool,
     pub drag_origin: Option<(f32, f32)>,
     pub drag_pan_start: (f32, f32),
@@ -347,6 +349,7 @@ impl LumaViewApp {
             pan_inertia_active: false,
             pan_samples: VecDeque::with_capacity(12),
             last_pan_move_at: Instant::now(),
+            double_click_tracker: DoubleClickTracker::new(),
             canvas_dragging: false,
             drag_origin: None,
             drag_pan_start: (0.0, 0.0),
@@ -1024,7 +1027,9 @@ impl LumaViewApp {
             self.pan_inertia_active = false;
             self.filmstrip_inertia_active = false;
         } else {
-            let zoom_moving = self.zoom_spring.step(dt, SpringConfig::zoom());
+            let zoom_moving = self
+                .zoom_spring
+                .step_exponential(dt, ZOOM_EASE_RATE, ZOOM_EPSILON);
             animating |= zoom_moving;
             if let Some(link) = self.zoom_pan_link {
                 if zoom_moving {
@@ -1651,6 +1656,11 @@ impl Render for LumaViewApp {
             None
         };
 
+        let root_hand_cursor = self.slider_dragging
+            || self.filmstrip_dragging
+            || self.filmstrip_scrollbar_dragging
+            || (self.canvas_dragging && self.can_pan_current_photo());
+
         div()
             .id("lumaview-root")
             .track_focus(&self.focus_handle)
@@ -1661,6 +1671,7 @@ impl Render for LumaViewApp {
             .overflow_hidden()
             .bg(palette.canvas_bg)
             .text_color(palette.text_primary)
+            .when(root_hand_cursor, |el| el.cursor_pointer())
             .on_key_down(cx.listener(Self::handle_key_down))
             // Global mouse-move & mouse-up capture for filmstrip drag/scrollbar, zoom slider,
             // video scrub, zoomed pan, edge arrows, immersive fullscreen reveal, and drag-out copy
@@ -1782,6 +1793,7 @@ impl Render for LumaViewApp {
 
                 // Single clean global zoomed-pan handler (1:1 inside bounds + soft edge rubber-band)
                 if this.canvas_dragging && this.can_pan_current_photo() && !ev.modifiers.alt {
+                    this.double_click_tracker.on_mouse_move((x, y));
                     this.apply_pan_drag((x, y), cx);
                     return;
                 }
@@ -1799,6 +1811,7 @@ impl Render for LumaViewApp {
                     let was_panning = this.canvas_dragging && this.can_pan_current_photo();
                     let was_filmstrip_pan = this.filmstrip_dragging
                         && this.filmstrip_drag_intent == FilmstripDragIntent::PanStrip;
+                    this.double_click_tracker.on_mouse_up(Instant::now());
                     this.canvas_dragging = false;
                     this.drag_origin = None;
                     this.pending_drag_out = None;

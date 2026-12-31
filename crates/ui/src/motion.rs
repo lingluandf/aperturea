@@ -59,6 +59,13 @@ impl SpringConfig {
     }
 }
 
+/// Responsive log-zoom exponential ease-out rate (`lambda = 18.0 s^-1`, half-life ~38ms):
+/// moves ~14% on the very first 120Hz frame (~26% at 60Hz) for instant tactile feedback,
+/// glides smoothly to rest with zero overshoot, zero direction-reversal lag, and 100%
+/// frame-rate independence across 60Hz / 120Hz / 144Hz / 240Hz monitors.
+pub const ZOOM_EASE_RATE: f32 = 18.0;
+pub const ZOOM_EPSILON: f32 = 0.0004;
+
 /// Computes a hitch-free animation delta:
 /// - Waking from idle (`!was_animating` or gap > 50ms) starts with one nominal 120Hz frame
 ///   instead of lunging forward by 33ms on Frame 0.
@@ -171,6 +178,31 @@ impl SpringState {
             self.value += self.velocity * h;
         }
         if self.is_settled_with(cfg) {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+        true
+    }
+
+    /// Exact analytical exponential ease-out (`target - (target - value) * exp(-lambda * dt)`):
+    /// instant first-frame response, silky deceleration, zero overshoot, zero reversal lag,
+    /// and mathematically identical across 60Hz / 120Hz / 144Hz / 240Hz displays.
+    pub fn step_exponential(&mut self, dt: f32, lambda: f32, epsilon: f32) -> bool {
+        let diff = self.target - self.value;
+        if diff.abs() <= epsilon {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+        if dt <= 0.0 {
+            return true;
+        }
+        let rate = lambda.max(0.1);
+        let decay = (-dt.clamp(0.0, 0.05) * rate).exp();
+        self.value = self.target - diff * decay;
+        self.velocity = (self.target - self.value) * rate;
+        if (self.target - self.value).abs() <= epsilon {
             self.value = self.target;
             self.velocity = 0.0;
             return false;

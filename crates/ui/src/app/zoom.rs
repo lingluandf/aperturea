@@ -13,10 +13,10 @@ use lumaview_core::state::TransformState;
 
 use super::{LumaViewApp, RenderedPhoto, frame_to_render_image};
 use crate::interaction::{
-    MAX_ZOOM_FACTOR, clamp_pan_offset, compute_cursor_zoom_pan, compute_rubber_band_pan_drag,
-    compute_wheel_zoom_target, step_inertial_coast,
+    MAX_ZOOM_FACTOR, clamp_pan_offset, compute_cursor_zoom_pan, compute_double_click_zoom,
+    compute_rubber_band_pan_drag, compute_wheel_zoom_target, step_inertial_coast,
 };
-use crate::motion::{SpringConfig, ZoomPanLink};
+use crate::motion::{ZOOM_EPSILON, ZoomPanLink};
 
 const DETAIL_ZOOM: f32 = 0.70;
 const TILE: u32 = 768;
@@ -348,7 +348,7 @@ impl LumaViewApp {
     }
 
     pub(crate) fn is_zoom_settled(&self) -> bool {
-        self.zoom_spring.is_settled_with(SpringConfig::zoom())
+        (self.zoom_spring.value() - self.zoom_spring.target()).abs() <= ZOOM_EPSILON
     }
 
     /// Zooms smoothly around the current viewport center (used by +/- buttons, keyboard +/-,
@@ -513,13 +513,16 @@ impl LumaViewApp {
         cx.notify();
     }
 
-    /// Double-click / middle-click 100% focus inspection anchored directly on the clicked point.
+    /// Double-click / middle-click focus inspection anchored directly on the clicked point:
+    /// zooms large camera photos to crisp 100%, and smaller photos (already near fit 100%)
+    /// to 200%–250% so double-click ALWAYS gives an unmistakable, responsive zoom-in.
     pub fn zoom_to_actual_at_cursor(
         &mut self,
         cursor_in_viewport: (f32, f32),
         cx: &mut Context<Self>,
     ) {
-        self.set_zoom_at_cursor_inner(1.0, cursor_in_viewport, false, cx);
+        let target = compute_double_click_zoom(self.compute_fit_zoom());
+        self.set_zoom_at_cursor_inner(target, cursor_in_viewport, false, cx);
     }
 
     fn zoom_anchor_center(&self, cursor_x: f32) -> (f32, f32) {

@@ -35,6 +35,7 @@ impl LumaViewApp {
         self.last_nav_at = Some(now);
 
         // Strict 0ms hard-cut photo switching: zero fade dip, zero horizontal slide!
+        self.double_click_tracker.reset();
         self.toast.dismiss();
         self.begin_display_request();
         // Reset zoom/pan AFTER clearing old photo (compare mode shares zoom & re-clamps on decode).

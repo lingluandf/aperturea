@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Queues retired `Arc<T>` GPU texture handles and only yields them for `window.drop_image`
 /// once `Arc::strong_count == 1` (no other pane, crossfade, or cache holds a reference).
@@ -128,6 +129,94 @@ pub fn exceeds_drag_threshold(origin: (f32, f32), current: (f32, f32)) -> bool {
     let dx = current.0 - origin.0;
     let dy = current.1 - origin.1;
     (dx * dx + dy * dy).sqrt() >= 8.0
+}
+
+/// Computes the smart zoom-in target when double-clicking a photo at Fit-to-Window:
+/// - Large high-res camera photos (`fit <= 50%`, e.g. 4K–100MP) zoom straight to crisp `100%` (1:1 pixels).
+/// - Standard/1080p/small photos (`fit > 50%`) zoom to `200%–220%` so double-click ALWAYS
+///   delivers a clear, unmistakable >=2x magnification instead of a tiny 69%->100% bump or 100%->100% no-op!
+pub fn compute_double_click_zoom(fit_zoom: f32) -> f32 {
+    let fit = fit_zoom.clamp(0.05, 1.0);
+    if fit <= 0.50 {
+        1.0
+    } else {
+        (fit * 2.2).clamp(2.0, 4.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClickRecord {
+    down_at: Instant,
+    up_at: Option<Instant>,
+    pos: (f32, f32),
+}
+
+/// Reliable Windows/High-DPI double-click detector that replaces GPUI's `ClickState`:
+/// - Tolerates natural hand/touchpad jitter up to `14` logical px (vs Win32 `SM_CXDOUBLECLK = 4`
+///   physical px = `2.67` logical px at 150% DPI!).
+/// - Immediately resets after firing so back-to-back double-clicks (zoom in -> immediately zoom out)
+///   NEVER get locked out by runaway `click_count = 3, 4, 5, 6`.
+/// - Measures both down-to-down (`<= 500ms`) and up-to-down (`<= 400ms`) so slightly relaxed
+///   first clicks still trigger reliably, while real drags (`> 14px`) cancel the pending click.
+#[derive(Clone, Debug, Default)]
+pub struct DoubleClickTracker {
+    last_click: Option<ClickRecord>,
+}
+
+impl DoubleClickTracker {
+    pub const MAX_DOWN_TO_DOWN: Duration = Duration::from_millis(500);
+    pub const MAX_UP_TO_DOWN: Duration = Duration::from_millis(400);
+    pub const MAX_DIST_LOGICAL: f32 = 14.0;
+
+    pub fn new() -> Self {
+        Self { last_click: None }
+    }
+
+    pub fn on_mouse_down(&mut self, now: Instant, pos: (f32, f32)) -> bool {
+        if let Some(prev) = self.last_click {
+            let dx = pos.0 - prev.pos.0;
+            let dy = pos.1 - prev.pos.1;
+            let within_dist = (dx * dx + dy * dy).sqrt() <= Self::MAX_DIST_LOGICAL;
+            let within_down = now.saturating_duration_since(prev.down_at) <= Self::MAX_DOWN_TO_DOWN;
+            let within_up = prev
+                .up_at
+                .is_some_and(|u| now.saturating_duration_since(u) <= Self::MAX_UP_TO_DOWN);
+            if within_dist && (within_down || within_up) {
+                self.last_click = None;
+                return true;
+            }
+        }
+        self.last_click = Some(ClickRecord {
+            down_at: now,
+            up_at: None,
+            pos,
+        });
+        false
+    }
+
+    pub fn on_mouse_move(&mut self, pos: (f32, f32)) {
+        if let Some(prev) = self.last_click
+            && prev.up_at.is_none()
+        {
+            let dx = pos.0 - prev.pos.0;
+            let dy = pos.1 - prev.pos.1;
+            if (dx * dx + dy * dy).sqrt() > Self::MAX_DIST_LOGICAL {
+                self.last_click = None;
+            }
+        }
+    }
+
+    pub fn on_mouse_up(&mut self, now: Instant) {
+        if let Some(prev) = &mut self.last_click
+            && prev.up_at.is_none()
+        {
+            prev.up_at = Some(now);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_click = None;
+    }
 }
 
 pub const SLIDER_MIN_ZOOM: f32 = 0.05;

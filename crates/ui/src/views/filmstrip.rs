@@ -250,8 +250,8 @@ impl LumaViewApp {
             .h(px(FILMSTRIP_TILE_H + 6.0))
             .relative()
             .overflow_hidden()
-            .when(scrollable && self.filmstrip_dragging, |el| el.cursor_grabbing())
-            .when(scrollable && !self.filmstrip_dragging, |el| el.cursor_grab())
+            // gpui_platform_windows 0.3.0 maps OpenHand/ClosedHand to IDC_ARROW; use IDC_HAND.
+            .when(scrollable, |el| el.cursor_pointer())
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
                 cx.stop_propagation();
                 let delta = match ev.delta {

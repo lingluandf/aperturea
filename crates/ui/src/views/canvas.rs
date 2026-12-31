@@ -75,6 +75,12 @@ impl LumaViewApp {
     ) -> impl IntoElement {
         let tiles = self.render_zoom_tiles(cx);
         let can_pan = self.can_pan_current_photo();
+        // NOTE: gpui_platform_windows 0.3.0 does not map OpenHand/ClosedHand (`cursor_grab` /
+        // `cursor_grabbing`) and falls back to `IDC_ARROW`. Use `.cursor_pointer()` (`IDC_HAND`)
+        // so Windows reliably shows the native hand cursor whenever panning or dragging!
+        let show_hand_cursor = can_pan
+            || self.slider_dragging
+            || (self.canvas_dragging && self.active_entry().is_some());
         let mut root = div()
             .id("main-canvas")
             .flex_1()
@@ -85,8 +91,7 @@ impl LumaViewApp {
             .flex()
             .items_center()
             .justify_center()
-            .when(can_pan && self.canvas_dragging, |el| el.cursor_grabbing())
-            .when(can_pan && !self.canvas_dragging, |el| el.cursor_grab())
+            .when(show_hand_cursor, |el| el.cursor_pointer())
             // Reference-grade cursor-anchored wheel & Precision Touchpad zoom (images only)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
                 if this.current_video_path().is_some() {
@@ -118,11 +123,16 @@ impl LumaViewApp {
                     }
                     let x = f32::from(ev.position.x);
                     let y = f32::from(ev.position.y);
+                    let now = std::time::Instant::now();
+                    let is_double_click = this.double_click_tracker.on_mouse_down(now, (x, y));
+
                     // Video canvas follows desktop video player conventions:
                     // single-click toggles Play/Pause (with crisp center OSD), double-click toggles Fullscreen.
                     if this.current_video_path().is_some() {
                         this.note_video_activity();
-                        if ev.click_count == 2 {
+                        if is_double_click {
+                            this.canvas_dragging = false;
+                            this.drag_origin = None;
                             window.toggle_fullscreen();
                             this.is_fullscreen = !this.is_fullscreen;
                             cx.notify();
@@ -131,11 +141,16 @@ impl LumaViewApp {
                         }
                         return;
                     }
-                    if ev.click_count == 2 {
+                    if is_double_click {
+                        this.canvas_dragging = false;
+                        this.drag_origin = None;
                         if this.active_entry().is_none() {
                             return;
                         }
-                        if this.zoom_fit_mode {
+                        let fit = this.compute_fit_zoom();
+                        let at_fit =
+                            this.zoom_fit_mode || (this.target_zoom() - fit).abs() <= fit * 0.05;
+                        if at_fit {
                             this.zoom_to_actual_at_cursor((x, y), cx);
                         } else {
                             this.zoom_to_fit(cx);
@@ -182,6 +197,7 @@ impl LumaViewApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                    this.double_click_tracker.reset();
                     // Never open a dead photo context menu on an empty welcome canvas.
                     if this.active_entry().is_none() {
                         return;
@@ -206,6 +222,7 @@ impl LumaViewApp {
                         && !this.drag_out_dispatched
                         && exceeds_drag_threshold((ox, oy), (x, y))
                     {
+                        this.double_click_tracker.reset();
                         this.drag_out_dispatched = true;
                         this.canvas_dragging = false;
                         if let Some(entry) = this.active_entry().cloned() {
@@ -219,6 +236,7 @@ impl LumaViewApp {
                 MouseButton::Left,
                 cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
                     let was_panning = this.canvas_dragging && this.can_pan_current_photo();
+                    this.double_click_tracker.on_mouse_up(std::time::Instant::now());
                     this.canvas_dragging = false;
                     this.drag_origin = None;
                     this.pending_drag_out = None;
