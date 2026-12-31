@@ -314,16 +314,27 @@ pub fn step_inertial_coast(
     dt: f32,
     friction: f32,
 ) -> (f32, f32, bool) {
-    let decay = (-dt * friction).exp();
+    if dt <= 0.0 {
+        return (
+            pos.clamp(min_bound, max_bound),
+            velocity,
+            velocity.abs() >= 8.0,
+        );
+    }
+    let f = friction.max(0.001);
+    let decay = (-dt * f).exp();
+    // Exact analytical integral of v(t) = v0 * exp(-f * t) over [0, dt]:
+    // 100% frame-rate independent across 60Hz, 120Hz, 144Hz, and 240Hz displays.
+    let disp = velocity * (1.0 - decay) / f;
     let next_vel = velocity * decay;
-    let raw = pos + next_vel * dt;
+    let raw = pos + disp;
     if raw < min_bound {
         return (min_bound, 0.0, false);
     }
     if raw > max_bound {
         return (max_bound, 0.0, false);
     }
-    if next_vel.abs() < 18.0 {
+    if next_vel.abs() < 8.0 {
         return (raw, 0.0, false);
     }
     (raw, next_vel, true)

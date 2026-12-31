@@ -5,9 +5,9 @@ mod file_ops;
 mod navigation;
 mod presentation;
 mod scan;
-mod zoom;
+pub(crate) mod zoom;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -46,7 +46,9 @@ use crate::interaction::{
     classify_filmstrip_drag, exceeds_drag_threshold, should_block_canvas_shortcut_any,
     slider_x_to_zoom, video_track_x_to_timestamp_ms,
 };
-use crate::motion::{PresenceAnim, SafeTriangle, SpringConfig, SpringState};
+use crate::motion::{
+    PresenceAnim, SafeTriangle, SpringConfig, SpringState, ZoomPanLink, compute_frame_dt,
+};
 use crate::theme::{ThemePalette, brand_accent, palette_for, with_alpha};
 
 #[derive(Clone, Debug)]
@@ -92,6 +94,7 @@ pub struct RenderedPhoto {
     pub render_image: Arc<RenderImage>,
     pub overlay_image: Option<Arc<RenderImage>>,
     pub transform: TransformState,
+    pub has_alpha: bool,
 }
 
 pub struct LumaViewApp {
@@ -136,14 +139,17 @@ pub struct LumaViewApp {
     pub slideshow_running: bool,
     pub last_slideshow_tick: Instant,
 
-    // Zoom & Pan physics (120Hz interruptible springs + flick inertia + rubber-band edge bounce)
+    // Zoom & Pan physics (120Hz log-zoom spring + cursor-locked pan + flick inertia + rubber-band edge bounce)
     pub zoom_fit_mode: bool,
     pub zoom_fit_animating: bool,
+    /// Stored in logarithmic space (`ln(zoom)`) for perceptually uniform scale curves.
     pub zoom_spring: SpringState,
+    pub zoom_pan_link: Option<ZoomPanLink>,
     pub pan_x: SpringState,
     pub pan_y: SpringState,
     pub pan_velocity: (f32, f32),
     pub pan_inertia_active: bool,
+    pub pan_samples: VecDeque<(Instant, (f32, f32))>,
     pub last_pan_move_at: Instant,
     pub canvas_dragging: bool,
     pub drag_origin: Option<(f32, f32)>,
@@ -154,6 +160,7 @@ pub struct LumaViewApp {
     pub slider_track_bounds: Arc<Mutex<(f32, f32)>>,
     pub viewport_size: (f32, f32),
     pub canvas_size: (f32, f32),
+    pub display_scale_factor: f32,
     pub pointer_pos: (f32, f32),
 
     // Transform micro-animations & virtualized draggable filmstrip state
@@ -216,6 +223,7 @@ pub struct LumaViewApp {
 
     // Frame timing & startup telemetry
     pub last_frame_time: Instant,
+    pub was_animating: bool,
     pub started_at: Instant,
     pub startup_logged: bool,
     pub smoke_exit_ms: Option<u64>,
@@ -331,11 +339,13 @@ impl LumaViewApp {
             last_slideshow_tick: Instant::now(),
             zoom_fit_mode: true,
             zoom_fit_animating: false,
-            zoom_spring: SpringState::new(1.0),
+            zoom_spring: SpringState::new(0.0),
+            zoom_pan_link: None,
             pan_x: SpringState::new(0.0),
             pan_y: SpringState::new(0.0),
             pan_velocity: (0.0, 0.0),
             pan_inertia_active: false,
+            pan_samples: VecDeque::with_capacity(12),
             last_pan_move_at: Instant::now(),
             canvas_dragging: false,
             drag_origin: None,
@@ -346,6 +356,7 @@ impl LumaViewApp {
             slider_track_bounds: Arc::new(Mutex::new((1078.0, 112.0))),
             viewport_size: (1280.0, 820.0),
             canvas_size: (1280.0, 680.0),
+            display_scale_factor: 1.0,
             pointer_pos: (640.0, 340.0),
             flip_h_anim: SpringState::new(1.0),
             flip_v_anim: SpringState::new(1.0),
@@ -398,6 +409,7 @@ impl LumaViewApp {
             rename_error: None,
             settings_tab: 0,
             last_frame_time: Instant::now(),
+            was_animating: false,
             started_at: launch.started_at,
             startup_logged: false,
             smoke_exit_ms: launch.smoke_exit_ms,
@@ -777,7 +789,7 @@ impl LumaViewApp {
                         self.last_decode_error = None;
                         if self.zoom_fit_mode && !self.zoom_fit_animating {
                             let fit = self.compute_fit_zoom();
-                            self.zoom_spring.snap_to(fit);
+                            self.snap_zoom_to(fit);
                         }
                         if !self.startup_logged {
                             self.startup_logged = true;
@@ -971,10 +983,10 @@ impl LumaViewApp {
         }
 
         let now = Instant::now();
-        let dt = now
+        let raw_dt = now
             .saturating_duration_since(self.last_frame_time)
-            .as_secs_f32()
-            .clamp(0.001, 0.033);
+            .as_secs_f32();
+        let dt = compute_frame_dt(raw_dt, self.was_animating);
         self.last_frame_time = now;
 
         let rm = self.config.reduced_motion;
@@ -994,10 +1006,11 @@ impl LumaViewApp {
         animating |= self.fullscreen_chrome_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.toast.tick(dt);
 
-        // Smooth click/wheel/Fit zoom, pan inertia & rubber-band edge bounce, and filmstrip physics
+        // Smooth click/wheel/Fit log-zoom, cursor-locked pan coupling, flick inertia & edge bounce
         if rm {
             let zt = self.zoom_spring.target();
             self.zoom_spring.snap_to(zt);
+            self.zoom_pan_link = None;
             let pxt = self.pan_x.target();
             let pyt = self.pan_y.target();
             self.pan_x.snap_to(pxt);
@@ -1013,12 +1026,29 @@ impl LumaViewApp {
         } else {
             let zoom_moving = self.zoom_spring.step(dt, SpringConfig::zoom());
             animating |= zoom_moving;
-            if self.zoom_fit_animating && !zoom_moving {
-                self.zoom_fit_animating = false;
+            if let Some(link) = self.zoom_pan_link {
+                if zoom_moving {
+                    let z = self.zoom_value();
+                    let raw_pan = link.pan_for_zoom(z);
+                    let (px, py) = self.clamp_pan_for_zoom(raw_pan, z);
+                    self.pan_x.snap_to(px);
+                    self.pan_y.snap_to(py);
+                } else {
+                    self.pan_x.snap_to(link.target_pan.0);
+                    self.pan_y.snap_to(link.target_pan.1);
+                    self.zoom_pan_link = None;
+                    if self.zoom_fit_animating {
+                        self.zoom_fit_animating = false;
+                    }
+                }
+            } else {
+                if self.zoom_fit_animating && !zoom_moving {
+                    self.zoom_fit_animating = false;
+                }
+                animating |= self.pan_x.step(dt, SpringConfig::pan_bounce());
+                animating |= self.pan_y.step(dt, SpringConfig::pan_bounce());
+                animating |= self.step_pan_inertia(dt);
             }
-            animating |= self.pan_x.step(dt, SpringConfig::pan_bounce());
-            animating |= self.pan_y.step(dt, SpringConfig::pan_bounce());
-            animating |= self.step_pan_inertia(dt);
             animating |= self.flip_h_anim.step(dt, SpringConfig::transform());
             animating |= self.flip_v_anim.step(dt, SpringConfig::transform());
             animating |= self.rotate_pulse.step(dt, SpringConfig::transform());
@@ -1073,7 +1103,8 @@ impl LumaViewApp {
             self.active_submenu = ActiveSubmenu::None;
         }
 
-        if animating && !self.outbound_drag_active {
+        self.was_animating = animating && !self.outbound_drag_active;
+        if self.was_animating {
             cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
     }
@@ -1524,6 +1555,7 @@ impl Render for LumaViewApp {
         let vp_w = f32::from(vp.width).max(320.0);
         let vp_h = f32::from(vp.height).max(240.0);
         self.viewport_size = (vp_w, vp_h);
+        self.display_scale_factor = window.scale_factor().max(1.0);
 
         let show_chrome = !self.is_fullscreen
             || self.fullscreen_chrome_presence.should_render()
@@ -1733,7 +1765,7 @@ impl Render for LumaViewApp {
                 if this.slider_dragging {
                     let (left, width) = *this.slider_track_bounds.lock();
                     let target = slider_x_to_zoom(x, left, width);
-                    this.set_zoom_target_from_slider(target, cx);
+                    this.set_zoom_target_from_slider_drag(target, cx);
                     return;
                 }
 

@@ -22,6 +22,11 @@ impl SpringConfig {
         }
     }
 
+    pub const fn with_epsilon(mut self, epsilon: f32) -> Self {
+        self.epsilon = epsilon;
+        self
+    }
+
     /// Snappy UI popovers, menus, submenus, and micro-interactions (~130-150ms).
     pub const fn snappy() -> Self {
         Self::new(420.0, 34.0, 1.0)
@@ -32,25 +37,65 @@ impl SpringConfig {
         Self::new(280.0, 28.0, 1.0)
     }
 
-    /// Silky critically-damped zoom animation (~155ms, zeta = 1.0, zero overshoot) for
-    /// click zoom, double-click, Fit, presets, and mouse-wheel steps.
+    /// Silky critically-damped log-zoom spring (zeta = 1.0, ~200ms settle, zero overshoot,
+    /// sub-pixel precision) for click zoom, double-click, Fit, presets, and mouse-wheel steps.
     pub const fn zoom() -> Self {
-        Self::new(360.0, 38.0, 1.0)
+        Self::new(484.0, 44.0, 1.0).with_epsilon(0.0004)
     }
 
     /// Snappy critically-damped rubber-band return when releasing a zoomed pan past edges.
     pub const fn pan_bounce() -> Self {
-        Self::new(300.0, 34.6, 1.0)
+        Self::new(300.0, 34.64, 1.0).with_epsilon(0.2)
     }
 
     /// Smooth horizontal filmstrip scroll & centering spring.
     pub const fn filmstrip() -> Self {
-        Self::new(260.0, 32.2, 1.0)
+        Self::new(260.0, 32.25, 1.0).with_epsilon(0.2)
     }
 
     /// Playful subtle tactile flip/rotate response (~160ms).
     pub const fn transform() -> Self {
         Self::new(360.0, 30.0, 1.0)
+    }
+}
+
+/// Computes a hitch-free animation delta:
+/// - Waking from idle (`!was_animating` or gap > 50ms) starts with one nominal 120Hz frame
+///   instead of lunging forward by 33ms on Frame 0.
+/// - During continuous animation uses true inter-frame elapsed time (0ms on duplicate same-ms
+///   repaints, capped at 25ms against OS scheduling hitches).
+pub fn compute_frame_dt(raw_dt_secs: f32, was_animating: bool) -> f32 {
+    if !was_animating || raw_dt_secs > 0.05 {
+        1.0 / 120.0
+    } else {
+        raw_dt_secs.clamp(0.0, 0.025)
+    }
+}
+
+/// Geometrically locks `(pan_x, pan_y)` to the live zoom scale `z` during any animated zoom
+/// so the pixel under the cursor drifts by 0.000px on every single frame and Fit-to-Window
+/// glides in exact lockstep with zero S-curve wobble or edge overshoot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ZoomPanLink {
+    pub start_zoom: f32,
+    pub target_zoom: f32,
+    pub start_pan: (f32, f32),
+    pub target_pan: (f32, f32),
+}
+
+impl ZoomPanLink {
+    pub fn pan_for_zoom(&self, zoom: f32) -> (f32, f32) {
+        let span = self.target_zoom - self.start_zoom;
+        if span.abs() <= 1e-6 {
+            return self.target_pan;
+        }
+        // Allow gentle extrapolation during mid-flight wheel direction reversals so velocity
+        // turnaround stays mathematically cursor-locked instead of freezing pan.
+        let t = ((zoom - self.start_zoom) / span).clamp(-0.5, 1.5);
+        (
+            self.start_pan.0 + (self.target_pan.0 - self.start_pan.0) * t,
+            self.start_pan.1 + (self.target_pan.1 - self.start_pan.1) * t,
+        )
     }
 }
 
@@ -98,15 +143,23 @@ impl SpringState {
     }
 
     pub fn is_settled(&self) -> bool {
-        (self.value - self.target).abs() <= 0.005 && self.velocity.abs() <= 0.05
+        (self.value - self.target).abs() <= 0.002 && self.velocity.abs() <= 0.04
+    }
+
+    pub fn is_settled_with(&self, cfg: SpringConfig) -> bool {
+        (self.value - self.target).abs() <= cfg.epsilon
+            && self.velocity.abs() <= cfg.epsilon * 12.0
     }
 
     /// Advances the spring by `dt` seconds using semi-implicit sub-stepped integration for stability.
     pub fn step(&mut self, dt: f32, cfg: SpringConfig) -> bool {
-        if self.is_settled() {
+        if self.is_settled_with(cfg) {
             self.value = self.target;
             self.velocity = 0.0;
             return false;
+        }
+        if dt <= 0.0 {
+            return true;
         }
         let clamped_dt = dt.clamp(0.0001, 0.05);
         let substeps = 4;
@@ -117,8 +170,7 @@ impl SpringState {
             self.velocity += accel * h;
             self.value += self.velocity * h;
         }
-        if (self.value - self.target).abs() <= cfg.epsilon && self.velocity.abs() <= cfg.epsilon * 20.0
-        {
+        if self.is_settled_with(cfg) {
             self.value = self.target;
             self.velocity = 0.0;
             return false;

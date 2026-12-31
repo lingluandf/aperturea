@@ -136,6 +136,17 @@ impl LumaViewApp {
                 );
                 image
             };
+        let has_alpha = matches!(display_frame.source, lumaview_codec::DecodeSource::Raster)
+            && !path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg") || e.eq_ignore_ascii_case("bmp"))
+            && display_frame
+                .bgra_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] != 255);
         RenderedPhoto {
             generation,
             path,
@@ -144,6 +155,7 @@ impl LumaViewApp {
             render_image,
             overlay_image: None,
             transform,
+            has_alpha,
         }
     }
     pub(super) fn rebuild_photo(&mut self, left: bool, tr: TransformState, cx: &mut Context<Self>) {
@@ -287,7 +299,7 @@ impl LumaViewApp {
                         self.last_decode_error = None;
                         if self.zoom_fit_mode && !self.zoom_fit_animating {
                             let fit = self.compute_fit_zoom();
-                            self.zoom_spring.snap_to(fit);
+                            self.snap_zoom_to(fit);
                         } else if self.state.compare.is_some() {
                             self.clamp_current_pan();
                         }

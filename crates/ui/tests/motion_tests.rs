@@ -318,3 +318,106 @@ fn test_rubber_band_pan_inertia_and_virtualized_filmstrip_gestures() {
     assert!(should_block_canvas_shortcut_any(false, false, false, true, "delete"));
     assert!(!should_block_canvas_shortcut_any(false, false, false, true, "escape"));
 }
+
+#[test]
+fn test_zoom_spring_honors_fine_epsilon_without_visible_end_snap() {
+    // Regression: SpringState::step previously early-exited at hardcoded 0.005 regardless of cfg.epsilon,
+    // causing up to a 39px sudden jump on a 7835px photo when settling.
+    let cfg = SpringConfig::zoom();
+    assert!(
+        cfg.epsilon <= 0.0005,
+        "zoom spring epsilon must be <= 0.0005 for sub-pixel settle, got {}",
+        cfg.epsilon
+    );
+    let mut s = SpringState::new(0.0);
+    s.set_target(0.004); // 0.4% change (~31px on a 7835px photo) must animate, not snap immediately!
+    let still_moving = s.step(1.0 / 120.0, cfg);
+    assert!(
+        still_moving && (s.value() - 0.004).abs() > 0.001,
+        "must smoothly step small sub-0.005 deltas instead of snapping immediately; val={}",
+        s.value()
+    );
+}
+
+#[test]
+fn test_inertial_coast_is_frame_rate_independent_between_60hz_and_120hz() {
+    use lumaview_ui::interaction::step_inertial_coast;
+
+    // 1 step at 60Hz (1/60s) vs 2 steps at 120Hz (1/120s each) must cover identical distance.
+    let (p60, v60, _) = step_inertial_coast(0.0, 1200.0, -5000.0, 5000.0, 1.0 / 60.0, 7.5);
+    let (p120_a, v120_a, _) = step_inertial_coast(0.0, 1200.0, -5000.0, 5000.0, 1.0 / 120.0, 7.5);
+    let (p120_b, v120_b, _) = step_inertial_coast(p120_a, v120_a, -5000.0, 5000.0, 1.0 / 120.0, 7.5);
+
+    assert!(
+        (p60 - p120_b).abs() < 0.01,
+        "analytical coast must match across 60Hz ({p60}) and 120Hz ({p120_b})"
+    );
+    assert!((v60 - v120_b).abs() < 0.05);
+}
+
+#[test]
+fn test_idle_frame_dt_avoids_33ms_lunge_and_zoom_pan_link_locks_cursor_anchor() {
+    use lumaview_ui::interaction::compute_cursor_zoom_pan;
+    use lumaview_ui::motion::{ZoomPanLink, compute_frame_dt};
+
+    // Waking after 2 seconds idle must take one smooth 120Hz step (~8.33ms), NEVER lunge 33ms!
+    let first_dt = compute_frame_dt(2.0, false);
+    assert!((0.007..=0.009).contains(&first_dt), "got {first_dt}");
+    // Continuous VSync frame uses true elapsed time (0ms on duplicate same-ms repaint)
+    assert_eq!(compute_frame_dt(0.0, true), 0.0);
+    assert!((compute_frame_dt(1.0 / 60.0, true) - 1.0 / 60.0).abs() < 1e-5);
+    assert_eq!(compute_frame_dt(0.040, true), 0.025);
+
+    // Log-zoom animation from Fit (0.15) to 154% (1.54) anchored on cursor at (+220, -140):
+    // Every intermediate frame must keep the exact image point under cursor with 0.000px drift!
+    let start_zoom = 0.15f32;
+    let target_zoom = 1.54f32;
+    let cursor_rel = (220.0f32, -140.0f32);
+    let start_pan = (0.0f32, 0.0f32);
+    let target_pan = compute_cursor_zoom_pan(start_pan, cursor_rel, start_zoom, target_zoom);
+    let link = ZoomPanLink {
+        start_zoom,
+        target_zoom,
+        start_pan,
+        target_pan,
+    };
+
+    let expected_img_x = (cursor_rel.0 - start_pan.0) / start_zoom;
+    let expected_img_y = (cursor_rel.1 - start_pan.1) / start_zoom;
+
+    let mut log_spring = SpringState::new(start_zoom.ln());
+    log_spring.set_target(target_zoom.ln());
+    let cfg = SpringConfig::zoom();
+    for frame in 0..120 {
+        let moving = log_spring.step(1.0 / 120.0, cfg);
+        let z = log_spring.value().exp();
+        let pan = link.pan_for_zoom(z);
+        let img_x = (cursor_rel.0 - pan.0) / z;
+        let img_y = (cursor_rel.1 - pan.1) / z;
+        assert!(
+            (img_x - expected_img_x).abs() < 0.01 && (img_y - expected_img_y).abs() < 0.01,
+            "cursor anchor drifted at frame {frame}: ({img_x}, {img_y}) vs ({expected_img_x}, {expected_img_y})"
+        );
+        if !moving {
+            break;
+        }
+    }
+    assert!(log_spring.is_settled_with(cfg));
+
+    // Mid-flight wheel reversal: pan stays cursor-locked even while momentum briefly carries zoom past start_zoom!
+    let rev_start_z = 1.20f32;
+    let rev_target_z = 0.96f32;
+    let rev_start_pan = compute_cursor_zoom_pan((0.0, 0.0), cursor_rel, 0.50, rev_start_z);
+    let rev_target_pan = compute_cursor_zoom_pan(rev_start_pan, cursor_rel, rev_start_z, rev_target_z);
+    let rev_link = ZoomPanLink {
+        start_zoom: rev_start_z,
+        target_zoom: rev_target_z,
+        start_pan: rev_start_pan,
+        target_pan: rev_target_pan,
+    };
+    // Momentum carries zoom briefly to 1.24 before curving back to 0.96:
+    let pan_overshoot = rev_link.pan_for_zoom(1.24);
+    let expected_overshoot = compute_cursor_zoom_pan(rev_start_pan, cursor_rel, rev_start_z, 1.24);
+    assert!((pan_overshoot.0 - expected_overshoot.0).abs() < 0.02);
+    assert!((pan_overshoot.1 - expected_overshoot.1).abs() < 0.02);
+}

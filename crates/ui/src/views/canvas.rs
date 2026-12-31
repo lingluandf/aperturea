@@ -93,13 +93,11 @@ impl LumaViewApp {
                     return;
                 }
                 let (notches, immediate) = match ev.delta {
-                    ScrollDelta::Lines(p) => {
-                        let n = normalize_wheel_lines_to_notches(p.y);
-                        (n, n.abs() < 0.35)
-                    }
+                    // Use smooth log-zoom spring for all wheel line ticks (both discrete notches
+                    // and smooth high-res mice); only direct pixel streams (Precision Touchpad) track 1:1.
+                    ScrollDelta::Lines(p) => (normalize_wheel_lines_to_notches(p.y), false),
                     ScrollDelta::Pixels(p) => {
-                        let n = normalize_wheel_pixels_to_notches(f32::from(p.y));
-                        (n, true)
+                        (normalize_wheel_pixels_to_notches(f32::from(p.y)), true)
                     }
                 };
                 if notches.abs() > 0.0005 {
@@ -149,11 +147,15 @@ impl LumaViewApp {
                     this.drag_out_dispatched = false;
                     this.drag_origin = this.canvas_dragging.then_some((x, y));
                     if can_pan {
+                        this.zoom_pan_link = None;
                         this.pan_inertia_active = false;
+                        this.pan_samples.clear();
                         let px_now = this.pan_x.value();
                         let py_now = this.pan_y.value();
                         this.pan_x.snap_to(px_now);
                         this.pan_y.snap_to(py_now);
+                        this.pan_samples
+                            .push_back((std::time::Instant::now(), (px_now, py_now)));
                     }
                     this.drag_pan_start = (this.pan_x.value(), this.pan_y.value());
                     this.pan_velocity = (0.0, 0.0);
@@ -464,8 +466,15 @@ impl LumaViewApp {
             }
         };
 
-        let photo_left = (self.canvas_size.0 - disp_w) * 0.5 + ox;
-        let photo_top = (self.canvas_size.1 - disp_h) * 0.5 + oy;
+        let dpi = self.display_scale_factor.max(1.0);
+        let photo_left = crate::app::zoom::snap_to_device_px(
+            (self.canvas_size.0 - disp_w) * 0.5 + ox,
+            dpi,
+        );
+        let photo_top = crate::app::zoom::snap_to_device_px(
+            (self.canvas_size.1 - disp_h) * 0.5 + oy,
+            dpi,
+        );
 
         let is_video = self.current_video_path().is_some();
         let center_osd = is_video
@@ -488,7 +497,7 @@ impl LumaViewApp {
                     .top(px(photo_top))
                     .w(px(disp_w))
                     .h(px(disp_h))
-                    .when(tiles.is_empty(), |el| el.child(
+                    .when(tiles.is_empty() || !photo.has_alpha, |el| el.child(
                         img(Arc::clone(&photo.render_image))
                             .w(px(disp_w))
                             .h(px(disp_h))
