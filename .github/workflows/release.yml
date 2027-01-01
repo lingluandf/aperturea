@@ -35,7 +35,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: lumaview-windows-x64
+          name: aperturea-windows-x64
           path: target/release-dist/*
 
       - name: Publish GitHub Release

@@ -4,7 +4,7 @@
 
 #define MyAppName "Aperturea 图片查看器"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.0.1"
 #endif
 #define MyAppPublisher "Aperturea 开发团队"
 #define MyAppExeName "lumaview.exe"
@@ -145,4 +145,4 @@ Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open\command"; Value
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Tasks: registerassoc
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--first-run-prompt"; Description: "启动 {#MyAppName} 并设置文件关联"; Flags: nowait postinstall skipifsilent runasoriginaluser; Tasks: not registerassoc\r\n
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--first-run-prompt"; Description: "启动 {#MyAppName} 并设置文件关联"; Flags: nowait postinstall skipifsilent runasoriginaluser; Tasks: not registerassoc

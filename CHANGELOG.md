@@ -1,10 +1,17 @@
 # Changelog
 
-All notable changes to LumaView will be documented in this file.
+All notable changes to Aperturea will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0] - 2026-12-29
+## [0.0.1] - 2027-01-01
+
+> 首个公开预览发布版本，对外使用产品名 Aperturea。内部 crate 名称仍保留 lumaview，以保证现有依赖和缓存协议稳定。
+
+### Public preview
+- Published the first public Windows preview of Aperturea.
+- Added a generated Aperturea application icon and branded installer metadata.
+- Added a real viewer screenshot using a synthetic demo image with no personal content.
 
 ### Added
 - **原生 Windows 图像与 RAW 引擎**：基于 Rust（Edition 2024）与 GPUI 0.3（Direct3D 11），支持 15 种常见/现代图像格式与 24 种相机专有 RAW 格式，支持 RAW+JPG 智能配对与图层切换（JPG / RAW 预览 / 真 RAW）。

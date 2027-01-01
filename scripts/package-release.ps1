@@ -12,7 +12,7 @@ if (-not $verMatch.Success) {
     throw "Failed to parse [workspace.package] version from $cargoToml"
 }
 $version = $verMatch.Groups[1].Value
-Write-Host "==> Packaging LumaView v$version..." -ForegroundColor Cyan
+Write-Host "==> Packaging Aperturea v$version..." -ForegroundColor Cyan
 
 if (-not $SkipVerify) {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'verify-all.ps1')
@@ -31,7 +31,7 @@ if (Test-Path $distDir) {
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 
 # 1. Portable ZIP bundle
-$portableStage = Join-Path $distDir "LumaView-$version-Portable-x64"
+$portableStage = Join-Path $distDir "Aperturea-$version-Portable-x64"
 New-Item -ItemType Directory -Path $portableStage -Force | Out-Null
 Copy-Item -Path $exePath -Destination $portableStage
 foreach ($doc in @('README.md', 'LICENSE', 'CHANGELOG.md')) {
@@ -40,7 +40,7 @@ foreach ($doc in @('README.md', 'LICENSE', 'CHANGELOG.md')) {
         Copy-Item -Path $docPath -Destination $portableStage
     }
 }
-$portableZip = Join-Path $distDir "LumaView-$version-Portable-x64.zip"
+$portableZip = Join-Path $distDir "Aperturea-$version-Portable-x64.zip"
 Compress-Archive -Path (Join-Path $portableStage '*') -DestinationPath $portableZip -Force
 Remove-Item -Path $portableStage -Recurse -Force
 Write-Host "Created portable bundle: $portableZip" -ForegroundColor Green
@@ -75,7 +75,7 @@ if ($iscc) {
     & $iscc "/DMyAppVersion=$version" $issPath
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $setupExe = Join-Path $root "target\installer\LumaView-$version-Setup-x64.exe"
+    $setupExe = Join-Path $root "target\installer\Aperturea-$version-Setup-x64.exe"
     if (-not (Test-Path $setupExe)) {
         throw "Expected installer not found: $setupExe"
     }
