@@ -15,6 +15,7 @@ use lumaview_platform_win::single_instance::{
     SingleInstanceServer, try_forward_to_running_instance,
 };
 use lumaview_ui::app::{LaunchOptions, LumaViewApp};
+use lumaview_ui::update_center;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -124,7 +125,26 @@ fn main() {
         // GPUI 0.3: open_window returns a Task<Result<WindowHandle<V>>>; dropping it cancels window creation!
         let open_task = cx.open_window(options, move |window, cx| {
             log::info!("Opening LumaView GPUI window...");
-            cx.new(|cx| LumaViewApp::new(launch_clone, cfg, ipc_server, window, cx))
+            let app = cx.new(|cx| LumaViewApp::new(launch_clone.clone(), cfg, ipc_server, window, cx));
+            if update_center::should_check_on_start(launch_clone.smoke_exit_ms) {
+                let app_for_update = app.clone();
+                let job = cx.background_spawn(async move { update_center::check_latest_release() });
+                cx.spawn(async move |cx| {
+                    if let Ok(release) = job.await
+                        && update_center::is_available(env!("CARGO_PKG_VERSION"), &release.tag)
+                    {
+                        app_for_update.update(cx, |app, cx| {
+                            app.show_toast(
+                                format!("发现 Aperturea {} 更新，可打开 GitHub Release 下载", release.tag),
+                                Some(app.palette().accent),
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
+            }
+            app
         });
         cx.spawn(async move |cx| {
             if let Err(err) = open_task.await {

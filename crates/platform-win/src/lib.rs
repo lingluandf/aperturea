@@ -11,6 +11,7 @@ pub mod display;
 pub mod drag;
 pub mod editors;
 pub mod http;
+pub mod update;
 pub mod npu_ort;
 pub mod single_instance;
 

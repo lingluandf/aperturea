@@ -9,4 +9,5 @@ pub mod interaction;
 pub mod logging;
 pub mod motion;
 pub mod theme;
+pub mod update_center;
 pub mod views;

@@ -17,6 +17,8 @@ GitHub Releases 可以作为公开版本的事实来源，但 Windows 原生程�
 ## 中国区网络策略
 
 - 首选 GitHub Release API 和 GitHub Release asset。
+- Release asset 下载顺序为官方地址、`gh-proxy.com`、`ghfast.top`、`ghproxy.net`。这些是可替换的公共候选节点，不是可信发布源。
+- 不对 `api.github.com` 套用公共镜像前缀。公共镜像对 API 经常返回 403、限流或超时，版本检查必须保留独立的直连/用户代理路径。
 - API 或 asset 连接失败时只做提示，不在后台偷偷切换到未知镜像。
 - 后续可以增加用户可配置的镜像地址或官方 CDN，但镜像必须返回同一份版本清单、SHA256 和签名。
 - 不把 GitHub token 放进客户端，不上传用户图片、路径或诊断信息。

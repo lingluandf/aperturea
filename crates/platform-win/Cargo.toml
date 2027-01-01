@@ -9,6 +9,9 @@ authors.workspace = true
 log.workspace = true
 thiserror.workspace = true
 trash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
