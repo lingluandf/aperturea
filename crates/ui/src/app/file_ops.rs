@@ -7,10 +7,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{AppContext, Context};
+use lumaview_adjust::{RenderQuality, apply_adjustments_with_context};
+use lumaview_codec::DecodeMode;
+use lumaview_codec::raster::decode_display_frame;
 use lumaview_codec::raw_preview::export_embedded_jpg_to_temp;
-use lumaview_codec::transform::save_visible_image;
-use lumaview_core::config::{AppConfig, StandaloneRawDragPolicy, temp_drag_export_dir};
-use lumaview_core::formats::{all_supported_extensions, common_image_extensions};
+use lumaview_codec::transform::{
+    apply_transform_bgra, resolve_unique_export_path, save_visible_image_safe,
+};
+use lumaview_core::config::{
+    AdjustmentExportFormat, AdjustmentSaveMode, AppConfig, StandaloneRawDragPolicy,
+    temp_drag_export_dir,
+};
+use lumaview_core::formats::{FormatKind, all_supported_extensions, classify_path, common_image_extensions};
 use lumaview_core::scanner::{ActiveLayer, PhotoEntry};
 use lumaview_core::state::{
     ComparePane, CompareRemovalOutcome, ResolvedDragTarget, resolve_delete_targets,
@@ -399,26 +407,164 @@ impl LumaViewApp {
     }
 
     pub fn save_visible_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.current_video_path().is_some() {
+            return;
+        }
         let Some(photo) = &self.current_photo else {
             return;
         };
-        let frame = Arc::clone(&photo.display_frame);
-        let default_name = photo
-            .path
+        let source_path = photo.path.clone();
+        let transform = photo.transform;
+        let params = self.adjustment.params().clamped();
+        let params_fp = params.fingerprint();
+        let fallback_display = Arc::clone(&photo.display_frame);
+        let viewer_gen = self.state.generation;
+        let is_raw = classify_path(&source_path)
+            .is_some_and(|info| info.kind == FormatKind::CameraRaw);
+        let prefer_true_raw = is_raw || self.state.active_layer == ActiveLayer::RawTrueSensor;
+
+        // Reuse already-rendered full-resolution frame when its fingerprint matches;
+        // otherwise pass already-decoded full-res source or decode full-res off UI thread.
+        let cached_adjusted_full = self
+            .full_res_frame
+            .as_ref()
+            .filter(|_| {
+                self.full_res_adjusted_fp == Some(params_fp)
+                    && self
+                        .full_res_requested_for
+                        .as_ref()
+                        .is_some_and(|(g, p)| *g == viewer_gen && p == &source_path)
+            })
+            .cloned();
+        let cached_source_full = self
+            .full_res_source_frame
+            .as_ref()
+            .filter(|(g, p, _)| *g == viewer_gen && p == &source_path)
+            .map(|(_, _, f)| Arc::clone(f));
+
+        let jpeg_quality = self.config.adjustment_jpeg_quality;
+        let default_ext = match self.config.adjustment_export_format {
+            AdjustmentExportFormat::Jpeg => "jpg",
+            AdjustmentExportFormat::Tiff => "tiff",
+            AdjustmentExportFormat::Png => "png",
+        };
+        let stem = source_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .map(|s| format!("{s}-visible.png"))
-            .unwrap_or_else(|| "visible.png".into());
+            .unwrap_or("image")
+            .to_owned();
+        let default_name = format!("{stem}-adjusted.{default_ext}");
+        let save_mode = self.config.adjustment_save_mode;
+        let source_dir = source_path.parent().map(PathBuf::from);
+        let subfolder = self.config.sanitized_adjustment_subfolder();
+        let semantic_masks = self.adjustment.semantic_masks();
+        let models_dir = lumaview_core::config::ai_models_dir();
+        let cache_dir = lumaview_core::config::npu_cache_dir();
+        let hw_pref = self.ai_hw_pref();
+        let will_run_full_denoise = params.has_ai_denoise() && self.model_pack_status.has_drunet;
+        if will_run_full_denoise {
+            self.show_toast(
+                "正在 NPU 全分辨率分块降噪并保存副本…",
+                Some(self.palette().accent),
+                cx,
+            );
+        }
 
         let job = cx.background_spawn(async move {
-            let dest = rfd::FileDialog::new()
-                .set_title("另存当前视图")
-                .set_file_name(&default_name)
-                .add_filter("PNG", &["png"])
-                .add_filter("JPEG", &["jpg", "jpeg"])
-                .add_filter("WebP", &["webp"])
-                .save_file()?;
-            let res = save_visible_image(&frame, &dest).map_err(|e| e.to_string());
+            let configured_dir = match save_mode {
+                AdjustmentSaveMode::Desktop => dirs::desktop_dir(),
+                AdjustmentSaveMode::Subfolder => source_dir.map(|dir| dir.join(&subfolder)),
+                AdjustmentSaveMode::AskEveryTime => None,
+            };
+            let dest = if let Some(dir) = configured_dir {
+                if let Err(err) = std::fs::create_dir_all(&dir) {
+                    return Some((dir, Err(format!("无法创建导出目录: {err}"))));
+                }
+                resolve_unique_export_path(&dir, &stem, default_ext)
+            } else {
+                rfd::FileDialog::new()
+                    .set_title("保存调色副本（不会覆盖原图）")
+                    .set_file_name(&default_name)
+                    .add_filter("JPEG", &["jpg", "jpeg"])
+                    .add_filter("PNG", &["png"])
+                    .add_filter("TIFF", &["tif", "tiff"])
+                    .add_filter("WebP", &["webp"])
+                    .save_file()?
+            };
+
+            // Produce the exact full-resolution adjusted & oriented frame off the UI thread.
+            let export_frame = if let Some(full_adj) = cached_adjusted_full {
+                if transform.is_identity() {
+                    full_adj
+                } else {
+                    Arc::new(apply_transform_bgra(&full_adj, transform))
+                }
+            } else {
+                let raw_full = if let Some(src_full) = cached_source_full {
+                    Ok(src_full)
+                } else {
+                    let mode = if prefer_true_raw {
+                        DecodeMode::TrueRaw
+                    } else {
+                        DecodeMode::FastPreview
+                    };
+                    decode_display_frame(&source_path, 0, None, mode)
+                        .or_else(|err| {
+                            if prefer_true_raw {
+                                decode_display_frame(&source_path, 0, None, DecodeMode::FastPreview)
+                            } else {
+                                Err(err)
+                            }
+                        })
+                        .map(Arc::new)
+                };
+                match raw_full {
+                    Ok(full_src) => {
+                        let oriented = if transform.is_identity() {
+                            full_src
+                        } else {
+                            Arc::new(apply_transform_bgra(&full_src, transform))
+                        };
+                        let base_full = if will_run_full_denoise {
+                            match crate::film_bridge::run_drunet_denoise_frame(
+                                &oriented,
+                                params.ai_denoise,
+                                &models_dir,
+                                &cache_dir,
+                                hw_pref,
+                                None,
+                                |_, _| {},
+                            ) {
+                                Ok((denoised, _, _)) => Arc::new(denoised),
+                                Err(e) => {
+                                    log::warn!("全分辨率 DRUNet 降噪回退原图: {e}");
+                                    oriented
+                                }
+                            }
+                        } else {
+                            oriented
+                        };
+                        if params.is_identity() {
+                            base_full
+                        } else {
+                            match apply_adjustments_with_context(
+                                &base_full,
+                                &params,
+                                RenderQuality::Full,
+                                semantic_masks.as_deref(),
+                                None,
+                            ) {
+                                Ok(adj) => Arc::new(adj),
+                                Err(e) => return Some((dest, Err(e.to_string()))),
+                            }
+                        }
+                    }
+                    Err(_) => fallback_display,
+                }
+            };
+
+            let res = save_visible_image_safe(&export_frame, &source_path, &dest, jpeg_quality)
+                .map_err(|e| e.to_string());
             Some((dest, res))
         });
         cx.spawn(async move |this, cx| {
@@ -426,14 +572,24 @@ impl LumaViewApp {
                 return;
             };
             let _ = this.update(cx, |app, cx| match res {
-                Ok(()) => app.show_toast(
-                    format!(
-                        "已保存：{}",
-                        dest.file_name().and_then(|s| s.to_str()).unwrap_or("")
-                    ),
-                    Some(app.palette().accent),
-                    cx,
-                ),
+                Ok(()) => {
+                    // Only refresh album silently if exported directly into the current viewed dir,
+                    // preserving the active original photo without flashing or index jumping.
+                    if let (Some(cur_dir), Some(dest_parent)) =
+                        (app.current_dir.as_deref(), dest.parent())
+                        && cur_dir == dest_parent
+                    {
+                        app.rescan_preserving_current(cx);
+                    }
+                    app.show_toast(
+                        format!(
+                            "已保存副本：{}",
+                            dest.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                        ),
+                        Some(app.palette().accent),
+                        cx,
+                    );
+                }
                 Err(e) => app.show_toast(format!("保存失败: {e}"), None, cx),
             });
         })

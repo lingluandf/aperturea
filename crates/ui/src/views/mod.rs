@@ -1,5 +1,6 @@
 //! View rendering submodules for LumaViewApp.
 
+pub mod adjust;
 pub mod canvas;
 pub mod filmstrip;
 pub mod inspector;

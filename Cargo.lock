@@ -3363,12 +3363,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumaview-adjust"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "image",
+ "lumaview-codec",
+ "parking_lot",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "lumaview-cache"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "image",
  "log",
+ "lumaview-adjust",
  "lumaview-codec",
  "lumaview-core",
  "parking_lot",
@@ -3450,6 +3465,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "log",
+ "lumaview-adjust",
  "lumaview-cache",
  "lumaview-codec",
  "lumaview-core",

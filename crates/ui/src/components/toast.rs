@@ -55,6 +55,8 @@ impl ToastState {
         let p = self.presence.progress();
         let offset_y = (1.0 - p) * 10.0;
         let mut pill = div()
+            .max_w(px(460.0))
+            .overflow_hidden()
             .px(px(14.0))
             .py(px(7.0))
             .mt(px(offset_y))
@@ -70,9 +72,15 @@ impl ToastState {
             .text_color(with_alpha(palette.text_primary, p));
 
         if let Some(dot) = self.accent_dot {
-            pill = pill.child(div().size(px(7.0)).rounded_full().bg(with_alpha(dot, p)));
+            pill = pill.child(
+                div()
+                    .flex_shrink_0()
+                    .size(px(7.0))
+                    .rounded_full()
+                    .bg(with_alpha(dot, p)),
+            );
         }
-        pill = pill.child(self.message.clone());
+        pill = pill.child(div().min_w_0().truncate().child(self.message.clone()));
         Some(pill)
     }
 }

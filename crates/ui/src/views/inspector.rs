@@ -252,10 +252,16 @@ impl LumaViewApp {
             );
         }
 
-        // True Layered RGB + Luminance Histogram (neutral gray stays neutral silver, chromatic hues blend cleanly!)
-        if let Some(data) = analysis {
-            let hist = &data.histogram;
-            let sharpness = data.sharpness;
+        // True Layered RGB + Luminance Histogram (synced live with adjusted display pixels!)
+        let effective_hist = if !viewing_left {
+            self.live_histogram
+                .as_deref()
+                .or_else(|| analysis.map(|a| &a.histogram))
+        } else {
+            analysis.map(|a| &a.histogram)
+        };
+        if let Some(hist) = effective_hist {
+            let sharpness = analysis.map(|a| a.sharpness);
             let max_val = hist.max_bin.max(1) as f32;
             let mut bars = div()
                 .h(px(86.0))
@@ -340,24 +346,26 @@ impl LumaViewApp {
                 bars = bars.child(col);
             }
 
-            scroll_body = scroll_body.child(bars).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(11.5))
-                    .text_color(palette.text_secondary)
-                    .child("拉普拉斯锐度评分")
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(palette.accent_soft)
-                            .text_color(palette.accent)
-                            .child(format!("{sharpness:.1}")),
-                    ),
-            );
+            scroll_body = scroll_body.child(bars).when_some(sharpness, |el, sharp| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_secondary)
+                        .child("拉普拉斯锐度评分")
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(palette.accent_soft)
+                                .text_color(palette.accent)
+                                .child(format!("{sharp:.1}")),
+                        ),
+                )
+            });
         }
 
         // Vendor Color Recipe pill

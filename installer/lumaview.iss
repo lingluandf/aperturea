@@ -1,12 +1,12 @@
-﻿; LumaView Windows 中文安装脚本（Inno Setup 6+）
+; LumaView Windows 中文安装脚本（Inno Setup 6+）
 ; 支持单用户免管理员权限（HKCU）与全用户（HKLM）安装，
 ; 直接注册相机 RAW、常规图片与主流视频容器的右键「打开方式」与文件关联，并支持干净卸载。
 
-#define MyAppName "LumaView 图片查看器"
+#define MyAppName "Aperturea 图片查看器"
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
-#define MyAppPublisher "LumaView 开发团队"
+#define MyAppPublisher "Aperturea 开发团队"
 #define MyAppExeName "lumaview.exe"
 #define MyAppId "LumaView"
 
@@ -16,8 +16,8 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppComments=极速原生 Windows 相机 RAW、图片与流式视频查看器
-AppCopyright=版权所有 (C) LumaView 开发团队
-VersionInfoDescription=LumaView 图片查看器安装程序
+AppCopyright=版权所有 (C) Aperturea 开发团队
+VersionInfoDescription=Aperturea 图片查看器安装程序
 VersionInfoProductName={#MyAppName}
 VersionInfoCompany={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
@@ -25,8 +25,8 @@ DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\target\installer
-OutputBaseFilename=LumaView-{#MyAppVersion}-Setup-x64
-SetupIconFile=..\assets\icons\lumaview.ico
+OutputBaseFilename=Aperturea-{#MyAppVersion}-Setup-x64
+SetupIconFile=..\assets\icons\aperturea.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -47,7 +47,7 @@ Name: "registerassoc"; Description: "直接注册右键「打开方式」与相�
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\icons\lumaview.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "..\assets\icons\aperturea.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -63,7 +63,7 @@ Root: HKA; Subkey: "Software\{#MyAppId}\Capabilities"; ValueType: string; ValueN
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#MyAppId}"; ValueData: "Software\{#MyAppId}\Capabilities"; Flags: uninsdeletevalue; Tasks: registerassoc
 
 ; 共享 ProgID（支持右键打开方式与未锁定扩展名直接默认打开）
-Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image"; ValueType: string; ValueName: ""; ValueData: "LumaView 媒体文件"; Flags: uninsdeletekey; Tasks: registerassoc
+Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image"; ValueType: string; ValueName: ""; ValueData: "Aperturea 媒体文件"; Flags: uninsdeletekey; Tasks: registerassoc
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: registerassoc
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Tasks: registerassoc
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: registerassoc
@@ -145,4 +145,4 @@ Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open\command"; Value
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Tasks: registerassoc
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--first-run-prompt"; Description: "启动 {#MyAppName} 并设置文件关联"; Flags: nowait postinstall skipifsilent runasoriginaluser; Tasks: not registerassoc
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--first-run-prompt"; Description: "启动 {#MyAppName} 并设置文件关联"; Flags: nowait postinstall skipifsilent runasoriginaluser; Tasks: not registerassoc\r\n

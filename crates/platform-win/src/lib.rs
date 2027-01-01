@@ -10,6 +10,8 @@ pub mod cursor;
 pub mod display;
 pub mod drag;
 pub mod editors;
+pub mod http;
+pub mod npu_ort;
 pub mod single_instance;
 
 use thiserror::Error;

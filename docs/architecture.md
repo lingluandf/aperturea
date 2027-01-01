@@ -6,12 +6,13 @@
 
 | 模块 | 工作区依赖 | 职责 |
 |---|---|---|
-| core | 无 | 相册扫描、配对、图层、导航状态、文件操作策略 |
+| core | 无 | 相册扫描、配对、图层、导航状态、文件操作策略、调色导出偏好与智能调色/云端视觉大模型配置 |
 | media | 无 | 视频容器/编码登记、缓存 ffprobe、原始 BGRA 帧提取、持久化流式音视频播放（含 WinMM 音频与静音控制） |
-| codec | core、media | RAW 容器、像素解码、视频首帧 BGRA 桥接、方向、缩放、图像分析。Windows HEIF 的 WIC 适配仍在这里 |
-| cache | core、codec | 请求调度、缓存、预取和结果事件（视频帧与图片 L2 显示缓存隔离，仅共用 256px 缩略图） |
-| platform-win | 无 | Windows 文件操作、注册表、单实例、拖放 |
-| ui | 上述五个模块 | 组合服务、路由输入、维护窗口、视频控制条和纹理生命周期 |
+| codec | core、media | RAW 容器、像素解码、视频首帧 BGRA 桥接、方向、缩放、原子防覆盖导出与图像分析（含 WIC HEIF） |
+| adjust | codec | 纯 Rust 专业调色与双轨智能引擎：线性光/Bradford 白平衡与灰点吸管、AgX/Sigmoid 滚降、Fritsch-Carlson 单调曲线、8 通道 HSL、OkLab 分离色调、33³ 四面体 LUT、带空间缓存的双尺度 Guided Filter 明暗/清晰度/边缘锐化/光学暗角、线性 `satBlend` 去朦胧、本地超轻量 5 基自适应 AI 3D LUT、以及 OpenAI 兼容视觉大模型协议与防裁剪护栏 |
+| cache | core、codec、adjust | 请求调度、缓存、预取、调色帧键隔离与 `redb` 非过期调色参数持久化 |
+| platform-win | 无 | Windows 文件操作、注册表、单实例、拖放、自定义光标与零依赖原生 WinHTTP JSON 客户端 |
+| ui | 上述六个模块 | 组合服务、路由输入、维护窗口、视频控制条、专业调色抽屉（1280px 拖动代理 + 单请求合并 + 50 步撤销重做 + 实时同步直方图/矢量曲线 + 防抖后台全分辨率渲染 + 首次启动引擎选择与设置页 AI 配置）与纹理生命周期 |
 
 每次增加本地依赖，先运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-layers.ps1`。它检查直接依赖，不能发现同一个模块内的职责混用。
 

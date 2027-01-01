@@ -86,7 +86,7 @@ impl LumaViewApp {
             .justify_center()
             // Reference-grade cursor-anchored wheel & Precision Touchpad zoom (images only)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
-                if this.current_video_path().is_some() {
+                if this.current_video_path().is_some() || this.has_blocking_overlay() {
                     return;
                 }
                 let (notches, immediate) = match ev.delta {
@@ -115,6 +115,10 @@ impl LumaViewApp {
                     }
                     let x = f32::from(ev.position.x);
                     let y = f32::from(ev.position.y);
+                    if this.adjustment.wb_eyedropper_active && this.current_video_path().is_none() {
+                        this.sample_wb_eyedropper_at(x, y, cx);
+                        return;
+                    }
                     let now = std::time::Instant::now();
                     let is_double_click = this.double_click_tracker.on_mouse_down(now, (x, y));
 
@@ -368,6 +372,33 @@ impl LumaViewApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.step_image(1, cx)))
                     .child(svg_icon(icons::ICON_CHEVRON_RIGHT, 20.0, palette.text_primary)),
+            );
+        }
+
+        // Eyedropper active guide pill
+        if self.adjustment.wb_eyedropper_active && self.current_video_path().is_none() {
+            root = root.child(
+                div()
+                    .id("wb-eyedropper-banner")
+                    .absolute()
+                    .top(px(12.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(with_alpha(palette.surface_elevated, 0.94))
+                    .border_1()
+                    .border_color(palette.accent)
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(svg_icon(icons::ICON_EYEDROPPER, 14.0, palette.accent))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(palette.text_primary)
+                            .child("灰点白平衡吸管：点击画面中性灰或白色区域校准（Esc 退出）"),
+                    ),
             );
         }
 

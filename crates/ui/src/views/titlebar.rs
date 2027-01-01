@@ -51,6 +51,48 @@ impl LumaViewApp {
                         this.open_file_picker(cx);
                     })),
             )
+            // Adjust drawer toggle (unified monochrome icon_button matching sibling toolbar icons,
+            // with subtle 4px corner dot when photo carries active adjustments while drawer is closed)
+            .child({
+                let has_edits = can_transform && !self.adjustment.params().is_identity();
+                let drawer_open = self.adjust_presence.is_open();
+                icon_button_disabled(
+                    "btn-adjustments",
+                    icons::ICON_ADJUST,
+                    drawer_open,
+                    !can_transform,
+                    palette,
+                )
+                .relative()
+                .when(has_edits && !drawer_open, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(4.0))
+                            .right(px(4.0))
+                            .size(px(4.5))
+                            .rounded_full()
+                            .bg(palette.accent),
+                    )
+                })
+                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                    this.set_hover_tooltip(
+                        *hovered,
+                        if is_video {
+                            "视频暂不支持图片调色"
+                        } else {
+                            "专业调色与智能 AI 优化"
+                        },
+                        (!is_video).then_some("A"),
+                        cx,
+                    );
+                }))
+                .when(can_transform, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_adjust_drawer(cx);
+                    }))
+                })
+            })
             .child(toolbar_divider(palette))
             // Image Transform Group (disabled cleanly on video or empty canvas)
             .child(

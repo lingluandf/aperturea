@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 lumaview-core.workspace = true
 lumaview-codec.workspace = true
+lumaview-adjust.workspace = true
 blake3.workspace = true
 image.workspace = true
 log.workspace = true

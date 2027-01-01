@@ -11,8 +11,9 @@ $allowed = @{
     'lumaview-media' = @()
     'lumaview-platform-win' = @()
     'lumaview-codec' = @('lumaview-core','lumaview-media')
-    'lumaview-cache' = @('lumaview-core','lumaview-codec')
-    'lumaview-ui' = @('lumaview-core','lumaview-codec','lumaview-cache','lumaview-platform-win','lumaview-media')
+    'lumaview-adjust' = @('lumaview-core','lumaview-codec')
+    'lumaview-cache' = @('lumaview-core','lumaview-codec','lumaview-adjust')
+    'lumaview-ui' = @('lumaview-core','lumaview-codec','lumaview-adjust','lumaview-cache','lumaview-platform-win','lumaview-media')
 }
 foreach ($package in $packages) {
     $name = $package.name
@@ -25,7 +26,7 @@ foreach ($package in $packages) {
         if ($name -ne 'lumaview-ui' -and $target -match '^gpui($|[_-])|^(arboard|rfd)$') {
             throw "UI dependency outside lumaview-ui: $name -> $target"
         }
-        if ($name -in @('lumaview-core','lumaview-cache') -and $target -match '^windows($|-)') {
+        if ($name -in @('lumaview-core','lumaview-cache','lumaview-adjust') -and $target -match '^windows($|-)') {
             throw "Windows dependency in $name -> $target"
         }
     }

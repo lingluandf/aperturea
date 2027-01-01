@@ -7,6 +7,7 @@ use lumaview_cache::memory::MemoryCache;
 use lumaview_cache::scheduler::compute_directional_prefetch_indices;
 use lumaview_cache::vram::VramWindow;
 use lumaview_cache::{CacheEngine, CacheKey, ResolutionTier};
+use lumaview_adjust::AdjustmentParams;
 use lumaview_codec::analyze::HistogramData;
 use lumaview_codec::metadata::PhotoMetadata;
 use lumaview_codec::{ColorSpaceInfo, DecodeSource, DecodedFrame};
@@ -53,6 +54,27 @@ fn test_memory_cache_drops_a_single_frame_larger_than_the_budget() {
 
     assert!(!cache.contains(&key));
     assert_eq!(cache.stats().used_bytes, 0);
+}
+
+#[test]
+fn adjusted_fingerprint_isolated_from_source_frame_key() {
+    let source = CacheKey::new(
+        "same.jpg".into(),
+        1,
+        10,
+        ResolutionTier::DisplayProxy(100),
+        false,
+    );
+    let adjusted = source
+        .clone()
+        .with_adjustment(AdjustmentParams {
+            exposure: 1.0,
+            ..AdjustmentParams::default()
+        }
+        .fingerprint());
+    assert_ne!(source, adjusted);
+    assert!(!source.is_adjusted());
+    assert!(adjusted.is_adjusted());
 }
 
 #[test]

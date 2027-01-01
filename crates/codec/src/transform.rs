@@ -183,8 +183,77 @@ pub fn crop_roi_bgra(
     }
 }
 
+/// Resolves a non-colliding export file path inside `dir`, appending `_1`, `_2`, ...
+/// when the base filename already exists so earlier exports are never silently overwritten.
+pub fn resolve_unique_export_path(dir: &Path, stem: &str, ext: &str) -> std::path::PathBuf {
+    let ext = ext.trim_start_matches('.');
+    let base = dir.join(format!("{stem}-adjusted.{ext}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 1u32..10_000 {
+        let candidate = dir.join(format!("{stem}-adjusted_{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    dir.join(format!("{stem}-adjusted_{nanos}.{ext}"))
+}
+
+fn same_path_guard(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        let canon = fs::canonicalize(p).unwrap_or_else(|_| {
+            if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+                fs::canonicalize(parent)
+                    .map(|cp| cp.join(name))
+                    .unwrap_or_else(|_| p.to_path_buf())
+            } else {
+                p.to_path_buf()
+            }
+        });
+        let s = canon.to_string_lossy().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_string()
+        }
+    };
+    norm(a) == norm(b)
+}
+
+/// Atomically exports a visible frame while strictly refusing to overwrite `source_path`.
+pub fn save_visible_image_safe(
+    frame: &DecodedFrame,
+    source_path: &Path,
+    dest: &Path,
+    jpeg_quality: u8,
+) -> Result<(), CodecError> {
+    if same_path_guard(source_path, dest) {
+        return Err(CodecError::DecodeFailed(
+            "出于原片安全保护，禁止直接覆盖原图文件，请选择其他文件名或目录".into(),
+        ));
+    }
+    save_visible_image_with_quality(frame, dest, jpeg_quality)
+}
+
 /// Atomically save the transformed visible frame to PNG/JPG/WebP/BMP/TIFF without touching the original file.
 pub fn save_visible_image(frame: &DecodedFrame, dest: &Path) -> Result<(), CodecError> {
+    save_visible_image_with_quality(frame, dest, 95)
+}
+
+/// Atomically exports a visible frame. The temporary file is created beside the
+/// destination and flushed before rename, so a failed export cannot leave a
+/// partially written destination. Temporary files are cleaned up on failure.
+pub fn save_visible_image_with_quality(
+    frame: &DecodedFrame,
+    dest: &Path,
+    jpeg_quality: u8,
+) -> Result<(), CodecError> {
     let mut rgba = frame.bgra_pixels.as_ref().clone();
     for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
@@ -206,24 +275,46 @@ pub fn save_visible_image(frame: &DecodedFrame, dest: &Path) -> Result<(), Codec
         _ => image::ImageFormat::Png,
     };
 
-    let tmp = dest.with_extension(format!("{ext}.lumaview_tmp"));
-    let mut file = fs::File::create(&tmp)?;
-    if fmt == image::ImageFormat::Jpeg {
-        let rgb = dyn_img.to_rgb8();
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 95);
-        enc.encode(
-            rgb.as_raw(),
-            rgb.width(),
-            rgb.height(),
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
-    } else {
-        dyn_img
-            .write_to(&mut file, fmt)
+    let tmp = dest.with_extension(format!(
+        "{ext}.lumaview_tmp_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+
+    let write_res: Result<(), CodecError> = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        if fmt == image::ImageFormat::Jpeg {
+            let rgb = dyn_img.to_rgb8();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut file,
+                jpeg_quality.clamp(60, 100),
+            );
+            enc.encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
             .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+        } else {
+            dyn_img
+                .write_to(&mut file, fmt)
+                .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    drop(file);
-    fs::rename(&tmp, dest)?;
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CodecError::Io(err));
+    }
     Ok(())
 }

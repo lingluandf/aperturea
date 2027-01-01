@@ -57,7 +57,11 @@ fn icon_button_state(
     let fg = if disabled {
         palette.text_muted
     } else if active {
-        palette.accent
+        if palette.is_dark {
+            gpui::rgb(0x8AB8FF)
+        } else {
+            palette.accent
+        }
     } else {
         palette.text_primary
     };
@@ -147,7 +151,11 @@ pub fn pill_button_disabled(
     let fg = if disabled {
         palette.text_muted
     } else if active {
-        palette.accent
+        if palette.is_dark {
+            gpui::rgb(0x8AB8FF)
+        } else {
+            palette.accent
+        }
     } else {
         palette.text_primary
     };
@@ -159,6 +167,7 @@ pub fn pill_button_disabled(
         .h(px(30.0))
         .px(px(10.0))
         .rounded(px(6.0))
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(6.0))
@@ -180,7 +189,13 @@ pub fn pill_button_disabled(
     if let Some(ic) = leading_icon {
         el = el.child(svg_icon(ic, 15.0, fg));
     }
-    el = el.child(label.into());
+    el = el.child(
+        div()
+            .min_w_0()
+            .truncate()
+            .whitespace_nowrap()
+            .child(label.into()),
+    );
     if let Some(ic) = trailing_icon {
         el = el.child(svg_icon(ic, 12.0, palette.text_secondary));
     }

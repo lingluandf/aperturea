@@ -1,6 +1,6 @@
-# LumaView
+# Aperturea
 
-Windows 原生相机 RAW 与专业图片查看器，基于 Rust（Edition 2024）与 GPUI 0.3 构建。支持 39 种常见/现代图像与相机专有 RAW 格式（含 RAW+JPG 配对）、大目录单文件首图抢先解码、后台异步目录扫描与多级缓存预取、单实例窗口激活以及 Windows「打开方式」与默认应用集成。
+Windows 原生相机 RAW 与专业图片查看器 Aperturea，基于 Rust（Edition 2024）与 GPUI 0.3 构建。支持 39 种常见/现代图像与相机专有 RAW 格式（含 RAW+JPG 配对）、大目录单文件首图抢先解码、后台异步目录扫描与多级缓存预取、单实例窗口激活以及 Windows「打开方式」与默认应用集成。
 
 核心分层约束与数据流设计见 [docs/architecture.md](docs/architecture.md)。
 
@@ -52,4 +52,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-layers.ps1
 iscc installer\lumaview.iss
 ```
 
-生成的安装程序位于 `target\installer\LumaView-0.1.0-Setup-x64.exe`，支持按当前用户（无需管理员权限）或所有用户安装，自动注册 39 种支持格式的右键「打开方式」与默认应用能力，并支持覆盖安装自动关闭进程与干净卸载。
+生成的安装程序位于 `target\installer\Aperturea-0.1.0-Setup-x64.exe`，支持按当前用户（无需管理员权限）或所有用户安装，自动注册 39 种支持格式的右键「打开方式」与默认应用能力，并支持覆盖安装自动关闭进程与干净卸载。\r\n

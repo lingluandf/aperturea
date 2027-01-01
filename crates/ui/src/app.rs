@@ -10,6 +10,7 @@ pub(crate) mod zoom;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -20,13 +21,28 @@ use gpui::{
     Window, div, px,
 };
 use image::{Frame, RgbaImage};
+use lumaview_adjust::ai_prompt::AI_STYLE_PRESETS;
+use lumaview_adjust::ai_protocol::{
+    build_openai_ping_request, build_openai_vision_request, parse_and_verify_ai_response,
+};
+use lumaview_adjust::{
+    AdjustmentFingerprint, AutoContext, CancelToken, CustomLutEntry, MasterFilmPreset,
+    SemanticFilmMasks, build_ai_adapted_film_params, build_ai_master_presets_with_nima,
+    build_ai_natural_retouch_params_with_nima, build_ai_natural_retouch_preserving_film_with_nima,
+    downsample_frame_for_drag, find_builtin_film, pick_white_balance_from_srgb,
+    recommend_film_stocks, refine_params_with_nima, scan_custom_luts_in_dir,
+    slider_to_approx_kelvin,
+};
 use lumaview_cache::vram::VramWindow;
-use lumaview_cache::{CacheEngine, PhotoAnalysis};
-use lumaview_codec::analyze::{build_focus_peaking_overlay, paint_clipping};
+use lumaview_cache::{CacheEngine, CacheKey, PhotoAnalysis, ResolutionTier};
+use lumaview_codec::analyze::{
+    HistogramData, build_focus_peaking_overlay, compute_histogram, paint_clipping,
+};
 use lumaview_codec::{ColorSpaceInfo, DecodeSource, DecodedFrame};
 use lumaview_core::config::{
-    AppConfig, ThemeMode, disk_cache_db_path, safe_ram_budget_cap_mb_for_total, save_config,
-    total_system_ram_mb,
+    AiAcceleratorMode, AppConfig, SmartColorEngine, ThemeMode, ai_models_dir, disk_cache_db_path,
+    npu_cache_dir, safe_ram_budget_cap_mb_for_total, save_config, total_system_ram_mb,
+    user_luts_dir,
 };
 use lumaview_core::formats::{CameraBrandHint, FormatKind, all_supported_extensions, classify_path};
 use lumaview_core::scanner::{ActiveLayer, PhotoEntry};
@@ -36,6 +52,10 @@ use lumaview_platform_win::associations::{ExtensionAssocStatus, query_associatio
 use lumaview_platform_win::cursor::{HandCursorMode, apply_hand_cursor_override};
 use lumaview_platform_win::display::read_primary_monitor_icc;
 use lumaview_platform_win::editors::{ExternalEditor, discover_installed_editors};
+use lumaview_platform_win::npu_ort::{
+    AiHardwarePreference, ModelPackStatus, NpuRuntimeProbe, download_missing_models,
+    download_missing_pro_models, inspect_model_pack, probe_npu_runtime, warmup_npu_pro_models,
+};
 use lumaview_platform_win::single_instance::SingleInstanceServer;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
@@ -52,6 +72,33 @@ use crate::motion::{
     ZoomPanLink, compute_frame_dt,
 };
 use crate::theme::{ThemePalette, brand_accent, palette_for, with_alpha};
+
+fn compact_tool_list<T: AsRef<str>>(tools: &[T]) -> String {
+    if tools.is_empty() {
+        return "基础参数".to_owned();
+    }
+    let shown = tools
+        .iter()
+        .take(4)
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join("·");
+    if tools.len() > 4 {
+        format!("{shown}·+{}项", tools.len() - 4)
+    } else {
+        shown
+    }
+}
+
+fn compact_adjustment_toast(summary: &str) -> String {
+    let mut chars = summary.chars();
+    let short = chars.by_ref().take(48).collect::<String>();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct LaunchOptions {
@@ -88,6 +135,16 @@ pub enum AssocPreset {
     AllWithRaw,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveTextInput {
+    None,
+    AiBaseUrl,
+    AiApiKey,
+    AiModel,
+    AiStyleHint,
+    AdjustAiPrompt,
+}
+
 pub struct RenderedPhoto {
     pub generation: u64,
     pub path: PathBuf,
@@ -99,7 +156,53 @@ pub struct RenderedPhoto {
     pub has_alpha: bool,
 }
 
+pub(crate) struct PendingFullAdjustment {
+    pub viewer_generation: u64,
+    pub path: PathBuf,
+    pub request: crate::adjustment::AdjustmentRequest,
+    pub show_toast: bool,
+}
+
 pub struct LumaViewApp {
+    pub adjustment: crate::adjustment::AdjustmentController,
+    pub adjust_presence: PresenceAnim,
+    pub adjust_slider_dragging: Option<crate::adjustment::AdjustmentAction>,
+    pub adjust_slider_bounds:
+        Arc<parking_lot::Mutex<HashMap<crate::adjustment::AdjustmentAction, (f32, f32)>>>,
+    pub curve_canvas_bounds: Arc<parking_lot::Mutex<(f32, f32, f32, f32)>>,
+    pub curve_point_dragging: Option<usize>,
+    pub(crate) adjust_drag_proxy: Option<(u64, PathBuf, TransformState, Arc<DecodedFrame>)>,
+    pub(crate) adjust_preview_in_flight: bool,
+    pub(crate) adjust_preview_dirty: Option<bool>,
+    pub(crate) full_res_debounce_at: Option<Instant>,
+    pub live_histogram: Option<Arc<HistogramData>>,
+    pub(crate) live_hist_seq: u64,
+    pub active_text_input: ActiveTextInput,
+    pub ai_url_buf: RenameTextBuffer,
+    pub ai_key_buf: RenameTextBuffer,
+    pub ai_model_buf: RenameTextBuffer,
+    pub ai_style_buf: RenameTextBuffer,
+    pub adjust_prompt_buf: RenameTextBuffer,
+    pub ai_key_revealed: bool,
+    pub ai_conn_testing: bool,
+    pub ai_conn_status: Option<(bool, String)>,
+    pub(crate) film_semantic_masks: Option<(u64, PathBuf, Arc<SemanticFilmMasks>)>,
+    pub master_film_presets: Vec<MasterFilmPreset>,
+    pub master_film_thumbnails: Option<(u64, PathBuf, HashMap<String, Arc<RenderImage>>)>,
+    pub film_analysis_in_flight: bool,
+    pub film_thumbnails: Option<(u64, PathBuf, HashMap<String, Arc<RenderImage>>)>,
+    pub custom_luts: Vec<CustomLutEntry>,
+    pub npu_probe: NpuRuntimeProbe,
+    pub model_pack_status: ModelPackStatus,
+    pub model_download_in_flight: bool,
+    pub pro_model_download_in_flight: bool,
+    pub model_download_status: Option<String>,
+    pub(crate) denoised_preview_cache:
+        Option<(u64, PathBuf, TransformState, u8, Arc<DecodedFrame>)>,
+    pub(crate) denoise_in_flight: Option<(CancelToken, Arc<AtomicUsize>, usize)>,
+    pub denoise_status: Option<String>,
+    pub(crate) retinex_on_demand_in_flight: bool,
+    pub retinex_status: Option<String>,
     pub focus_handle: FocusHandle,
     pub config: AppConfig,
     pub state: ViewerState,
@@ -110,7 +213,10 @@ pub struct LumaViewApp {
     pub retired_images: TextureRetirementQueue<RenderImage>,
     pub thumb_images: BoundedThumbAtlas<RenderImage>,
     pub current_photo: Option<RenderedPhoto>,
+    pub(crate) pending_full_adjustment: Option<PendingFullAdjustment>,
     full_res_frame: Option<Arc<DecodedFrame>>,
+    pub(crate) full_res_source_frame: Option<(u64, PathBuf, Arc<DecodedFrame>)>,
+    pub(crate) full_res_adjusted_fp: Option<AdjustmentFingerprint>,
     full_res_requested_for: Option<(u64, PathBuf)>,
     zoom_tiles: zoom::ZoomTiles,
     pub compare_left_photo: Option<RenderedPhoto>,
@@ -189,6 +295,7 @@ pub struct LumaViewApp {
     pub filmstrip_hovered_index: Option<usize>,
     pub(crate) filmstrip_thumb_in_flight: HashSet<PathBuf>,
     pub(crate) video_auto_hid_filmstrip: bool,
+    pub(crate) adjust_auto_hid_filmstrip: bool,
     pub left_arrow_hover: PresenceAnim,
     pub right_arrow_hover: PresenceAnim,
 
@@ -247,6 +354,1865 @@ pub struct LumaViewApp {
 }
 
 impl LumaViewApp {
+    pub(crate) fn ai_hw_pref(&self) -> AiHardwarePreference {
+        match self.config.effective_ai_accelerator() {
+            AiAcceleratorMode::Auto => AiHardwarePreference::Auto,
+            AiAcceleratorMode::PreferNpu => AiHardwarePreference::PreferNpu,
+            AiAcceleratorMode::PreferGpu => AiHardwarePreference::PreferGpu,
+            AiAcceleratorMode::CpuOnly => AiHardwarePreference::CpuOnly,
+        }
+    }
+
+    pub fn toggle_adjust_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.current_video_path().is_some() {
+            self.show_toast("视频暂不支持图片调色", None, cx);
+            return;
+        }
+        if self.active_entry().is_none() {
+            return;
+        }
+        if self.adjust_presence.is_open() {
+            self.close_adjust_drawer(cx);
+        } else {
+            self.inspector_presence.close();
+            self.close_menus(cx);
+            // Focus Mode: auto-collapse bottom browse filmstrip to maximize canvas & edit height!
+            if self.filmstrip_presence.is_open() {
+                self.filmstrip_presence.close();
+                self.adjust_auto_hid_filmstrip = true;
+            }
+            self.adjust_presence.open();
+            self.adjustment.set_open(true);
+            self.refresh_film_gallery_for_current_photo(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_adjust_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.adjust_presence.is_open() {
+            self.adjust_presence.close();
+        }
+        self.adjustment.set_open(false);
+        self.adjust_slider_dragging = None;
+        self.curve_point_dragging = None;
+        if self.active_text_input == ActiveTextInput::AdjustAiPrompt {
+            self.active_text_input = ActiveTextInput::None;
+        }
+        // Restore browse filmstrip cleanly if we auto-hid it when entering color editing!
+        if self.adjust_auto_hid_filmstrip {
+            self.adjust_auto_hid_filmstrip = false;
+            if self.config.show_filmstrip && self.current_video_path().is_none() {
+                self.filmstrip_presence.open();
+                self.center_filmstrip_on_active(false);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Recomputes live RGB+Luma histogram asynchronously from the actual rendered frame
+    /// so both the Adjust drawer and Info drawer stay 100% locked in sync with live edits.
+    pub(crate) fn refresh_live_histogram(
+        &mut self,
+        frame: Arc<DecodedFrame>,
+        cx: &mut Context<Self>,
+    ) {
+        self.live_hist_seq = self.live_hist_seq.wrapping_add(1);
+        let seq = self.live_hist_seq;
+        let viewer_gen = self.state.generation;
+        let job = cx.background_spawn(async move { Arc::new(compute_histogram(&frame)) });
+        cx.spawn(async move |this, cx| {
+            let hist = job.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.live_hist_seq == seq && app.state.generation == viewer_gen {
+                    app.live_histogram = Some(hist);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Swaps the current canvas display frame immediately without flickering,
+    /// retiring the previous GPU texture safely into `self.retired_images`.
+    pub(crate) fn swap_current_display_frame(
+        &mut self,
+        path: &std::path::Path,
+        next_frame: Arc<DecodedFrame>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(photo) = self.current_photo.as_mut() else {
+            return;
+        };
+        if photo.path != path {
+            return;
+        }
+        photo.display_frame = Arc::clone(&next_frame);
+        let next_image = frame_to_render_image(&photo.display_frame);
+        let old_image = std::mem::replace(&mut photo.render_image, next_image);
+        self.retired_images.retire(old_image);
+        self.refresh_overlay(false, cx);
+        self.refresh_live_histogram(next_frame, cx);
+        cx.notify();
+    }
+
+    /// Toggles before/after original view inside the adjust drawer without losing slider values.
+    pub fn toggle_adjust_compare_original(&mut self, cx: &mut Context<Self>) {
+        if self.adjustment.params().is_identity() && !self.adjustment.is_comparing_original() {
+            return;
+        }
+        self.toast.dismiss();
+        let next = !self.adjustment.is_comparing_original();
+        self.adjustment.set_comparing_original(next);
+        if next {
+            if let Some(photo) = self.current_photo.as_ref() {
+                let path = photo.path.clone();
+                let orig = if photo.transform.is_identity() {
+                    Arc::clone(&photo.raw_frame)
+                } else {
+                    Arc::new(lumaview_codec::transform::apply_transform_bgra(
+                        &photo.raw_frame,
+                        photo.transform,
+                    ))
+                };
+                self.swap_current_display_frame(&path, orig, cx);
+            }
+        } else {
+            self.schedule_live_adjustment_preview(false, cx);
+        }
+    }
+
+    /// Single-in-flight coalesced live preview:
+    /// - During active slider/curve dragging (`interactive_drag = true`), renders on a cached
+    ///   <=1280px proxy (~1.5–6ms) so scrubbing stays silky-smooth at 60–120fps.
+    /// - On release / click / smart grading (`interactive_drag = false`), renders crisp 2560px
+    ///   immediately and NEVER gets cancelled by background full-res upgrades.
+    pub fn schedule_live_adjustment_preview(
+        &mut self,
+        interactive_drag: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() {
+            return;
+        }
+        if self.adjust_preview_in_flight {
+            // Coalesce rapid pointer moves: preserve non-drag crisp upgrade over drag proxy.
+            let merged = match self.adjust_preview_dirty {
+                Some(false) => false,
+                _ => interactive_drag,
+            };
+            self.adjust_preview_dirty = Some(merged);
+            return;
+        }
+
+        let viewer_generation = self.state.generation;
+        let path = photo.path.clone();
+        let transform = photo.transform;
+        let request = self.adjustment.begin_preview();
+        let adj_seq = request.generation;
+
+        let display_source = self.effective_display_source(photo, request.params());
+
+        if request.params().is_identity() {
+            self.adjust_preview_in_flight = false;
+            self.adjust_preview_dirty = None;
+            self.swap_current_display_frame(&path, display_source, cx);
+            return;
+        }
+
+        let render_source = if interactive_drag && !request.params().has_ai_denoise() {
+            let cached = self
+                .adjust_drag_proxy
+                .as_ref()
+                .filter(|(g, p, t, _)| *g == viewer_generation && p == &path && *t == transform)
+                .map(|(_, _, _, f)| Arc::clone(f));
+            if let Some(proxy) = cached {
+                proxy
+            } else {
+                let proxy = Arc::new(downsample_frame_for_drag(&display_source, 1280));
+                self.adjust_drag_proxy = Some((
+                    viewer_generation,
+                    path.clone(),
+                    transform,
+                    Arc::clone(&proxy),
+                ));
+                proxy
+            }
+        } else {
+            display_source
+        };
+
+        self.adjust_preview_in_flight = true;
+        self.adjust_preview_dirty = None;
+
+        let job = cx.background_spawn(async move {
+            let preview = Arc::new(request.render(&render_source).ok()?);
+            Some((viewer_generation, adj_seq, path, preview))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.adjust_preview_in_flight = false;
+                if let Some((viewer_gen, seq, path, preview)) = result
+                    && app.adjustment.accepts_preview(seq)
+                    && app.state.generation == viewer_gen
+                    && app.state.current_path() == Some(path.as_path())
+                    && !app.adjustment.is_comparing_original()
+                {
+                    app.swap_current_display_frame(&path, preview, cx);
+                }
+                if let Some(next_drag) = app.adjust_preview_dirty.take() {
+                    app.schedule_live_adjustment_preview(next_drag, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Immediately persists non-destructive parameters to `redb` and schedules a debounced
+    /// background full-resolution render (450ms after editing settles) without cancelling live preview.
+    pub fn schedule_debounced_full_res(&mut self) {
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() {
+            return;
+        }
+        let path = photo.path.clone();
+        let params = self.adjustment.params().clone();
+        if let Some(entry) = self.active_entry() {
+            let version = entry.version_for_layer(self.state.active_layer);
+            let _ = self.cache.put_adjustment_params(
+                &path,
+                version.size_bytes,
+                version.mtime_secs,
+                &params,
+            );
+        }
+        self.pending_full_adjustment = None;
+        self.adjustment.cancel_full();
+        self.full_res_debounce_at = Some(Instant::now() + Duration::from_millis(450));
+    }
+
+    /// Persists current adjustment parameters to `redb` and starts a background
+    /// full-resolution render (`RenderQuality::Full`). NEVER cancels an in-flight live preview!
+    pub fn apply_adjustment_preview(&mut self, cx: &mut Context<Self>) {
+        self.apply_adjustment_full_background(true, cx);
+    }
+
+    pub fn apply_adjustment_full_background(
+        &mut self,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() {
+            return;
+        }
+        self.full_res_debounce_at = None;
+        let viewer_generation = self.state.generation;
+        let path = photo.path.clone();
+        self.adjustment.set_comparing_original(false);
+        let request = self.adjustment.begin_full();
+        let is_identity = request.params().is_identity();
+
+        if let Some(entry) = self.active_entry() {
+            let version = entry.version_for_layer(self.state.active_layer);
+            let _ = self.cache.put_adjustment_params(
+                &path,
+                version.size_bytes,
+                version.mtime_secs,
+                request.params(),
+            );
+        }
+
+        // Fast-path reset to original without waiting for full-res decode
+        if is_identity {
+            self.pending_full_adjustment = None;
+            self.adjustment.set_rendering_full(false);
+            let orig_display = if photo.transform.is_identity() {
+                Arc::clone(&photo.raw_frame)
+            } else {
+                Arc::new(lumaview_codec::transform::apply_transform_bgra(
+                    &photo.raw_frame,
+                    photo.transform,
+                ))
+            };
+            if let Some((src_gen, src_path, src_full)) = self.full_res_source_frame.as_ref()
+                && *src_gen == viewer_generation
+                && src_path == &path
+            {
+                self.full_res_frame = Some(Arc::clone(src_full));
+                self.full_res_adjusted_fp = Some(AdjustmentFingerprint::IDENTITY);
+                self.retire_zoom_tiles();
+            }
+            self.swap_current_display_frame(&path, orig_display, cx);
+            if show_toast {
+                self.show_toast("已还原原图", None, cx);
+            }
+            return;
+        }
+
+        // Reuse already-loaded full-resolution source frame when it matches this exact view
+        let full = self
+            .full_res_source_frame
+            .as_ref()
+            .filter(|(g, p, _)| *g == viewer_generation && p == &path)
+            .map(|(_, _, f)| Arc::clone(f));
+        if let Some(full) = full {
+            self.spawn_full_adjustment_render(
+                viewer_generation,
+                path,
+                request,
+                full,
+                show_toast,
+                cx,
+            );
+            return;
+        }
+
+        // When viewing fit-to-window (not zoomed into 1:1 tiles), run full-precision
+        // `RenderQuality::Full` directly on the 2560px display source instead of triggering
+        // a 180MB 45MP decode that `zoom_fit_mode` cannot accept; 1:1 zoom & Copy Export
+        // still decode and render the true full-resolution frame automatically!
+        if self.zoom_fit_mode {
+            self.spawn_display_full_quality_render(
+                viewer_generation,
+                path,
+                request,
+                show_toast,
+                cx,
+            );
+            return;
+        }
+
+        // Zoomed-in 1:1 path: request full-resolution decode asynchronously
+        let Some(entry) = self.active_entry() else {
+            self.pending_full_adjustment = None;
+            return;
+        };
+        if entry.is_video() {
+            self.pending_full_adjustment = None;
+            return;
+        }
+        let version = entry.version_for_layer(self.state.active_layer);
+        self.adjustment.set_rendering_full(true);
+        self.pending_full_adjustment = Some(PendingFullAdjustment {
+            viewer_generation,
+            path: path.clone(),
+            request,
+            show_toast,
+        });
+        self.full_res_requested_for = Some((viewer_generation, path.clone()));
+        self.cache.request_layer(
+            self.state.current_index,
+            viewer_generation,
+            path,
+            version.mtime_secs,
+            version.size_bytes,
+            0,
+            self.state.active_layer == ActiveLayer::RawTrueSensor,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn spawn_display_full_quality_render(
+        &mut self,
+        viewer_generation: u64,
+        path: PathBuf,
+        request: crate::adjustment::AdjustmentRequest,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        self.adjustment.set_rendering_full(true);
+        let adj_seq = request.generation;
+        let fingerprint = request.params().fingerprint();
+        let display_source = self.effective_display_source(photo, request.params());
+        let job = cx.background_spawn(async move {
+            let preview = Arc::new(request.render_full(&display_source).ok()?);
+            Some((viewer_generation, adj_seq, path, fingerprint, preview))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some((v_gen, seq, path, fingerprint, preview)) = job.await else {
+                let _ = this.update(cx, |app, cx| {
+                    if app.adjustment.accepts_full(adj_seq) {
+                        app.adjustment.set_rendering_full(false);
+                        cx.notify();
+                    }
+                });
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if !app.adjustment.accepts_full(seq)
+                    || app.state.generation != v_gen
+                    || app.state.current_path() != Some(path.as_path())
+                {
+                    return;
+                }
+                if !fingerprint.is_identity()
+                    && let Some(entry) = app.active_entry()
+                {
+                    let version = entry.version_for_layer(app.state.active_layer);
+                    let is_true_raw = app.state.active_layer == ActiveLayer::RawTrueSensor;
+                    app.cache.put_adjusted_frame(
+                        CacheKey::new(
+                            path.clone(),
+                            version.mtime_secs,
+                            version.size_bytes,
+                            ResolutionTier::from_edge(preview.width.max(preview.height)),
+                            is_true_raw,
+                        )
+                        .with_adjustment(fingerprint),
+                        Arc::clone(&preview),
+                    );
+                }
+                app.pending_full_adjustment = None;
+                app.adjustment.set_rendering_full(false);
+                if !app.adjustment.is_comparing_original() {
+                    app.swap_current_display_frame(&path, preview, cx);
+                } else {
+                    cx.notify();
+                }
+                if show_toast {
+                    app.show_toast("已应用精修调色", Some(app.palette().accent), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn spawn_full_adjustment_render(
+        &mut self,
+        viewer_generation: u64,
+        path: PathBuf,
+        request: crate::adjustment::AdjustmentRequest,
+        full_source: Arc<DecodedFrame>,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        self.adjustment.set_rendering_full(true);
+        let adj_seq = request.generation;
+        let fingerprint = request.params().fingerprint();
+        let display_source = self.effective_display_source(photo, request.params());
+        let job = cx.background_spawn(async move {
+            let full = Arc::new(request.render_full(&full_source).ok()?);
+            let preview = Arc::new(request.render_full(&display_source).ok()?);
+            Some((viewer_generation, adj_seq, path, fingerprint, full, preview))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some((v_gen, seq, path, fingerprint, full, preview)) = job.await else {
+                let _ = this.update(cx, |app, cx| {
+                    if app.adjustment.accepts_full(adj_seq) {
+                        app.adjustment.set_rendering_full(false);
+                        cx.notify();
+                    }
+                });
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                if !app.adjustment.accepts_full(seq)
+                    || app.state.generation != v_gen
+                    || app.state.current_path() != Some(path.as_path())
+                {
+                    return;
+                }
+                if !fingerprint.is_identity()
+                    && let Some(entry) = app.active_entry()
+                {
+                    let version = entry.version_for_layer(app.state.active_layer);
+                    let is_true_raw = app.state.active_layer == ActiveLayer::RawTrueSensor;
+                    app.cache.put_adjusted_frame(
+                        CacheKey::new(
+                            path.clone(),
+                            version.mtime_secs,
+                            version.size_bytes,
+                            ResolutionTier::FullRes,
+                            is_true_raw,
+                        )
+                        .with_adjustment(fingerprint),
+                        Arc::clone(&full),
+                    );
+                    app.cache.put_adjusted_frame(
+                        CacheKey::new(
+                            path.clone(),
+                            version.mtime_secs,
+                            version.size_bytes,
+                            ResolutionTier::from_edge(preview.width.max(preview.height)),
+                            is_true_raw,
+                        )
+                        .with_adjustment(fingerprint),
+                        Arc::clone(&preview),
+                    );
+                }
+                // Keep full_res_requested_for intact so render_zoom_tiles retains the full frame!
+                app.full_res_requested_for = Some((v_gen, path.clone()));
+                app.full_res_frame = Some(full);
+                app.full_res_adjusted_fp = Some(fingerprint);
+                app.retire_zoom_tiles();
+                app.pending_full_adjustment = None;
+                app.adjustment.set_rendering_full(false);
+                if !app.adjustment.is_comparing_original() {
+                    app.swap_current_display_frame(&path, preview, cx);
+                } else {
+                    cx.notify();
+                }
+                if show_toast {
+                    app.show_toast(
+                        "已应用全分辨率调色",
+                        Some(app.palette().accent),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn undo_adjustment(&mut self, cx: &mut Context<Self>) {
+        if self.adjustment.undo() {
+            self.schedule_live_adjustment_preview(false, cx);
+            self.schedule_debounced_full_res();
+            cx.notify();
+        }
+    }
+
+    pub fn redo_adjustment(&mut self, cx: &mut Context<Self>) {
+        if self.adjustment.redo() {
+            self.schedule_live_adjustment_preview(false, cx);
+            self.schedule_debounced_full_res();
+            cx.notify();
+        }
+    }
+
+    /// Unified Dual-Track Smart Color Grading:
+    /// - Route 2 (`LocalAdaptiveLut`): offline <12ms 5-basis Image-Adaptive 3D LUT + white-box params
+    /// - Route 3 (`CloudVisionLlm`): OpenAI-compatible Vision LLM + hand-holding System Prompt + CandidateVerifier
+    pub fn auto_adjust_current(&mut self, cx: &mut Context<Self>) {
+        self.run_smart_color_current(cx);
+    }
+
+    /// Path 1: Standalone Filter-Free Natural AI Retouch (`单独自然精修`):
+    /// Clears film layer while preserving user's spatial bokeh / AI denoise, and saves cleanly.
+    pub fn run_natural_ai_retouch(&mut self, cx: &mut Context<Self>) {
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() || self.adjustment.ai_in_flight {
+            return;
+        }
+        let viewer_gen = self.state.generation;
+        let path = photo.path.clone();
+        let source = Arc::clone(&photo.raw_frame);
+        let is_raw_source = matches!(
+            photo.raw_frame.source,
+            DecodeSource::RawFullSensor | DecodeSource::RawEmbeddedJpg
+        );
+        let keep_blur = self.adjustment.params().depth_blur;
+        let keep_focus = self.adjustment.params().depth_focus;
+        let keep_denoise = self.adjustment.params().ai_denoise;
+        self.adjustment.ai_in_flight = true;
+        let models_dir = ai_models_dir();
+        let cache_dir = npu_cache_dir();
+        let hw_pref = self.ai_hw_pref();
+        let existing_masks = self
+            .film_semantic_masks
+            .as_ref()
+            .filter(|(g, p, _)| *g == viewer_gen && p == &path)
+            .map(|(_, _, m)| Arc::clone(m));
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let ctx = AutoContext {
+                is_raw_source,
+                ..Default::default()
+            };
+            let masks = existing_masks.unwrap_or_else(|| {
+                Arc::new(crate::film_bridge::run_local_semantic_analysis(
+                    &source,
+                    &models_dir,
+                    &cache_dir,
+                    hw_pref,
+                ))
+            });
+            let eval_nima = |batch: &[f32]| {
+                crate::film_bridge::eval_nima_batch_on_npu(&models_dir, &cache_dir, hw_pref, batch)
+            };
+            let mut res = build_ai_natural_retouch_params_with_nima(
+                &source,
+                Some(&masks),
+                &ctx,
+                eval_nima,
+            );
+            res.params.depth_blur = keep_blur;
+            res.params.depth_focus = keep_focus;
+            res.params.ai_denoise = keep_denoise;
+            res.params = res.params.clamped();
+            let presets =
+                build_ai_master_presets_with_nima(&source, Some(&masks), &ctx, eval_nima);
+            let master_thumbs = crate::film_bridge::render_master_preset_thumbnails(
+                &source,
+                &presets,
+                Some(&masks),
+            );
+            (res, masks, presets, master_thumbs)
+        });
+        cx.spawn(async move |this, cx| {
+            let (res, masks, presets, master_thumbs) = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.adjustment.ai_in_flight = false;
+                if app.state.generation != viewer_gen
+                    || app.state.current_path() != Some(path.as_path())
+                {
+                    return;
+                }
+                app.film_semantic_masks = Some((viewer_gen, path.clone(), Arc::clone(&masks)));
+                app.adjustment.set_semantic_masks(Some(masks));
+                app.master_film_presets = presets;
+                app.master_film_thumbnails = Some((viewer_gen, path.clone(), master_thumbs));
+                app.adjustment.ai_warnings.clear();
+                app.adjustment.ai_summary = Some(format!(
+                    "AI 已调动：{}",
+                    compact_tool_list(&res.used_tools)
+                ));
+                app.adjustment.active_master_stock = None;
+                app.adjustment.set_params(res.params);
+                app.schedule_live_adjustment_preview(false, cx);
+                app.schedule_debounced_full_res();
+                app.show_toast(compact_adjustment_toast(&res.summary), Some(app.palette().accent), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Path 2: Filter + Natural AI Retouch (`滤镜+自然精修`, preserves & saves BOTH!):
+    /// Keeps the user's exact active filter (`film_id`, strength, grain, halation, bloom, skin
+    /// protection) plus any bokeh/denoise intact, and runs post-film closed-loop natural retouch
+    /// + NIMA aesthetic optimization ON TOP so BOTH the filter and retouch persist & export together!
+    pub fn run_film_plus_natural_retouch(&mut self, cx: &mut Context<Self>) {
+        if !self.adjustment.params().has_active_film_lut() {
+            self.run_natural_ai_retouch(cx);
+            return;
+        }
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() || self.adjustment.ai_in_flight {
+            return;
+        }
+        let viewer_gen = self.state.generation;
+        let path = photo.path.clone();
+        let source = Arc::clone(&photo.raw_frame);
+        let is_raw_source = matches!(
+            photo.raw_frame.source,
+            DecodeSource::RawFullSensor | DecodeSource::RawEmbeddedJpg
+        );
+        let current_params = self.adjustment.params().clamped();
+        self.adjustment.ai_in_flight = true;
+        let models_dir = ai_models_dir();
+        let cache_dir = npu_cache_dir();
+        let hw_pref = self.ai_hw_pref();
+        let existing_masks = self
+            .film_semantic_masks
+            .as_ref()
+            .filter(|(g, p, _)| *g == viewer_gen && p == &path)
+            .map(|(_, _, m)| Arc::clone(m));
+        cx.notify();
+        let job = cx.background_spawn(async move {
+            let ctx = AutoContext {
+                is_raw_source,
+                ..Default::default()
+            };
+            let masks = existing_masks.unwrap_or_else(|| {
+                Arc::new(crate::film_bridge::run_local_semantic_analysis(
+                    &source,
+                    &models_dir,
+                    &cache_dir,
+                    hw_pref,
+                ))
+            });
+            let eval_nima = |batch: &[f32]| {
+                crate::film_bridge::eval_nima_batch_on_npu(&models_dir, &cache_dir, hw_pref, batch)
+            };
+            let res = build_ai_natural_retouch_preserving_film_with_nima(
+                &source,
+                &current_params,
+                Some(&masks),
+                &ctx,
+                eval_nima,
+            );
+            (res, masks)
+        });
+        cx.spawn(async move |this, cx| {
+            let (res, masks) = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.adjustment.ai_in_flight = false;
+                if app.state.generation != viewer_gen
+                    || app.state.current_path() != Some(path.as_path())
+                {
+                    return;
+                }
+                app.film_semantic_masks = Some((viewer_gen, path.clone(), Arc::clone(&masks)));
+                app.adjustment.set_semantic_masks(Some(masks));
+                app.adjustment.ai_warnings.clear();
+                app.adjustment.ai_summary = Some(format!(
+                    "AI 已调动：{}",
+                    compact_tool_list(&res.used_tools)
+                ));
+                // Keep `active_master_stock = None` so the user's combined filter+retouch stays locked!
+                app.adjustment.active_master_stock = None;
+                app.adjustment.set_params(res.params);
+                app.schedule_live_adjustment_preview(false, cx);
+                app.schedule_debounced_full_res();
+                app.show_toast(
+                    compact_adjustment_toast(&res.summary),
+                    Some(app.palette().accent),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_smart_color_current(&mut self, cx: &mut Context<Self>) {
+        if self.config.smart_color_engine == SmartColorEngine::LocalAdaptiveLut {
+            self.run_natural_ai_retouch(cx);
+            return;
+        }
+        self.run_cloud_ai_retouch(cx);
+    }
+
+    pub fn run_cloud_ai_retouch(&mut self, cx: &mut Context<Self>) {
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() || self.adjustment.ai_in_flight {
+            return;
+        }
+        let viewer_gen = self.state.generation;
+        let path = photo.path.clone();
+        let source = Arc::clone(&photo.raw_frame);
+        let is_raw_source = matches!(
+            photo.raw_frame.source,
+            DecodeSource::RawFullSensor | DecodeSource::RawEmbeddedJpg
+        );
+        {
+                if !self.config.cloud_vision.is_ready() {
+                    self.open_settings_modal_tab(4, cx);
+                    self.show_toast(
+                        "请先配置视觉大模型 API Key（或使用本地 NPU/GPU 大师滤镜）",
+                        None,
+                        cx,
+                    );
+                    return;
+                }
+                let endpoint = self.config.cloud_vision.completions_endpoint();
+                let api_key = self.config.cloud_vision.api_key.clone();
+                let model = self.config.cloud_vision.model.clone();
+                let timeout_ms = (self.config.cloud_vision.timeout_secs.clamp(8, 120)) * 1000;
+                let custom_prompt = self.adjust_prompt_buf.text().trim().to_owned();
+                let preset_prompt = AI_STYLE_PRESETS
+                    .get(self.adjustment.ai_style_preset_idx)
+                    .map(|(_, p)| *p)
+                    .unwrap_or("");
+                let default_hint = self.config.cloud_vision.style_hint.trim().to_owned();
+                let style_hint = if !custom_prompt.is_empty() {
+                    if preset_prompt.is_empty() {
+                        custom_prompt
+                    } else {
+                        format!("{preset_prompt}；用户补充要求：{custom_prompt}")
+                    }
+                } else if !preset_prompt.is_empty() {
+                    preset_prompt.to_owned()
+                } else {
+                    default_hint
+                };
+
+                self.adjustment.ai_in_flight = true;
+                self.adjustment.ai_summary = Some("云端视觉大模型正在审图并生成参数…".to_owned());
+                self.adjustment.ai_warnings.clear();
+                cx.notify();
+
+                let job = cx.background_spawn(async move {
+                    let body = build_openai_vision_request(&model, &source, is_raw_source, &style_hint)
+                        .map_err(|e| e.to_string())?;
+                    let bearer = (!api_key.trim().is_empty()).then_some(api_key.trim());
+                    let resp = lumaview_platform_win::http::post_json(
+                        &endpoint,
+                        bearer,
+                        &body,
+                        timeout_ms,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    parse_and_verify_ai_response(resp.status, &resp.body, &source)
+                });
+                cx.spawn(async move |this, cx| {
+                    let res = job.await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.adjustment.ai_in_flight = false;
+                        if app.state.generation != viewer_gen
+                            || app.state.current_path() != Some(path.as_path())
+                        {
+                            return;
+                        }
+                        match res {
+                            Ok(ai) => {
+                                let toast_msg = if ai.warnings.is_empty() {
+                                    format!("AI 视觉调色 · {}", ai.summary)
+                                } else {
+                                    format!("AI 视觉调色 · {}（{}）", ai.summary, ai.warnings[0])
+                                };
+                                app.adjustment.ai_summary = Some(ai.summary);
+                                app.adjustment.ai_warnings = ai.warnings;
+                                app.adjustment.active_master_stock = None;
+                                app.adjustment.set_params(ai.params);
+                                app.schedule_live_adjustment_preview(false, cx);
+                                app.schedule_debounced_full_res();
+                                app.show_toast(toast_msg, Some(app.palette().accent), cx);
+                            }
+                            Err(err) => {
+                                app.adjustment.ai_summary = None;
+                                app.show_toast(format!("云端 AI 调色失败：{err}"), None, cx);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+    }
+
+    /// Refreshes live 144px film gallery thumbnails + runs background local semantic scene analysis
+    /// (on Intel AI Boost NPU if models are installed, or <4ms pure-Rust fallback) for the active photo.
+    pub fn refresh_film_gallery_for_current_photo(&mut self, cx: &mut Context<Self>) {
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() {
+            return;
+        }
+        let viewer_gen = self.state.generation;
+        let path = photo.path.clone();
+        let source = if photo.transform.is_identity() {
+            Arc::clone(&photo.raw_frame)
+        } else {
+            Arc::new(lumaview_codec::transform::apply_transform_bgra(
+                &photo.raw_frame,
+                photo.transform,
+            ))
+        };
+
+        self.custom_luts = scan_custom_luts_in_dir(&user_luts_dir());
+        self.model_pack_status = inspect_model_pack(&ai_models_dir());
+
+        // 1. Live film thumbnails (all 20 stocks + custom LUTs in ~10ms!)
+        let thumbs_ready = self
+            .film_thumbnails
+            .as_ref()
+            .is_some_and(|(g, p, _)| *g == viewer_gen && p == &path);
+        if !thumbs_ready {
+            let custom = self.custom_luts.clone();
+            let src_thumb = Arc::clone(&source);
+            let thumb_job = cx.background_spawn(async move {
+                crate::film_bridge::render_film_gallery_thumbnails(&src_thumb, &custom)
+            });
+            let path_t = path.clone();
+            cx.spawn(async move |this, cx| {
+                let map = thumb_job.await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.state.generation == viewer_gen
+                        && app.state.current_path() == Some(path_t.as_path())
+                    {
+                        app.film_thumbnails = Some((viewer_gen, path_t, map));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+
+        // 2. Semantic scene analysis + Top-3 AI Master Film closed-loop pre-solver on Intel NPU!
+        let masks_ready = self
+            .film_semantic_masks
+            .as_ref()
+            .is_some_and(|(g, p, _)| *g == viewer_gen && p == &path);
+        if !masks_ready && !self.film_analysis_in_flight {
+            if self.master_film_presets.is_empty() {
+                // Lightweight Frame-0 placeholders (<2ms) so 3 Master cards never flash empty
+                self.master_film_presets = recommend_film_stocks(&source, None)
+                    .into_iter()
+                    .map(|rec| {
+                        let meta = find_builtin_film(rec.stock_id);
+                        let p = lumaview_adjust::AdjustmentParams {
+                            film_id: rec.stock_id.to_string(),
+                            enabled_film: true,
+                            film_strength: meta.map(|m| m.default_strength).unwrap_or(0.90),
+                            ..Default::default()
+                        };
+                        MasterFilmPreset {
+                            stock_id: rec.stock_id,
+                            master_badge: rec.master_badge,
+                            score: rec.score,
+                            reason: rec.reason.clone(),
+                            params: p,
+                            diagnosis: String::new(),
+                            used_tools: Vec::new(),
+                            tune_tags: rec.reason,
+                            summary: String::new(),
+                            nima_score: None,
+                        }
+                    })
+                    .collect();
+            }
+            self.film_analysis_in_flight = true;
+            let models_dir = ai_models_dir();
+            let cache_dir = npu_cache_dir();
+            let hw_pref = self.ai_hw_pref();
+            let is_raw_source = matches!(
+                photo.raw_frame.source,
+                DecodeSource::RawFullSensor | DecodeSource::RawEmbeddedJpg
+            );
+            let src_ai = Arc::clone(&source);
+            let ai_job = cx.background_spawn(async move {
+                let masks = Arc::new(crate::film_bridge::run_local_semantic_analysis(
+                    &src_ai,
+                    &models_dir,
+                    &cache_dir,
+                    hw_pref,
+                ));
+                let ctx = AutoContext {
+                    is_raw_source,
+                    ..Default::default()
+                };
+                let presets = build_ai_master_presets_with_nima(
+                    &src_ai,
+                    Some(&masks),
+                    &ctx,
+                    |batch| {
+                        crate::film_bridge::eval_nima_batch_on_npu(
+                            &models_dir,
+                            &cache_dir,
+                            hw_pref,
+                            batch,
+                        )
+                    },
+                );
+                let master_thumbs = crate::film_bridge::render_master_preset_thumbnails(
+                    &src_ai,
+                    &presets,
+                    Some(&masks),
+                );
+                (masks, presets, master_thumbs)
+            });
+            let path_a = path.clone();
+            cx.spawn(async move |this, cx| {
+                let (masks, presets, master_thumbs) = ai_job.await;
+                let _ = this.update(cx, |app, cx| {
+                    app.film_analysis_in_flight = false;
+                    if app.state.generation == viewer_gen
+                        && app.state.current_path() == Some(path_a.as_path())
+                    {
+                        let upgrade_preview = masks.stats.used_neural_models
+                            && app.adjustment.params().has_active_film_lut();
+                        app.film_semantic_masks =
+                            Some((viewer_gen, path_a.clone(), Arc::clone(&masks)));
+                        app.adjustment.set_semantic_masks(Some(masks));
+                        app.master_film_presets = presets;
+                        app.master_film_thumbnails = Some((viewer_gen, path_a, master_thumbs));
+                        if upgrade_preview {
+                            app.schedule_live_adjustment_preview(false, cx);
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Instantly applies one of the 3 pre-solved **「AI 大师滤镜」** presets (0ms apply when
+    /// NPU analysis is already warm, or runs full NPU closed-loop solve on demand if clicked early).
+    pub fn apply_master_film_preset(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(preset) = self.master_film_presets.get(idx).cloned() else {
+            return;
+        };
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() {
+            return;
+        }
+        let masks_ready = self
+            .film_semantic_masks
+            .as_ref()
+            .is_some_and(|(g, p, _)| *g == self.state.generation && p == &photo.path);
+        if !masks_ready || preset.summary.is_empty() {
+            self.apply_film_stock(preset.stock_id.to_string(), true, cx);
+            return;
+        }
+
+        self.adjustment.ai_warnings.clear();
+        self.adjustment.ai_summary = Some(format!(
+            "AI 已调动：{}",
+            compact_tool_list(&preset.used_tools)
+        ));
+        self.adjustment.active_master_stock = Some(preset.stock_id.to_string());
+        self.adjustment.set_params(preset.params);
+        self.schedule_live_adjustment_preview(false, cx);
+        self.schedule_debounced_full_res();
+        self.show_toast(preset.summary, Some(self.palette().accent), cx);
+        cx.notify();
+    }
+
+    /// Selects a built-in or custom `.cube`/HaldCLUT film stock:
+    /// - `use_ai_adapt = false`: pure Custom Film mode (preserves user's manual Pro sliders, or
+    ///   resets cleanly if switching away from an untouched AI Master Filter so old HSL doesn't leak).
+    /// - `use_ai_adapt = true`: runs full NPU Closed-Loop **「AI 大师精修」** on this film/LUT!
+    pub fn apply_film_stock(
+        &mut self,
+        film_id: String,
+        use_ai_adapt: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if film_id.trim().is_empty() {
+            self.adjustment.clear_film();
+            self.schedule_live_adjustment_preview(false, cx);
+            self.schedule_debounced_full_res();
+            cx.notify();
+            return;
+        }
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() {
+            return;
+        }
+        let viewer_gen = self.state.generation;
+        let path = photo.path.clone();
+
+        if !use_ai_adapt {
+            let mut next = if self.adjustment.active_master_stock.is_some() {
+                // Switching from untouched AI Master Filter to Custom Library: start pure!
+                lumaview_adjust::AdjustmentParams::default()
+            } else {
+                self.adjustment.params().clone()
+            };
+            let meta = find_builtin_film(&film_id);
+            next.film_id = film_id;
+            next.enabled_film = true;
+            next.film_strength = meta.map(|m| m.default_strength).unwrap_or(0.90);
+            next.film_ai_adapt = 0.0;
+            next.film_grain = meta.map(|m| m.default_grain).unwrap_or(16.0);
+            next.film_grain_size = meta.map(|m| m.default_grain_size).unwrap_or(1.0);
+            next.film_halation = meta.map(|m| m.default_halation).unwrap_or(12.0);
+            next.film_bloom = meta.map(|m| m.default_bloom).unwrap_or(10.0);
+            next.film_skin_protect = meta.map(|m| m.default_skin_protect).unwrap_or(0.55);
+            self.adjustment.active_master_stock = None;
+            self.adjustment.ai_summary = None;
+            self.adjustment.ai_warnings.clear();
+            self.adjustment.set_params(next.clamped());
+            self.schedule_live_adjustment_preview(false, cx);
+            self.schedule_debounced_full_res();
+            cx.notify();
+            return;
+        }
+
+        let source = Arc::clone(&photo.raw_frame);
+        let is_raw_source = matches!(
+            photo.raw_frame.source,
+            DecodeSource::RawFullSensor | DecodeSource::RawEmbeddedJpg
+        );
+        let base = self.adjustment.params().clone();
+        let existing_masks = self
+            .film_semantic_masks
+            .as_ref()
+            .filter(|(g, p, _)| *g == viewer_gen && p == &path)
+            .map(|(_, _, m)| Arc::clone(m));
+        let models_dir = ai_models_dir();
+        let cache_dir = npu_cache_dir();
+        let hw_pref = self.ai_hw_pref();
+
+        self.adjustment.ai_in_flight = true;
+        cx.notify();
+
+        let target_film_id = film_id.clone();
+        let job = cx.background_spawn(async move {
+            let masks = existing_masks.unwrap_or_else(|| {
+                Arc::new(crate::film_bridge::run_local_semantic_analysis(
+                    &source,
+                    &models_dir,
+                    &cache_dir,
+                    hw_pref,
+                ))
+            });
+            let ctx = AutoContext {
+                is_raw_source,
+                ..Default::default()
+            };
+            let eval_nima = |batch: &[f32]| {
+                crate::film_bridge::eval_nima_batch_on_npu(&models_dir, &cache_dir, hw_pref, batch)
+            };
+            let base_adapted =
+                build_ai_adapted_film_params(&source, &target_film_id, &base, Some(&masks), &ctx);
+            let proxy_224 = downsample_frame_for_drag(&source, 224);
+            let adapted = refine_params_with_nima(&proxy_224, base_adapted, &masks, eval_nima);
+            let presets =
+                build_ai_master_presets_with_nima(&source, Some(&masks), &ctx, eval_nima);
+            let master_thumbs = crate::film_bridge::render_master_preset_thumbnails(
+                &source,
+                &presets,
+                Some(&masks),
+            );
+            (adapted, masks, presets, master_thumbs)
+        });
+        cx.spawn(async move |this, cx| {
+            let (adapted, masks, presets, master_thumbs) = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.adjustment.ai_in_flight = false;
+                if app.state.generation != viewer_gen
+                    || app.state.current_path() != Some(path.as_path())
+                {
+                    return;
+                }
+                app.film_semantic_masks = Some((viewer_gen, path.clone(), Arc::clone(&masks)));
+                app.adjustment.set_semantic_masks(Some(masks));
+                app.master_film_presets = presets;
+                app.master_film_thumbnails = Some((viewer_gen, path.clone(), master_thumbs));
+                app.adjustment.ai_warnings.clear();
+                app.adjustment.ai_summary = Some(format!(
+                    "AI 已调动：{}",
+                    compact_tool_list(&adapted.used_tools)
+                ));
+                app.adjustment.active_master_stock = Some(film_id);
+                app.adjustment.set_params(adapted.params);
+                app.schedule_live_adjustment_preview(false, cx);
+                app.schedule_debounced_full_res();
+                app.show_toast(
+                    compact_adjustment_toast(&adapted.summary),
+                    Some(app.palette().accent),
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub fn import_custom_lut_dialog(&mut self, cx: &mut Context<Self>) {
+        let dest_dir = user_luts_dir();
+        let job = cx.background_spawn(async move {
+            let picked = rfd::FileDialog::new()
+                .set_title("导入外部胶片 LUT（支持 .cube 或 RawTherapee HaldCLUT .png）")
+                .add_filter("3D LUT / HaldCLUT", &["cube", "png"])
+                .pick_file()?;
+            if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+                return Some(Err(format!("无法创建滤镜目录: {e}")));
+            }
+            let file_name = picked.file_name()?.to_owned();
+            let target = dest_dir.join(&file_name);
+            if picked != target
+                && let Err(e) = std::fs::copy(&picked, &target)
+            {
+                return Some(Err(format!("复制滤镜文件失败: {e}")));
+            }
+            // Validate LUT parses cleanly before adding!
+            if let Err(e) = lumaview_adjust::lut_io::load_external_lut_cached(&target) {
+                let _ = std::fs::remove_file(&target);
+                return Some(Err(e));
+            }
+            Some(Ok(target))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(res) = job.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(target) => {
+                    app.custom_luts = scan_custom_luts_in_dir(&user_luts_dir());
+                    app.film_thumbnails = None;
+                    app.refresh_film_gallery_for_current_photo(cx);
+                    let id = format!("custom:{}", target.to_string_lossy());
+                    app.adjustment.film_category = crate::adjustment::FilmFilterCategory::Custom;
+                    app.apply_film_stock(id, false, cx);
+                }
+                Err(e) => {
+                    app.show_toast(format!("导入 LUT 失败：{e}"), None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_custom_luts_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = user_luts_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        self.show_toast(
+            "已打开自定义 LUT 目录（拖入 .cube / .png 即可）",
+            None,
+            cx,
+        );
+    }
+
+    pub fn open_ai_models_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = ai_models_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        self.show_toast("已打开本地 NPU AI 模型目录", None, cx);
+    }
+
+    /// One-click on-demand download of the lightweight (~27 MB) MIT/Apache-2.0 local neural
+    /// model pack (`SegFormer-B0` + `MediaPipe Selfie Multiclass` + `FiveK 3D LUT`) into
+    /// `%APPDATA%\LumaView\models\`, then immediately triggers Intel AI Boost NPU analysis!
+    pub fn download_local_ai_models(&mut self, cx: &mut Context<Self>) {
+        if self.model_download_in_flight {
+            return;
+        }
+        self.model_download_in_flight = true;
+        self.model_download_status = Some("正在从镜像站下载本地 NPU 语义模型包 (~27 MB)…".to_string());
+        cx.notify();
+
+        let models_dir = ai_models_dir();
+        let job = cx.background_spawn(async move {
+            download_missing_models(&models_dir, |_, _, _| {}).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.model_download_in_flight = false;
+                match res {
+                    Ok(status) => {
+                        app.model_pack_status = status;
+                        app.model_download_status = Some(
+                            "模型包已就绪！已启用 Intel AI Boost NPU 本地语义加速".to_string(),
+                        );
+                        app.film_semantic_masks = None;
+                        app.refresh_film_gallery_for_current_photo(cx);
+                        app.show_toast(
+                            "本地 NPU 语义模型包下载完成，正在分析当前画面",
+                            Some(app.palette().accent),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        app.model_download_status = Some(format!("下载失败：{err}"));
+                        app.show_toast(format!("模型包下载失败：{err}"), None, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Downloads the optional 5-model **NPU Pro Studio** pack (~199.2 MB, MIT/Apache-2.0)
+    /// and pre-compiles static OpenVINO NPU `.blob` caches immediately so first real use is instant!
+    pub fn download_pro_ai_models(&mut self, cx: &mut Context<Self>) {
+        if self.pro_model_download_in_flight || self.model_download_in_flight {
+            return;
+        }
+        self.pro_model_download_in_flight = true;
+        self.model_download_status =
+            Some("正在下载 NPU Pro 视觉专业包 (~199 MB · 景深/抠图/暗光/审美/降噪)…".to_string());
+        cx.notify();
+
+        let models_dir = ai_models_dir();
+        let cache_dir = npu_cache_dir();
+        let hw_pref = self.ai_hw_pref();
+        let job = cx.background_spawn(async move {
+            let status = download_missing_pro_models(&models_dir, |_, _, _| {})
+                .map_err(|e| e.to_string())?;
+            let warmed = warmup_npu_pro_models(&models_dir, &cache_dir, hw_pref, |_, _, _| {});
+            Ok::<_, String>((status, warmed))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.pro_model_download_in_flight = false;
+                match res {
+                    Ok((status, warmed)) => {
+                        app.model_pack_status = status;
+                        app.model_download_status = Some(format!(
+                            "NPU Pro 专业包已就绪（已预热 {warmed}/5 项 NPU 缓存）"
+                        ));
+                        app.film_semantic_masks = None;
+                        app.master_film_presets.clear();
+                        app.master_film_thumbnails = None;
+                        if app.adjust_presence.is_open() {
+                            app.refresh_film_gallery_for_current_photo(cx);
+                        }
+                        app.show_toast(
+                            "NPU Pro 5 大视觉模型已就绪，正在用 3D 景深与审美闭环重新精算",
+                            Some(app.palette().accent),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        app.model_download_status = Some(format!("Pro 包下载失败：{err}"));
+                        app.show_toast(format!("NPU Pro 包下载失败：{err}"), None, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_preview_denoise(&mut self) {
+        if let Some((token, _, _)) = self.denoise_in_flight.take() {
+            token.cancel();
+        }
+        self.denoise_status = None;
+    }
+
+    pub(crate) fn effective_display_source(
+        &self,
+        photo: &RenderedPhoto,
+        params: &lumaview_adjust::AdjustmentParams,
+    ) -> Arc<DecodedFrame> {
+        if params.has_ai_denoise() {
+            let bucket = params.ai_denoise.round().clamp(0.0, 100.0) as u8;
+            if let Some((g, p, t, b, frame)) = self.denoised_preview_cache.as_ref()
+                && *g == self.state.generation
+                && p == &photo.path
+                && *t == photo.transform
+                && *b == bucket
+            {
+                return Arc::clone(frame);
+            }
+        }
+        if photo.transform.is_identity() {
+            Arc::clone(&photo.raw_frame)
+        } else {
+            Arc::new(lumaview_codec::transform::apply_transform_bgra(
+                &photo.raw_frame,
+                photo.transform,
+            ))
+        }
+    }
+
+    /// Triggers tiled `DRUNet Color` AI denoising on Intel AI Boost NPU 4000 / DirectML GPU for the
+    /// active photo preview with cooperative cancel & live tile progress; caches result by strength bucket!
+    pub fn trigger_preview_drunet_denoise(&mut self, cx: &mut Context<Self>) {
+        let Some(photo) = self.current_photo.as_ref() else {
+            return;
+        };
+        if self.current_video_path().is_some() {
+            return;
+        }
+        let params = self.adjustment.params().clamped();
+        if !params.has_ai_denoise() {
+            self.cancel_preview_denoise();
+            self.schedule_live_adjustment_preview(false, cx);
+            self.schedule_debounced_full_res();
+            cx.notify();
+            return;
+        }
+        let strength = params.ai_denoise;
+        let bucket = strength.round().clamp(0.0, 100.0) as u8;
+        let viewer_gen = self.state.generation;
+        let path = photo.path.clone();
+        let transform = photo.transform;
+        let raw_frame = Arc::clone(&photo.raw_frame);
+
+        if self
+            .denoised_preview_cache
+            .as_ref()
+            .is_some_and(|(g, p, t, b, _)| {
+                *g == viewer_gen && p == &path && *t == transform && *b == bucket
+            })
+        {
+            self.schedule_live_adjustment_preview(false, cx);
+            self.schedule_debounced_full_res();
+            return;
+        }
+
+        if !self.model_pack_status.has_drunet {
+            self.denoise_status = Some("未下载 DRUNet 模型（请在设置中下载 Pro 包）".to_string());
+            self.show_toast(
+                "请先在「偏好设置 → 智能调色与 AI」下载 NPU Pro 专业包以启用 AI 降噪",
+                None,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        self.cancel_preview_denoise();
+        let base_src = if transform.is_identity() {
+            raw_frame
+        } else {
+            Arc::new(lumaview_codec::transform::apply_transform_bgra(
+                &raw_frame,
+                transform,
+            ))
+        };
+        let total_tiles =
+            lumaview_adjust::compute_drunet_tile_grid(base_src.width, base_src.height).len();
+        let token = CancelToken::new();
+        let done_counter = Arc::new(AtomicUsize::new(0));
+        self.denoise_in_flight = Some((token.clone(), Arc::clone(&done_counter), total_tiles));
+        self.denoise_status = Some(format!("NPU 降噪 0/{total_tiles} 块…"));
+        cx.notify();
+
+        let models_dir = ai_models_dir();
+        let cache_dir = npu_cache_dir();
+        let hw_pref = self.ai_hw_pref();
+        let done_bg = Arc::clone(&done_counter);
+        let token_bg = token.clone();
+        let job = cx.background_spawn(async move {
+            crate::film_bridge::run_drunet_denoise_frame(
+                &base_src,
+                strength,
+                &models_dir,
+                &cache_dir,
+                hw_pref,
+                Some(&token_bg),
+                |done, _tot| {
+                    done_bg.store(done, Ordering::Release);
+                },
+            )
+        });
+
+        // Lightweight progress ticker polling `done_counter` every 120ms until job finishes
+        let done_poll = Arc::clone(&done_counter);
+        let token_poll = token.clone();
+        cx.spawn(async move |this, cx| {
+            while !token_poll.is_cancelled() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let done = done_poll.load(Ordering::Acquire);
+                let still_running = this
+                    .update(cx, |app, cx| {
+                        let active = app.denoise_in_flight.is_some();
+                        if active && done < total_tiles {
+                            app.denoise_status = Some(format!("NPU 降噪 {done}/{total_tiles} 块…"));
+                            cx.notify();
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !still_running || done >= total_tiles {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            let _ = this.update(cx, |app, cx| {
+                let is_current = !token.is_cancelled()
+                    && app.state.generation == viewer_gen
+                    && app.state.current_path() == Some(path.as_path());
+                if is_current {
+                    app.denoise_in_flight = None;
+                }
+                match res {
+                    Ok((denoised, dev, ms)) if is_current => {
+                        let dev_short = if dev.contains("NPU") {
+                            "NPU"
+                        } else if dev.contains("DirectML") || dev.contains("GPU") {
+                            "GPU"
+                        } else {
+                            "AI"
+                        };
+                        app.denoised_preview_cache =
+                            Some((viewer_gen, path.clone(), transform, bucket, Arc::new(denoised)));
+                        app.denoise_status = Some(format!("{dev_short} 降噪完成 ({ms}ms)"));
+                        app.schedule_live_adjustment_preview(false, cx);
+                        app.schedule_debounced_full_res();
+                        app.show_toast(
+                            format!("DRUNet {dev_short} 降噪完成 · 强度 {bucket} ({ms}ms)"),
+                            Some(app.palette().accent),
+                            cx,
+                        );
+                    }
+                    Err(lumaview_adjust::AdjustError::Cancelled) => {}
+                    Err(e) if is_current => {
+                        app.denoise_status = Some(format!("降噪失败：{e}"));
+                        app.show_toast(format!("AI 降噪失败：{e}"), None, cx);
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Lazily computes `Retinexformer` guided illumination gain on NPU when the user commits
+    /// `AI 暗光重构` > 0 on a bright daytime photo where initial Retinexformer was smart-skipped (`0ms`)!
+    /// Returns `true` if a background NPU pass was started (caller should wait for completion callback).
+    pub fn trigger_retinexformer_on_demand_if_needed(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.retinex_on_demand_in_flight {
+            return true;
+        }
+        if !self.model_pack_status.has_retinexformer {
+            return false;
+        }
+        let Some(photo) = self.current_photo.as_ref() else {
+            return false;
+        };
+        if !self.adjustment.params().enabled_ai_spatial
+            || self.adjustment.params().neural_relight < 0.5
+        {
+            self.retinex_status = None;
+            return false;
+        }
+        let viewer_gen = self.state.generation;
+        let path = photo.path.clone();
+        let already_has_field = self
+            .film_semantic_masks
+            .as_ref()
+            .is_some_and(|(g, p, m)| *g == viewer_gen && p == &path && m.retinex_gain.is_some());
+        if already_has_field {
+            return false;
+        }
+
+        self.retinex_on_demand_in_flight = true;
+        self.retinex_status = Some("正在计算暗光重构光照场…".to_string());
+        cx.notify();
+        let source = if photo.transform.is_identity() {
+            Arc::clone(&photo.raw_frame)
+        } else {
+            Arc::new(lumaview_codec::transform::apply_transform_bgra(
+                &photo.raw_frame,
+                photo.transform,
+            ))
+        };
+        let models_dir = ai_models_dir();
+        let cache_dir = npu_cache_dir();
+        let hw_pref = self.ai_hw_pref();
+        let job = cx.background_spawn(async move {
+            crate::film_bridge::run_retinexformer_on_demand(&source, &models_dir, &cache_dir, hw_pref)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.retinex_on_demand_in_flight = false;
+                if app.state.generation != viewer_gen
+                    || app.state.current_path() != Some(path.as_path())
+                {
+                    return;
+                }
+                if let Some((field, dev, ms)) = res {
+                    let dev_short = if dev.contains("NPU") {
+                        "NPU"
+                    } else if dev.contains("DirectML") || dev.contains("GPU") {
+                        "GPU"
+                    } else {
+                        "AI"
+                    };
+                    let mut updated = app
+                        .film_semantic_masks
+                        .as_ref()
+                        .filter(|(g, p, _)| *g == viewer_gen && p == &path)
+                        .map(|(_, _, m)| (**m).clone())
+                        .unwrap_or_else(|| {
+                            lumaview_adjust::build_fallback_heuristic_masks(
+                                &app.current_photo.as_ref().unwrap().raw_frame,
+                            )
+                        });
+                    updated.retinex_gain = Some(field);
+                    updated.stats.has_retinex_field = true;
+                    let arc = Arc::new(updated);
+                    app.film_semantic_masks = Some((viewer_gen, path.clone(), Arc::clone(&arc)));
+                    app.adjustment.set_semantic_masks(Some(arc));
+                    app.retinex_status = Some(format!("{dev_short} 暗光重构已就绪 ({ms}ms)"));
+                    app.schedule_live_adjustment_preview(false, cx);
+                    app.schedule_debounced_full_res();
+                } else {
+                    app.retinex_status = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    pub(crate) fn after_adjust_slider_committed(
+        &mut self,
+        action: crate::adjustment::AdjustmentAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            crate::adjustment::AdjustmentAction::SetAiDenoise => {
+                self.trigger_preview_drunet_denoise(cx);
+            }
+            crate::adjustment::AdjustmentAction::SetNeuralRelight => {
+                if !self.trigger_retinexformer_on_demand_if_needed(cx) {
+                    self.schedule_live_adjustment_preview(false, cx);
+                    self.schedule_debounced_full_res();
+                }
+            }
+            _ => {
+                self.schedule_live_adjustment_preview(false, cx);
+                self.schedule_debounced_full_res();
+            }
+        }
+    }
+
+    pub fn test_cloud_vision_connection(&mut self, cx: &mut Context<Self>) {
+        if self.ai_conn_testing {
+            return;
+        }
+        if !self.config.cloud_vision.is_ready() {
+            self.ai_conn_status = Some((false, "请先填写 Base URL、模型名与 API Key".to_owned()));
+            cx.notify();
+            return;
+        }
+        let endpoint = self.config.cloud_vision.completions_endpoint();
+        let api_key = self.config.cloud_vision.api_key.clone();
+        let model = self.config.cloud_vision.model.clone();
+        self.ai_conn_testing = true;
+        self.ai_conn_status = Some((true, "正在测试接口连通性…".to_owned()));
+        cx.notify();
+
+        let job = cx.background_spawn(async move {
+            let t0 = Instant::now();
+            let payload = build_openai_ping_request(&model);
+            let bearer = (!api_key.trim().is_empty()).then_some(api_key.trim());
+            let resp = lumaview_platform_win::http::post_json(
+                &endpoint,
+                bearer,
+                &payload,
+                15_000,
+            )
+            .map_err(|e| e.to_string())?;
+            let ms = t0.elapsed().as_millis();
+            if (200..300).contains(&resp.status) {
+                Ok(format!("连接成功 ({ms} ms · HTTP {})", resp.status))
+            } else {
+                let hint = match resp.status {
+                    401 => "API Key 无效或未授权 (401)",
+                    402 => "账户余额不足 (402)，请充值或切换其他模型",
+                    403 => "无权访问该模型 (403)",
+                    404 => "接口地址或模型名不存在 (404)",
+                    429 => "请求过快或额度受限 (429)",
+                    _ => "连接失败",
+                };
+                Err(format!("{hint} · HTTP {}", resp.status))
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ai_conn_testing = false;
+                match res {
+                    Ok(msg) => app.ai_conn_status = Some((true, msg)),
+                    Err(err) => app.ai_conn_status = Some((false, err)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reset_adjustments_current(&mut self, cx: &mut Context<Self>) {
+        self.cancel_preview_denoise();
+        self.adjustment
+            .dispatch(crate::adjustment::AdjustmentAction::Reset, 0.0);
+        self.schedule_live_adjustment_preview(false, cx);
+        self.schedule_debounced_full_res();
+        self.show_toast("已重置所有调色参数", None, cx);
+    }
+
+    pub(crate) fn update_adjust_slider_from_x(
+        &mut self,
+        action: crate::adjustment::AdjustmentAction,
+        x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(spec) = action.spec() else {
+            return;
+        };
+        let bounds = self.adjust_slider_bounds.lock().get(&action).copied();
+        let Some((left, width)) = bounds else {
+            return;
+        };
+        let ratio = ((x - left) / width.max(1.0)).clamp(0.0, 1.0);
+        let value = spec.ratio_to_value(ratio);
+        if (action.value_from(self.adjustment.params()) - value).abs() < 1e-4 {
+            return;
+        }
+        self.adjustment.dispatch(action, value);
+        // Heavy neural/spatial sliders (`光学景深虚化`, `AI 暗光重构`, `NPU AI 降噪`) scrub at
+        // 120fps with zero stutter and trigger a single crisp render right when the mouse releases!
+        if action.defers_render_until_release() {
+            cx.notify();
+            return;
+        }
+        self.schedule_live_adjustment_preview(true, cx);
+    }
+
+    pub(crate) fn update_curve_point_from_pos(
+        &mut self,
+        idx: usize,
+        win_x: f32,
+        win_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let (left, top, width, height) = *self.curve_canvas_bounds.lock();
+        if width < 10.0 || height < 10.0 {
+            return;
+        }
+        let nx = ((win_x - left) / width).clamp(0.0, 1.0);
+        let ny = (1.0 - (win_y - top) / height).clamp(0.0, 1.0);
+        if self.adjustment.move_curve_point(idx, nx, ny) {
+            self.schedule_live_adjustment_preview(true, cx);
+            cx.notify();
+        }
+    }
+
+    /// Samples a 5×5 neighborhood from the unadjusted source photo for Gray-Point WB Eyedropper.
+    pub(crate) fn sample_wb_eyedropper_at(
+        &mut self,
+        win_x: f32,
+        win_y: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(photo) = self.current_photo.as_ref() else {
+            self.adjustment.wb_eyedropper_active = false;
+            return false;
+        };
+        let ((disp_w, disp_h), (ox, oy)) = self.single_photo_layout(photo);
+        let top_offset = if self.is_fullscreen && !self.fullscreen_chrome_presence.should_render() {
+            0.0
+        } else {
+            48.0
+        };
+        let left = (self.canvas_size.0 - disp_w) * 0.5 + ox;
+        let top = top_offset + (self.canvas_size.1 - disp_h) * 0.5 + oy;
+        let u = (win_x - left) / disp_w.max(1.0);
+        let v = (win_y - top) / disp_h.max(1.0);
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            self.adjustment.wb_eyedropper_active = false;
+            cx.notify();
+            return false;
+        }
+
+        let src = if photo.transform.is_identity() {
+            Arc::clone(&photo.raw_frame)
+        } else {
+            Arc::new(lumaview_codec::transform::apply_transform_bgra(
+                &photo.raw_frame,
+                photo.transform,
+            ))
+        };
+        let cx_px = ((u * src.width as f32) as i32).clamp(0, src.width.saturating_sub(1) as i32);
+        let cy_px = ((v * src.height as f32) as i32).clamp(0, src.height.saturating_sub(1) as i32);
+        let mut r_sum = 0u32;
+        let mut g_sum = 0u32;
+        let mut b_sum = 0u32;
+        let mut cnt = 0u32;
+        for dy in -2..=2 {
+            let y = (cy_px + dy).clamp(0, src.height.saturating_sub(1) as i32) as usize;
+            for dx in -2..=2 {
+                let x = (cx_px + dx).clamp(0, src.width.saturating_sub(1) as i32) as usize;
+                let idx = (y * src.width as usize + x) * 4;
+                b_sum += src.bgra_pixels[idx] as u32;
+                g_sum += src.bgra_pixels[idx + 1] as u32;
+                r_sum += src.bgra_pixels[idx + 2] as u32;
+                cnt += 1;
+            }
+        }
+        let rgb = [
+            (r_sum / cnt.max(1)) as u8,
+            (g_sum / cnt.max(1)) as u8,
+            (b_sum / cnt.max(1)) as u8,
+        ];
+        let (temp, tint) = pick_white_balance_from_srgb(rgb);
+        self.adjustment.set_white_balance(temp, tint);
+        self.schedule_live_adjustment_preview(false, cx);
+        self.schedule_debounced_full_res();
+        let kelvin = slider_to_approx_kelvin(temp);
+        self.show_toast(
+            format!("白平衡吸管已校准 · {kelvin}K (色调 {tint:+.0})"),
+            Some(self.palette().accent),
+            cx,
+        );
+        true
+    }
+
+    pub fn focus_text_input(&mut self, target: ActiveTextInput, cx: &mut Context<Self>) {
+        self.active_text_input = target;
+        cx.notify();
+    }
+
+    pub(crate) fn active_text_buffer(&self) -> Option<&RenameTextBuffer> {
+        if self.rename_presence.is_open() {
+            return Some(&self.rename_buffer);
+        }
+        match self.active_text_input {
+            ActiveTextInput::None => None,
+            ActiveTextInput::AiBaseUrl => Some(&self.ai_url_buf),
+            ActiveTextInput::AiApiKey => Some(&self.ai_key_buf),
+            ActiveTextInput::AiModel => Some(&self.ai_model_buf),
+            ActiveTextInput::AiStyleHint => Some(&self.ai_style_buf),
+            ActiveTextInput::AdjustAiPrompt => Some(&self.adjust_prompt_buf),
+        }
+    }
+
+    pub(crate) fn active_text_buffer_mut(&mut self) -> Option<&mut RenameTextBuffer> {
+        if self.rename_presence.is_open() {
+            return Some(&mut self.rename_buffer);
+        }
+        match self.active_text_input {
+            ActiveTextInput::None => None,
+            ActiveTextInput::AiBaseUrl => Some(&mut self.ai_url_buf),
+            ActiveTextInput::AiApiKey => Some(&mut self.ai_key_buf),
+            ActiveTextInput::AiModel => Some(&mut self.ai_model_buf),
+            ActiveTextInput::AiStyleHint => Some(&mut self.ai_style_buf),
+            ActiveTextInput::AdjustAiPrompt => Some(&mut self.adjust_prompt_buf),
+        }
+    }
+
+    pub(crate) fn sync_active_text_input_to_config(&mut self) {
+        if self.rename_presence.is_open() {
+            self.rename_error = validate_windows_stem(self.rename_buffer.text())
+                .err()
+                .map(|e| e.to_string());
+            return;
+        }
+        match self.active_text_input {
+            ActiveTextInput::AiBaseUrl => {
+                self.config.cloud_vision.base_url = self.ai_url_buf.text().trim().to_owned();
+                self.persist_config();
+            }
+            ActiveTextInput::AiApiKey => {
+                self.config.cloud_vision.api_key = self.ai_key_buf.text().trim().to_owned();
+                self.persist_config();
+            }
+            ActiveTextInput::AiModel => {
+                self.config.cloud_vision.model = self.ai_model_buf.text().trim().to_owned();
+                self.persist_config();
+            }
+            ActiveTextInput::AiStyleHint => {
+                self.config.cloud_vision.style_hint = self.ai_style_buf.text().trim().to_owned();
+                self.persist_config();
+            }
+            ActiveTextInput::None | ActiveTextInput::AdjustAiPrompt => {}
+        }
+    }
+
+    pub(crate) fn reload_ai_text_buffers_from_config(&mut self) {
+        self.ai_url_buf.set_text(&self.config.cloud_vision.base_url);
+        self.ai_key_buf.set_text(&self.config.cloud_vision.api_key);
+        self.ai_model_buf.set_text(&self.config.cloud_vision.model);
+        self.ai_style_buf
+            .set_text(&self.config.cloud_vision.style_hint);
+    }
+
     pub fn new(
         launch: LaunchOptions,
         config: AppConfig,
@@ -307,7 +2273,53 @@ impl LumaViewApp {
         let (clipboard_tx, clipboard_rx) = mpsc::channel();
         let (drag_export_tx, drag_export_rx) = mpsc::channel();
 
+        let mut ai_url_buf = RenameTextBuffer::default();
+        ai_url_buf.set_text(&config.cloud_vision.base_url);
+        let mut ai_key_buf = RenameTextBuffer::default();
+        ai_key_buf.set_text(&config.cloud_vision.api_key);
+        let mut ai_model_buf = RenameTextBuffer::default();
+        ai_model_buf.set_text(&config.cloud_vision.model);
+        let mut ai_style_buf = RenameTextBuffer::default();
+        ai_style_buf.set_text(&config.cloud_vision.style_hint);
+
         let mut app = Self {
+            adjustment: crate::adjustment::AdjustmentController::default(),
+            adjust_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
+            adjust_slider_dragging: None,
+            adjust_slider_bounds: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            curve_canvas_bounds: Arc::new(parking_lot::Mutex::new((0.0, 0.0, 260.0, 148.0))),
+            curve_point_dragging: None,
+            adjust_drag_proxy: None,
+            adjust_preview_in_flight: false,
+            adjust_preview_dirty: None,
+            full_res_debounce_at: None,
+            live_histogram: None,
+            live_hist_seq: 0,
+            active_text_input: ActiveTextInput::None,
+            ai_url_buf,
+            ai_key_buf,
+            ai_model_buf,
+            ai_style_buf,
+            adjust_prompt_buf: RenameTextBuffer::default(),
+            ai_key_revealed: false,
+            ai_conn_testing: false,
+            ai_conn_status: None,
+            film_semantic_masks: None,
+            master_film_presets: Vec::new(),
+            master_film_thumbnails: None,
+            film_analysis_in_flight: false,
+            film_thumbnails: None,
+            custom_luts: scan_custom_luts_in_dir(&user_luts_dir()),
+            npu_probe: probe_npu_runtime(),
+            model_pack_status: inspect_model_pack(&ai_models_dir()),
+            model_download_in_flight: false,
+            pro_model_download_in_flight: false,
+            model_download_status: None,
+            denoised_preview_cache: None,
+            denoise_in_flight: None,
+            denoise_status: None,
+            retinex_on_demand_in_flight: false,
+            retinex_status: None,
             focus_handle,
             config,
             state: ViewerState::default(),
@@ -318,7 +2330,10 @@ impl LumaViewApp {
             retired_images: TextureRetirementQueue::new(),
             thumb_images: BoundedThumbAtlas::new(256),
             current_photo: None,
+            pending_full_adjustment: None,
             full_res_frame: None,
+            full_res_source_frame: None,
+            full_res_adjusted_fp: None,
             full_res_requested_for: None,
             zoom_tiles: zoom::ZoomTiles::default(),
             compare_left_photo: None,
@@ -388,6 +2403,7 @@ impl LumaViewApp {
             filmstrip_hovered_index: None,
             filmstrip_thumb_in_flight: HashSet::new(),
             video_auto_hid_filmstrip: false,
+            adjust_auto_hid_filmstrip: false,
             left_arrow_hover: PresenceAnim::closed(),
             right_arrow_hover: PresenceAnim::closed(),
             active_tooltip: None,
@@ -741,7 +2757,15 @@ impl LumaViewApp {
     }
 
     pub fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_modal_tab(self.settings_tab, cx);
+    }
+
+    pub fn open_settings_modal_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
         self.close_menus(cx);
+        self.toast.dismiss();
+        self.settings_tab = tab;
+        self.active_text_input = ActiveTextInput::None;
+        self.reload_ai_text_buffers_from_config();
         self.assoc_statuses = query_association_status(all_supported_extensions());
         self.settings_presence.open();
         cx.notify();
@@ -977,6 +3001,16 @@ impl LumaViewApp {
             );
         }
 
+        if let Some(due) = self.full_res_debounce_at
+            && Instant::now() >= due
+            && self.adjust_slider_dragging.is_none()
+            && self.curve_point_dragging.is_none()
+        {
+            self.full_res_debounce_at = None;
+            self.apply_adjustment_full_background(false, cx);
+            dirty = true;
+        }
+
         dirty |= self.drain_cache_events(cx);
         dirty |= self.update_loading_preview(dirty);
         if dirty {
@@ -1007,6 +3041,7 @@ impl LumaViewApp {
         animating |= self.submenu_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.filmstrip_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.inspector_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.adjust_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.settings_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.shortcuts_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.first_run_presence.tick_with_reduced_motion(dt, rm);
@@ -1151,86 +3186,121 @@ impl LumaViewApp {
             return;
         }
 
-        // If Rename modal is open, route editing keys cleanly (IME composition flows through EntityInputHandler)
-        if self.rename_presence.is_open() {
-            if self.rename_buffer.marked_utf16_range().is_some() {
+        // If Rename modal or any AI/Adjust text input is focused, route editing keys cleanly
+        let is_rename_active = self.rename_presence.is_open();
+        let is_custom_text_active = !is_rename_active
+            && self.active_text_input != ActiveTextInput::None
+            && (self.settings_presence.is_open()
+                || (self.active_text_input == ActiveTextInput::AdjustAiPrompt
+                    && self.adjust_presence.is_open()));
+
+        if is_rename_active || is_custom_text_active {
+            if self
+                .active_text_buffer()
+                .is_some_and(|b| b.marked_utf16_range().is_some())
+            {
                 cx.propagate();
                 return;
             }
             match key {
                 "escape" => {
                     cx.stop_propagation();
-                    self.rename_presence.close();
+                    if is_rename_active {
+                        self.rename_presence.close();
+                    } else {
+                        self.active_text_input = ActiveTextInput::None;
+                    }
                     cx.notify();
                 }
                 "enter" => {
                     cx.stop_propagation();
-                    self.confirm_rename(cx);
+                    if is_rename_active {
+                        self.confirm_rename(cx);
+                    } else if self.active_text_input == ActiveTextInput::AdjustAiPrompt {
+                        self.active_text_input = ActiveTextInput::None;
+                        self.run_smart_color_current(cx);
+                    } else {
+                        self.sync_active_text_input_to_config();
+                        self.active_text_input = ActiveTextInput::None;
+                        cx.notify();
+                    }
                 }
                 "a" if ctrl => {
                     cx.stop_propagation();
-                    self.rename_buffer.select_all();
+                    if let Some(buf) = self.active_text_buffer_mut() {
+                        buf.select_all();
+                    }
                     cx.notify();
                 }
                 "c" if ctrl => {
                     cx.stop_propagation();
-                    let sel = if self.rename_buffer.has_selection() {
-                        self.rename_buffer.selected_text().to_owned()
-                    } else {
-                        self.rename_buffer.text().to_owned()
-                    };
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(sel);
+                    if let Some(buf) = self.active_text_buffer() {
+                        let sel = if buf.has_selection() {
+                            buf.selected_text().to_owned()
+                        } else {
+                            buf.text().to_owned()
+                        };
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(sel);
+                        }
                     }
                 }
                 "x" if ctrl => {
                     cx.stop_propagation();
-                    if self.rename_buffer.has_selection() {
-                        let sel = self.rename_buffer.selected_text().to_owned();
+                    if let Some(buf) = self.active_text_buffer_mut()
+                        && buf.has_selection()
+                    {
+                        let sel = buf.selected_text().to_owned();
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             let _ = cb.set_text(sel);
                         }
-                        self.rename_buffer.backspace();
-                        self.rename_error = validate_windows_stem(self.rename_buffer.text())
-                            .err()
-                            .map(|e| e.to_string());
+                        buf.backspace();
+                        self.sync_active_text_input_to_config();
                         cx.notify();
                     }
                 }
                 "backspace" => {
                     cx.stop_propagation();
-                    self.rename_buffer.backspace();
-                    self.rename_error = validate_windows_stem(self.rename_buffer.text())
-                        .err()
-                        .map(|e| e.to_string());
+                    if let Some(buf) = self.active_text_buffer_mut() {
+                        buf.backspace();
+                    }
+                    self.sync_active_text_input_to_config();
                     cx.notify();
                 }
                 "delete" => {
                     cx.stop_propagation();
-                    self.rename_buffer.delete_forward();
-                    self.rename_error = validate_windows_stem(self.rename_buffer.text())
-                        .err()
-                        .map(|e| e.to_string());
+                    if let Some(buf) = self.active_text_buffer_mut() {
+                        buf.delete_forward();
+                    }
+                    self.sync_active_text_input_to_config();
                     cx.notify();
                 }
                 "left" => {
                     cx.stop_propagation();
-                    self.rename_buffer.move_left_ext(shift);
+                    if let Some(buf) = self.active_text_buffer_mut() {
+                        buf.move_left_ext(shift);
+                    }
                     cx.notify();
                 }
                 "right" => {
                     cx.stop_propagation();
-                    self.rename_buffer.move_right_ext(shift);
+                    if let Some(buf) = self.active_text_buffer_mut() {
+                        buf.move_right_ext(shift);
+                    }
                     cx.notify();
                 }
                 "home" => {
                     cx.stop_propagation();
-                    self.rename_buffer.move_home_ext(shift);
+                    if let Some(buf) = self.active_text_buffer_mut() {
+                        buf.move_home_ext(shift);
+                    }
                     cx.notify();
                 }
                 "end" => {
                     cx.stop_propagation();
-                    self.rename_buffer.move_end_ext(shift);
+                    if let Some(buf) = self.active_text_buffer_mut() {
+                        buf.move_end_ext(shift);
+                    }
                     cx.notify();
                 }
                 "v" if ctrl => {
@@ -1238,10 +3308,11 @@ impl LumaViewApp {
                     if let Ok(mut cb) = arboard::Clipboard::new()
                         && let Ok(text) = cb.get_text()
                     {
-                        self.rename_buffer.insert_str(&text);
-                        self.rename_error = validate_windows_stem(self.rename_buffer.text())
-                            .err()
-                            .map(|e| e.to_string());
+                        let cleaned = text.replace(['\r', '\n'], " ");
+                        if let Some(buf) = self.active_text_buffer_mut() {
+                            buf.insert_str(&cleaned);
+                        }
+                        self.sync_active_text_input_to_config();
                         cx.notify();
                     }
                 }
@@ -1290,7 +3361,10 @@ impl LumaViewApp {
                 self.navigate_to(self.state.entries.len() - 1, false, cx);
             }
             "escape" => {
-                if self.settings_presence.is_open() {
+                if self.adjustment.wb_eyedropper_active {
+                    self.adjustment.wb_eyedropper_active = false;
+                } else if self.settings_presence.is_open() {
+                    self.active_text_input = ActiveTextInput::None;
                     self.settings_presence.close();
                 } else if self.first_run_presence.is_open() {
                     self.config.first_run_prompt_completed = true;
@@ -1298,6 +3372,10 @@ impl LumaViewApp {
                     self.first_run_presence.close();
                 } else if self.menu_presence.is_open() {
                     self.close_menus(cx);
+                } else if self.adjustment.export_popover_open {
+                    self.adjustment.export_popover_open = false;
+                } else if self.adjust_presence.is_open() {
+                    self.close_adjust_drawer(cx);
                 } else if self.inspector_presence.is_open() {
                     self.inspector_presence.close();
                 } else if self.state.compare.is_some() {
@@ -1307,6 +3385,18 @@ impl LumaViewApp {
                     self.is_fullscreen = false;
                 }
                 cx.notify();
+            }
+            "z" if ctrl && !shift && has_photo && !is_video && self.adjust_presence.is_open() => {
+                self.undo_adjustment(cx);
+            }
+            "z" if ctrl && shift && has_photo && !is_video && self.adjust_presence.is_open() => {
+                self.redo_adjustment(cx);
+            }
+            "y" if ctrl && has_photo && !is_video && self.adjust_presence.is_open() => {
+                self.redo_adjustment(cx);
+            }
+            "\\" if !ctrl && has_photo && !is_video && self.adjust_presence.is_open() => {
+                self.toggle_adjust_compare_original(cx);
             }
             "h" if !ctrl && has_photo && !is_video => {
                 self.apply_transform_action(|t| t.toggle_flip_h(), "flip_h", cx);
@@ -1334,11 +3424,18 @@ impl LumaViewApp {
             "-" if has_photo && !is_video => self.step_zoom_button(false, cx),
             "space" | "t" if has_photo && !is_video => self.cycle_active_layer(cx),
             "i" if has_photo => {
+                if !self.inspector_presence.is_open() {
+                    self.close_adjust_drawer(cx);
+                }
                 self.inspector_presence.toggle();
                 cx.notify();
             }
+            "a" if !ctrl && has_photo => {
+                self.toggle_adjust_drawer(cx);
+            }
             "g" if has_photo => {
                 self.video_auto_hid_filmstrip = false;
+                self.adjust_auto_hid_filmstrip = false;
                 self.filmstrip_presence.toggle();
                 self.config.show_filmstrip = self.filmstrip_presence.is_open();
                 self.persist_config();
@@ -1469,7 +3566,7 @@ impl Focusable for LumaViewApp {
 
 impl EntityInputHandler for LumaViewApp {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.rename_presence.is_open()
+        self.active_text_buffer().is_some()
     }
 
     fn text_for_range(
@@ -1479,7 +3576,8 @@ impl EntityInputHandler for LumaViewApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let (text, adj) = self.rename_buffer.text_for_utf16_range(range);
+        let buf = self.active_text_buffer()?;
+        let (text, adj) = buf.text_for_utf16_range(range);
         *adjusted_range = Some(adj);
         Some(text)
     }
@@ -1490,8 +3588,9 @@ impl EntityInputHandler for LumaViewApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        let buf = self.active_text_buffer()?;
         Some(UTF16Selection {
-            range: self.rename_buffer.selected_utf16_range(),
+            range: buf.selected_utf16_range(),
             reversed: false,
         })
     }
@@ -1501,12 +3600,14 @@ impl EntityInputHandler for LumaViewApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.rename_buffer.marked_utf16_range()
+        self.active_text_buffer()?.marked_utf16_range()
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.rename_buffer.unmark();
-        cx.notify();
+        if let Some(buf) = self.active_text_buffer_mut() {
+            buf.unmark();
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -1516,13 +3617,11 @@ impl EntityInputHandler for LumaViewApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.rename_presence.is_open() {
+        let Some(buf) = self.active_text_buffer_mut() else {
             return;
-        }
-        self.rename_buffer.replace_text_utf16(range, text);
-        self.rename_error = validate_windows_stem(self.rename_buffer.text())
-            .err()
-            .map(|e| e.to_string());
+        };
+        buf.replace_text_utf16(range, text);
+        self.sync_active_text_input_to_config();
         cx.notify();
     }
 
@@ -1534,14 +3633,11 @@ impl EntityInputHandler for LumaViewApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.rename_presence.is_open() {
+        let Some(buf) = self.active_text_buffer_mut() else {
             return;
-        }
-        self.rename_buffer
-            .replace_and_mark_utf16(range, new_text, new_selected_range);
-        self.rename_error = validate_windows_stem(self.rename_buffer.text())
-            .err()
-            .map(|e| e.to_string());
+        };
+        buf.replace_and_mark_utf16(range, new_text, new_selected_range);
+        self.sync_active_text_input_to_config();
         cx.notify();
     }
 
@@ -1561,7 +3657,7 @@ impl EntityInputHandler for LumaViewApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.rename_buffer.utf16_len())
+        Some(self.active_text_buffer().map_or(0, RenameTextBuffer::utf16_len))
     }
 
     fn set_selected_text_range(
@@ -1570,12 +3666,14 @@ impl EntityInputHandler for LumaViewApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rename_buffer.set_selected_utf16_range(range_utf16);
-        cx.notify();
+        if let Some(buf) = self.active_text_buffer_mut() {
+            buf.set_selected_utf16_range(range_utf16);
+            cx.notify();
+        }
     }
 
     fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
-        Some(self.rename_buffer.utf16_len())
+        Some(self.active_text_buffer().map_or(0, RenameTextBuffer::utf16_len))
     }
 }
 
@@ -1636,9 +3734,10 @@ impl Render for LumaViewApp {
         } else {
             0.0
         };
-        let inspector_w = self.inspector_presence.progress() * 326.0;
+        let right_drawer_w =
+            (self.inspector_presence.progress() + self.adjust_presence.progress()) * 326.0;
         self.canvas_size = (
-            (vp_w - inspector_w).max(240.0),
+            (vp_w - right_drawer_w).max(240.0),
             (vp_h - top_h - bottom_h - filmstrip_h).max(200.0),
         );
 
@@ -1653,11 +3752,15 @@ impl Render for LumaViewApp {
             && self.state.compare.is_none()
             && self.current_photo.is_some()
             && self.video_hud_presence.should_render();
+        let adjust_pill_visible = self.adjust_presence.is_open()
+            && self.current_video_path().is_none()
+            && self.current_photo.is_some()
+            && !modal_overlay_visible;
         let bottom_toast_offset = compute_toast_bottom_offset(
             show_chrome && self.filmstrip_presence.should_render() && !self.state.entries.is_empty(),
             filmstrip_h,
             video_controls_visible,
-        );
+        ) + if adjust_pill_visible { 46.0 } else { 0.0 };
 
         // Compute optional floating hover tooltip (anchored cleanly without overlapping thumbnails!)
         enum FloatingTip {
@@ -1720,7 +3823,10 @@ impl Render for LumaViewApp {
             None
         };
 
-        let root_hand_cursor = self.slider_dragging || self.filmstrip_scrollbar_dragging;
+        let root_hand_cursor = self.slider_dragging
+            || self.filmstrip_scrollbar_dragging
+            || self.adjust_slider_dragging.is_some()
+            || self.curve_point_dragging.is_some();
 
         div()
             .id("lumaview-root")
@@ -1764,6 +3870,16 @@ impl Render for LumaViewApp {
                         }
                         cx.notify();
                     }
+                }
+
+                // 0. Adjustment drawer slider & tone curve scrubbing
+                if let Some(pt_idx) = this.curve_point_dragging {
+                    this.update_curve_point_from_pos(pt_idx, x, y, cx);
+                    return;
+                }
+                if let Some(action) = this.adjust_slider_dragging {
+                    this.update_adjust_slider_from_x(action, x, cx);
+                    return;
                 }
 
                 // 1. Filmstrip bottom scrollbar dragging
@@ -1909,6 +4025,8 @@ impl Render for LumaViewApp {
                         && this.can_pan_current_photo();
                     let was_filmstrip_pan = this.filmstrip_dragging
                         && this.filmstrip_drag_intent == FilmstripDragIntent::PanStrip;
+                    let finished_slider_action = this.adjust_slider_dragging.take();
+                    let finished_curve_drag = this.curve_point_dragging.take().is_some();
                     this.double_click_tracker.on_mouse_up(Instant::now());
                     this.canvas_dragging = false;
                     this.drag_origin = None;
@@ -1919,6 +4037,12 @@ impl Render for LumaViewApp {
                     this.filmstrip_scrollbar_dragging = false;
                     this.filmstrip_drag_origin = None;
                     this.filmstrip_drag_entry = None;
+                    if let Some(action) = finished_slider_action {
+                        this.after_adjust_slider_committed(action, cx);
+                    } else if finished_curve_drag {
+                        this.schedule_live_adjustment_preview(false, cx);
+                        this.schedule_debounced_full_res();
+                    }
                     if was_panning {
                         this.finish_pan_drag(cx);
                     }
@@ -1960,6 +4084,22 @@ impl Render for LumaViewApp {
                     .child(self.render_canvas(&palette, cx))
                     .when(self.inspector_presence.should_render(), |el| {
                         el.child(self.render_inspector(&palette, cx))
+                    })
+                    .when(self.adjust_presence.should_render(), |el| {
+                        el.child(self.render_adjust_drawer(&palette, cx))
+                    })
+                    .when(adjust_pill_visible, |el| {
+                        let right_w = 336.0 * self.adjust_presence.progress();
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(14.0))
+                                .left_0()
+                                .right(px(right_w))
+                                .flex()
+                                .justify_center()
+                                .child(self.render_canvas_adjust_pill(&palette, cx)),
+                        )
                     }),
             )
             // 3. Bottom draggable virtualized floating filmstrip dock
@@ -1971,18 +4111,27 @@ impl Render for LumaViewApp {
             )
             // 4. Bottom 42px status & zoom control bar (auto-hides in F11 fullscreen)
             .when(show_chrome, |el| el.child(self.render_statusbar(&palette, cx)))
-            // 5. Floating animated Toast / OSD capsule (below menus when no modal is open)
+            // 5. Floating animated Toast / OSD capsule (centered strictly over the canvas,
+            //    excluding any open right drawer so it never overlaps the Save button!)
             .when_some(
                 (!modal_overlay_visible)
                     .then(|| self.toast.render(&palette))
                     .flatten(),
                 |el, toast_pill| {
+                    let right_drawer_w = if self.adjust_presence.should_render() {
+                        336.0 * self.adjust_presence.progress()
+                    } else if self.inspector_presence.should_render() {
+                        300.0 * self.inspector_presence.progress()
+                    } else {
+                        0.0
+                    };
                     el.child(
                         div()
                             .absolute()
                             .bottom(px(bottom_toast_offset))
                             .left_0()
-                            .right_0()
+                            .right(px(right_drawer_w))
+                            .px(px(16.0))
                             .flex()
                             .justify_center()
                             .child(toast_pill),
@@ -2032,8 +4181,10 @@ impl Render for LumaViewApp {
                 let (label, shortcut, anchor_x, top_y) = match tip {
                     FloatingTip::Button { label, shortcut } => {
                         let (px_x, px_y) = self.pointer_pos;
-                        let ty = if px_y < 76.0 {
-                            (px_y + 22.0).min(vp_h - 36.0)
+                        // Keep tooltips below cursor across both titlebar AND right-drawer top bar
+                        // so hovering "智能调色" never covers the drawer's "调色" title/status header!
+                        let ty = if px_y < 156.0 {
+                            (px_y + 24.0).min(vp_h - 36.0)
                         } else {
                             (px_y - 42.0).max(54.0)
                         };

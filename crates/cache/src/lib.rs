@@ -17,6 +17,7 @@ use crate::scheduler::{
 };
 use crate::thumbnails::ThumbnailState;
 use lumaview_codec::{DecodedFrame, analyze::HistogramData, metadata::PhotoMetadata};
+use lumaview_adjust::{AdjustmentFingerprint, AdjustmentParams};
 use lumaview_core::formats::{FormatKind, classify_path};
 use lumaview_core::scanner::{ActiveLayer, PhotoEntry};
 use parking_lot::Mutex;
@@ -46,6 +47,9 @@ pub struct CacheKey {
     pub size_bytes: u64,
     pub tier: ResolutionTier,
     pub true_raw: bool,
+    /// Non-identity adjustment fingerprints live in a separate cache namespace.
+    /// Keeping this in the key prevents adjusted previews from replacing source frames.
+    pub adjustment: AdjustmentFingerprint,
 }
 
 impl CacheKey {
@@ -62,7 +66,17 @@ impl CacheKey {
             size_bytes,
             tier,
             true_raw,
+            adjustment: AdjustmentFingerprint::IDENTITY,
         }
+    }
+
+    pub fn with_adjustment(mut self, fingerprint: AdjustmentFingerprint) -> Self {
+        self.adjustment = fingerprint;
+        self
+    }
+
+    pub fn is_adjusted(&self) -> bool {
+        !self.adjustment.is_identity()
     }
 }
 
@@ -265,6 +279,47 @@ impl CacheEngine {
 
     pub fn get_cached_display(&self, key: &CacheKey) -> Option<Arc<DecodedFrame>> {
         self.display.lock().memory.get(key)
+    }
+
+    /// Inserts a rendered adjustment result into the same byte-budgeted L2 cache.
+    /// The adjustment fingerprint is part of the key, so source and adjusted frames never collide.
+    pub fn put_adjusted_frame(&self, key: CacheKey, frame: Arc<DecodedFrame>) {
+        if !key.is_adjusted() {
+            return;
+        }
+        self.display.lock().memory.insert(key, frame);
+    }
+
+    pub fn get_adjusted_frame(&self, key: &CacheKey) -> Option<Arc<DecodedFrame>> {
+        if !key.is_adjusted() {
+            return None;
+        }
+        self.display.lock().memory.get(key)
+    }
+
+    pub fn get_adjustment_params(
+        &self,
+        path: &Path,
+        size_bytes: u64,
+        mtime_secs: u64,
+    ) -> Result<Option<AdjustmentParams>, String> {
+        self.disk
+            .as_ref()
+            .map(|disk| disk.get_adjustment_params(path, size_bytes, mtime_secs))
+            .unwrap_or(Ok(None))
+    }
+
+    pub fn put_adjustment_params(
+        &self,
+        path: &Path,
+        size_bytes: u64,
+        mtime_secs: u64,
+        params: &AdjustmentParams,
+    ) -> Result<(), String> {
+        self.disk
+            .as_ref()
+            .ok_or_else(|| "磁盘缓存不可用".to_string())?
+            .put_adjustment_params(path, size_bytes, mtime_secs, params)
     }
 
     pub fn get_thumbnail(&self, path: &PathBuf) -> Option<Arc<DecodedFrame>> {

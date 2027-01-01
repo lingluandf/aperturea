@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 lumaview-core.workspace = true
+lumaview-adjust.workspace = true
 lumaview-codec.workspace = true
 lumaview-cache.workspace = true
 lumaview-platform-win.workspace = true
@@ -35,4 +36,6 @@ smallvec.workspace = true
 winresource.workspace = true
 
 [dev-dependencies]
+lumaview-adjust.workspace = true
+lumaview-codec.workspace = true
 tempfile.workspace = true

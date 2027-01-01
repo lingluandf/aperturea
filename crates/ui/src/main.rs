@@ -107,7 +107,7 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
             titlebar: Some(TitlebarOptions {
-                title: Some("LumaView".into()),
+                title: Some("Aperturea".into()),
                 appears_transparent: true,
                 traffic_light_position: None,
             }),

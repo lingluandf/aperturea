@@ -108,6 +108,18 @@ impl LumaViewApp {
         self.start_async_scan(dir, target_file, false, cx);
     }
 
+    /// Quietly refreshes the current folder after an in-folder copy export while
+    /// keeping the active photo texture pinned on screen without flashing.
+    pub fn rescan_preserving_current(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.current_dir.clone() else {
+            return;
+        };
+        let target_file = self
+            .active_entry()
+            .map(|entry| entry.path_for_layer(self.state.active_layer).to_path_buf());
+        self.start_async_scan(dir, target_file, true, cx);
+    }
+
     fn start_async_scan(
         &mut self,
         dir: PathBuf,

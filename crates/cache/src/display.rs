@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 impl ResolutionTier {
-    pub(super) fn from_edge(edge: u32) -> Self {
+    pub fn from_edge(edge: u32) -> Self {
         match edge {
             0 => Self::FullRes,
             n => Self::DisplayProxy(n),

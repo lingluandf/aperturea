@@ -4,11 +4,12 @@
 use gpui::prelude::*;
 use gpui::{Context, ElementInputHandler, MouseButton, canvas, div, px};
 use lumaview_core::config::{
-    PairedDeletePolicy, PairedDragPolicy, StandaloneRawDragPolicy, ThemeMode,
+    AdjustmentExportFormat, AdjustmentSaveMode, AiAcceleratorMode, PairedDeletePolicy,
+    PairedDragPolicy, SmartColorEngine, StandaloneRawDragPolicy, ThemeMode,
 };
 use lumaview_core::formats::all_supported_extensions;
 
-use crate::app::{AssocPreset, LumaViewApp};
+use crate::app::{ActiveTextInput, AssocPreset, LumaViewApp};
 use crate::components::button::{
     danger_button, icon_button, pill_button, primary_button, svg_icon, tab_button,
 };
@@ -448,7 +449,7 @@ impl LumaViewApp {
                         "点击上方按钮会直接写入本机关联与右键「打开方式」并立即生效（不强跳系统设置）；仅在 JPG/MP4 等被系统旧默认锁定时，才需按需点选系统默认应用页切换。".into(),
                     ))
             }
-            _ => {
+            3 => {
                 // Tab 3: Appearance & Motion
                 div()
                     .flex()
@@ -562,6 +563,63 @@ impl LumaViewApp {
                                 }))
                             })),
                     )
+                    .child(section_title("调色副本保存与导出偏好（绝不覆盖原片）"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .children([
+                                (AdjustmentSaveMode::AskEveryTime, "每次弹出另存为对话框"),
+                                (AdjustmentSaveMode::Desktop, "直接保存到桌面"),
+                                (AdjustmentSaveMode::Subfolder, "在原图目录新建子文件夹保存"),
+                            ].into_iter().map(|(mode, label)| {
+                                let selected = self.config.adjustment_save_mode == mode;
+                                pill_button(
+                                    ("set-adj-save-mode", mode as usize),
+                                    label,
+                                    selected.then_some(icons::ICON_CHECK),
+                                    None,
+                                    selected,
+                                    palette,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.config.adjustment_save_mode = mode;
+                                    this.persist_config();
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .child(hint_text(format!(
+                        "子文件夹默认名称：「{}」；同名导出自动追加 _1/_2，RAW 始终导出全分辨率副本。",
+                        self.config.sanitized_adjustment_subfolder()
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .children([
+                                (AdjustmentExportFormat::Jpeg, "默认导出 JPG（质量 95）"),
+                                (AdjustmentExportFormat::Png, "默认导出 PNG（无损）"),
+                                (AdjustmentExportFormat::Tiff, "默认导出 TIFF（无损）"),
+                            ].into_iter().map(|(fmt, label)| {
+                                let selected = self.config.adjustment_export_format == fmt;
+                                pill_button(
+                                    ("set-adj-export-fmt", fmt as usize),
+                                    label,
+                                    selected.then_some(icons::ICON_CHECK),
+                                    None,
+                                    selected,
+                                    palette,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.config.adjustment_export_format = fmt;
+                                    this.persist_config();
+                                    cx.notify();
+                                }))
+                            })),
+                    )
                     .child(section_title("诊断与帮助"))
                     .child(
                         div()
@@ -598,6 +656,570 @@ impl LumaViewApp {
                             ),
                     )
             }
+            _ => {
+                // Tab 4: Smart Color Engine & OpenAI-Compatible Cloud Vision LLM
+                let active_accent_text = if palette.is_dark {
+                    gpui::rgb(0x8AB8FF)
+                } else {
+                    palette.accent
+                };
+                let engine = self.config.smart_color_engine;
+
+                let engine_card = |id: &'static str,
+                                   title: &'static str,
+                                   badge: &'static str,
+                                   pro: &'static str,
+                                   con: &'static str,
+                                   target: SmartColorEngine| {
+                    let sel = engine == target;
+                    let hover_bg = palette.pill_hover;
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .p(px(11.0))
+                        .rounded(px(9.0))
+                        .cursor_pointer()
+                        .bg(if sel {
+                            gpui::Hsla::from(palette.accent_soft)
+                        } else {
+                            gpui::Hsla::from(palette.canvas_bg)
+                        })
+                        .border_1()
+                        .border_color(if sel {
+                            palette.accent
+                        } else {
+                            palette.border
+                        })
+                        .hover(move |s| s.bg(hover_bg))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(if sel {
+                                            active_accent_text
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(palette.pill_bg)
+                                        .text_size(px(10.0))
+                                        .text_color(palette.text_secondary)
+                                        .child(badge),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_secondary)
+                                .child(pro),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.text_muted)
+                                .child(con),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.config.smart_color_engine = target;
+                            this.config.smart_color_engine_chosen = true;
+                            this.persist_config();
+                            cx.notify();
+                        }))
+                };
+
+                let render_field = |id: &'static str,
+                                    label: &'static str,
+                                    placeholder: &'static str,
+                                    target: ActiveTextInput,
+                                    buf: &crate::interaction::RenameTextBuffer,
+                                    masked: bool| {
+                    let focused = self.active_text_input == target;
+                    let raw_text = buf.text();
+                    let is_empty = raw_text.is_empty();
+                    let focus_handle = self.focus_handle.clone();
+                    let view_entity = cx.entity();
+
+                    let display_el = if is_empty && !focused {
+                        div()
+                            .text_color(palette.text_muted)
+                            .truncate()
+                            .child(placeholder)
+                    } else if masked && !focused {
+                        let dots = "•".repeat(raw_text.chars().count().clamp(6, 28));
+                        div().text_color(palette.text_primary).child(dots)
+                    } else if masked && focused {
+                        let dots = "•".repeat(raw_text.chars().count().min(36));
+                        div()
+                            .flex()
+                            .items_center()
+                            .text_color(palette.text_primary)
+                            .child(dots)
+                            .child(div().w(px(1.5)).h(px(15.0)).bg(palette.accent))
+                    } else {
+                        let (b, s, a) = buf.visual_segments();
+                        let bs = b.to_owned();
+                        let ss = s.to_owned();
+                        let as_ = a.to_owned();
+                        let has_s = !ss.is_empty();
+                        div()
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .text_color(palette.text_primary)
+                            .when(!bs.is_empty(), |e| e.child(bs))
+                            .when(has_s, |e| {
+                                e.child(
+                                    div()
+                                        .px(px(2.0))
+                                        .rounded(px(3.0))
+                                        .bg(palette.accent)
+                                        .text_color(gpui::rgb(0xFFFFFF))
+                                        .child(ss),
+                                )
+                            })
+                            .when(focused && !has_s, |e| {
+                                e.child(div().w(px(1.5)).h(px(15.0)).bg(palette.accent))
+                            })
+                            .when(!as_.is_empty(), |e| e.child(as_))
+                    };
+
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_secondary)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .id(id)
+                                .relative()
+                                .w_full()
+                                .h(px(32.0))
+                                .px(px(10.0))
+                                .rounded(px(7.0))
+                                .overflow_hidden()
+                                .bg(palette.canvas_bg)
+                                .border_1()
+                                .border_color(if focused {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                })
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.0))
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        this.active_text_input = target;
+                                        if let Some(b) = this.active_text_buffer_mut() {
+                                            if ev.click_count >= 2 {
+                                                b.select_all();
+                                            } else {
+                                                b.clear_selection();
+                                                b.move_end();
+                                            }
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .when(focused, |el| {
+                                    el.child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, window, cx| {
+                                                window.handle_input(
+                                                    &focus_handle,
+                                                    ElementInputHandler::new(bounds, view_entity),
+                                                    cx,
+                                                );
+                                            },
+                                        )
+                                        .absolute()
+                                        .inset_0(),
+                                    )
+                                })
+                                .child(display_el),
+                        )
+                };
+
+                let preset_chip = |id: &'static str,
+                                   label: &'static str,
+                                   url: &'static str,
+                                   model: &'static str| {
+                    pill_button(
+                        id,
+                        label,
+                        None,
+                        None,
+                        self.config.cloud_vision.model.eq_ignore_ascii_case(model),
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.config.cloud_vision.base_url = url.to_owned();
+                        this.config.cloud_vision.model = model.to_owned();
+                        this.config.smart_color_engine = SmartColorEngine::CloudVisionLlm;
+                        this.config.smart_color_engine_chosen = true;
+                        this.reload_ai_text_buffers_from_config();
+                        this.persist_config();
+                        cx.notify();
+                    }))
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .pb(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(section_title("智能调色引擎"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(engine_card(
+                                        "set-eng-lut",
+                                        "本地 AI 大师（NPU / GPU）",
+                                        "推荐默认",
+                                        "优：离线免费，NPU/显卡毫秒全工具精修",
+                                        "缺：不支持自由长文本审美指令",
+                                        SmartColorEngine::LocalAdaptiveLut,
+                                    ))
+                                    .child(engine_card(
+                                        "set-eng-vlm",
+                                        "云端视觉大模型（OpenAI 兼容）",
+                                        "自填 Key",
+                                        "优：懂画面语义与文字审美指令",
+                                        "缺：需联网配 Key，耗时数秒",
+                                        SmartColorEngine::CloudVisionLlm,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(section_title("本地 NPU / GPU（DirectML）硬件加速与模型包（免打包）"))
+                            .child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(palette.surface_elevated)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text_primary)
+                                            .truncate()
+                                            .child(self.npu_probe.runtime_summary.clone()),
+                                    )
+                                    .child({
+                                        let cur_acc = self.config.effective_ai_accelerator();
+                                        let acc_modes = [
+                                            AiAcceleratorMode::Auto,
+                                            AiAcceleratorMode::PreferNpu,
+                                            AiAcceleratorMode::PreferGpu,
+                                            AiAcceleratorMode::CpuOnly,
+                                        ];
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(palette.text_muted)
+                                                    .child("算力调度："),
+                                            )
+                                            .children(acc_modes.into_iter().enumerate().map(
+                                                |(idx, mode)| {
+                                                    let active = cur_acc == mode;
+                                                    pill_button(
+                                                        match idx {
+                                                            0 => "btn-acc-auto",
+                                                            1 => "btn-acc-npu",
+                                                            2 => "btn-acc-gpu",
+                                                            _ => "btn-acc-cpu",
+                                                        },
+                                                        mode.label_zh(),
+                                                        None,
+                                                        None,
+                                                        active,
+                                                        palette,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.config.ai_accelerator = mode;
+                                                        this.config.npu_ai_enabled =
+                                                            mode != AiAcceleratorMode::CpuOnly;
+                                                        this.persist_config();
+                                                        this.film_semantic_masks = None;
+                                                        this.master_film_presets.clear();
+                                                        this.master_film_thumbnails = None;
+                                                        if this.adjust_presence.is_open() {
+                                                            this.refresh_film_gallery_for_current_photo(cx);
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                },
+                                            ))
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(palette.text_secondary)
+                                            .truncate()
+                                            .child(format!(
+                                                "基础包：{}/{}（{:.1} MB）· NPU Pro 专业包：{}/{}（{:.0} MB · 景深/发丝抠图/暗光/审美/AI降噪）",
+                                                self.model_pack_status.installed_count,
+                                                self.model_pack_status.total_count,
+                                                self.model_pack_status.installed_bytes as f64
+                                                    / (1024.0 * 1024.0),
+                                                self.model_pack_status.pro_installed_count,
+                                                self.model_pack_status.pro_total_count,
+                                                self.model_pack_status.pro_installed_bytes as f64
+                                                    / (1024.0 * 1024.0),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                pill_button(
+                                                    "btn-set-dl-models",
+                                                    if self.model_download_in_flight {
+                                                        "基础包下载中…"
+                                                    } else if self.model_pack_status.is_complete() {
+                                                        "基础包已就绪"
+                                                    } else {
+                                                        "下载基础包 (27MB)"
+                                                    },
+                                                    None,
+                                                    None,
+                                                    !self.model_pack_status.is_complete(),
+                                                    palette,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.download_local_ai_models(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                pill_button(
+                                                    "btn-set-dl-pro-models",
+                                                    if self.pro_model_download_in_flight {
+                                                        "Pro 包下载/预热中…"
+                                                    } else if self.model_pack_status.is_pro_complete()
+                                                    {
+                                                        "NPU Pro 包已就绪（预热缓存）"
+                                                    } else {
+                                                        "一键下载 NPU Pro 包 (199MB)"
+                                                    },
+                                                    None,
+                                                    None,
+                                                    !self.model_pack_status.is_pro_complete(),
+                                                    palette,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.download_pro_ai_models(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                pill_button(
+                                                    "btn-set-open-models-dir",
+                                                    "模型目录",
+                                                    None,
+                                                    None,
+                                                    false,
+                                                    palette,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_ai_models_folder(cx);
+                                                })),
+                                            ),
+                                    )
+                                    .when_some(self.model_download_status.as_ref(), |el, status| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(active_accent_text)
+                                                .truncate()
+                                                .child(status.clone()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(section_title(
+                                "云端视觉模型配置（OpenAI 兼容格式 · 默认 DeepSeek，支持任意兼容接口）",
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .child(preset_chip(
+                                        "ai-pre-deepseek",
+                                        "DeepSeek Flash",
+                                        "https://api.deepseek.com/v1",
+                                        "deepseek-flash",
+                                    ))
+                                    .child(preset_chip(
+                                        "ai-pre-qwen",
+                                        "通义千问 Qwen-VL",
+                                        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                                        "qwen-vl-max",
+                                    ))
+                                    .child(preset_chip(
+                                        "ai-pre-glm",
+                                        "智谱 GLM-4V Flash",
+                                        "https://open.bigmodel.cn/api/paas/v4",
+                                        "glm-4v-flash",
+                                    ))
+                                    .child(preset_chip(
+                                        "ai-pre-ollama",
+                                        "本机 Ollama",
+                                        "http://127.0.0.1:11434/v1",
+                                        "qwen2.5vl:7b",
+                                    )),
+                            )
+                            .child(render_field(
+                                "ai-input-url",
+                                "API Base URL（OpenAI 兼容接口地址）",
+                                "https://api.deepseek.com/v1",
+                                ActiveTextInput::AiBaseUrl,
+                                &self.ai_url_buf,
+                                false,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().child(render_field(
+                                        "ai-input-key",
+                                        "API Key（点击后可直接 Ctrl+V 粘贴，仅存本机）",
+                                        "sk-...（本机 Ollama 可留空）",
+                                        ActiveTextInput::AiApiKey,
+                                        &self.ai_key_buf,
+                                        !self.ai_key_revealed,
+                                    )))
+                                    .child(
+                                        pill_button(
+                                            "ai-toggle-key-vis",
+                                            if self.ai_key_revealed { "隐藏" } else { "显示" },
+                                            None,
+                                            None,
+                                            self.ai_key_revealed,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ai_key_revealed = !this.ai_key_revealed;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().min_w_0().child(render_field(
+                                        "ai-input-model",
+                                        "视觉模型名称 (Model)",
+                                        "deepseek-flash",
+                                        ActiveTextInput::AiModel,
+                                        &self.ai_model_buf,
+                                        false,
+                                    )))
+                                    .child(div().flex_1().min_w_0().child(render_field(
+                                        "ai-input-style",
+                                        "默认调色风格偏好（可选）",
+                                        "如：自然通透，保护肤色",
+                                        ActiveTextInput::AiStyleHint,
+                                        &self.ai_style_buf,
+                                        false,
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        pill_button(
+                                            "btn-test-ai-conn",
+                                            if self.ai_conn_testing {
+                                                "测试中…"
+                                            } else {
+                                                "测试连接"
+                                            },
+                                            None,
+                                            None,
+                                            false,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.test_cloud_vision_connection(cx);
+                                        })),
+                                    )
+                                    .when_some(self.ai_conn_status.as_ref(), |el, (ok, msg)| {
+                                        el.child(
+                                            div()
+                                                .flex_1()
+                                                .text_size(px(11.5))
+                                                .text_color(if *ok {
+                                                    active_accent_text
+                                                } else {
+                                                    palette.danger_hover
+                                                })
+                                                .truncate()
+                                                .child(msg.clone()),
+                                        )
+                                    }),
+                            )
+                            .child(hint_text(
+                                "隐私保护：云端审图仅发送 ≤1024px 压缩预览图并剥离 EXIF/GPS 隐私信息，内置高光防过曝护栏。".into(),
+                            )),
+                    )
+            }
         };
 
         div()
@@ -611,6 +1233,7 @@ impl LumaViewApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.active_text_input = ActiveTextInput::None;
                     this.settings_presence.close();
                     cx.notify();
                 }),
@@ -620,10 +1243,10 @@ impl LumaViewApp {
                     .id("settings-modal-card")
                     .w(px(640.0))
                     .max_w(px((self.viewport_size.0 - 40.0).max(360.0)))
-                    .max_h(px((self.viewport_size.1 - 64.0).max(340.0)))
+                    .max_h(px((self.viewport_size.1 - 12.0).max(340.0)))
                     .min_h(px(400.0))
                     .mt(px(slide_y))
-                    .p(px(22.0))
+                    .p(px(14.0))
                     .rounded(px(14.0))
                     .bg(palette.surface)
                     .border_1()
@@ -632,7 +1255,7 @@ impl LumaViewApp {
                     .opacity(p)
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(7.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -677,6 +1300,7 @@ impl LumaViewApp {
                                             palette,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.active_text_input = ActiveTextInput::None;
                                             this.settings_presence.close();
                                             cx.notify();
                                         })),
@@ -692,21 +1316,28 @@ impl LumaViewApp {
                             .border_b_1()
                             .border_color(palette.border_subtle)
                             .children(
-                                ["拖拽与配对", "高速缓存", "默认打开方式", "外观与体验"]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(idx, title)| {
-                                        tab_button(
-                                            ("set-tab", idx),
-                                            title,
-                                            self.settings_tab == idx,
-                                            palette,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.settings_tab = idx;
-                                            cx.notify();
-                                        }))
-                                    }),
+                                [
+                                    "拖拽与配对",
+                                    "高速缓存",
+                                    "默认打开方式",
+                                    "外观与体验",
+                                    "智能调色与 AI",
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, title)| {
+                                    tab_button(
+                                        ("set-tab", idx),
+                                        title,
+                                        self.settings_tab == idx,
+                                        palette,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_text_input = ActiveTextInput::None;
+                                        this.settings_tab = idx;
+                                        cx.notify();
+                                    }))
+                                }),
                             ),
                     )
                     .child(
@@ -796,7 +1427,7 @@ impl LumaViewApp {
                             .child(
                                 pill_button(
                                     "fr-preset-all",
-                                    "全部格式 (含相机 RAW)",
+                                    "全部格式（含相机 RAW）",
                                     (self.first_run_preset == AssocPreset::AllWithRaw)
                                         .then_some(icons::ICON_CHECK),
                                     None,
@@ -826,23 +1457,123 @@ impl LumaViewApp {
                     )
                     .child(
                         div()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(palette.text_primary)
+                                    .child("智能调色引擎（可随时在设置中切换）"),
+                            )
+                            .child({
+                                let eng = self.config.smart_color_engine;
+                                let accent_txt = if palette.is_dark {
+                                    gpui::rgb(0x8AB8FF)
+                                } else {
+                                    palette.accent
+                                };
+                                let fr_eng = |id: &'static str,
+                                              title: &'static str,
+                                              pro: &'static str,
+                                              con: &'static str,
+                                              target: SmartColorEngine| {
+                                    let sel = eng == target;
+                                    let hover_bg = palette.pill_hover;
+                                    div()
+                                        .id(id)
+                                        .flex_1()
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .cursor_pointer()
+                                        .bg(if sel {
+                                            gpui::Hsla::from(palette.accent_soft)
+                                        } else {
+                                            gpui::Hsla::from(palette.canvas_bg)
+                                        })
+                                        .border_1()
+                                        .border_color(if sel {
+                                            palette.accent
+                                        } else {
+                                            palette.border
+                                        })
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(if sel {
+                                                    accent_txt
+                                                } else {
+                                                    palette.text_primary
+                                                })
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(palette.text_secondary)
+                                                .child(pro),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(palette.text_muted)
+                                                .child(con),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.config.smart_color_engine = target;
+                                            this.config.smart_color_engine_chosen = true;
+                                            this.persist_config();
+                                            cx.notify();
+                                        }))
+                                };
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(fr_eng(
+                                        "fr-eng-lut",
+                                        "本地超轻量 AI 3D LUT（默认）",
+                                        "优：离线免费，毫秒级出图",
+                                        "缺：不懂复杂审美指令",
+                                        SmartColorEngine::LocalAdaptiveLut,
+                                    ))
+                                    .child(fr_eng(
+                                        "fr-eng-vlm",
+                                        "云端视觉大模型（OpenAI 兼容）",
+                                        "优：懂画面语义，审美上限高",
+                                        "缺：需联网配 Key，耗时数秒",
+                                        SmartColorEngine::CloudVisionLlm,
+                                    ))
+                            }),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .items_center()
                             .justify_end()
                             .gap(px(8.0))
-                            .mt(px(6.0))
+                            .mt(px(4.0))
                             .child(
-                                pill_button("fr-skip", "暂不设置", None, None, false, palette)
+                                pill_button("fr-skip", "暂不关联", None, None, false, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.config.first_run_prompt_completed = true;
+                                        this.config.smart_color_engine_chosen = true;
                                         this.persist_config();
                                         this.first_run_presence.close();
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                primary_button("fr-confirm", "一键直接注册", None, palette)
+                                primary_button("fr-confirm", "完成并应用", None, palette)
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.smart_color_engine_chosen = true;
+                                        this.persist_config();
                                         let preset = this.first_run_preset;
                                         this.register_associations_directly(preset, cx);
                                     })),

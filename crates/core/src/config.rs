@@ -35,6 +35,106 @@ pub enum PairedDeletePolicy {
     ActiveOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdjustmentSaveMode {
+    AskEveryTime,
+    Desktop,
+    Subfolder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdjustmentExportFormat {
+    Png,
+    Jpeg,
+    Tiff,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SmartColorEngine {
+    /// Route 2: Local ultra-light Image-Adaptive 3D LUT / NPU-GPU AI Master Agent (offline, free, millisecond speed).
+    #[default]
+    LocalAdaptiveLut,
+    /// Cloud OpenAI-compatible Vision LLM (semantic understanding, configurable API).
+    CloudVisionLlm,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiAcceleratorMode {
+    /// Automatic best hardware: NPU on AI laptops (low power), DirectML GPU on NVIDIA/AMD/Intel GPUs, CPU fallback.
+    #[default]
+    Auto,
+    /// Prefer NPU first (Intel AI Boost NPU), then DirectML GPU, then CPU.
+    PreferNpu,
+    /// Prefer GPU via DirectML (DirectX 12 — NVIDIA RTX, AMD Radeon, Intel Arc).
+    PreferGpu,
+    /// CPU only (disable NPU/GPU acceleration).
+    CpuOnly,
+}
+
+impl AiAcceleratorMode {
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动最优",
+            Self::PreferNpu => "优先 NPU",
+            Self::PreferGpu => "优先 GPU",
+            Self::CpuOnly => "仅 CPU",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudVisionConfig {
+    /// OpenAI-compatible base URL (default: `https://api.deepseek.com/v1`; supports any compatible endpoint).
+    pub base_url: String,
+    /// API Key for cloud OpenAI-compatible endpoint (optional for local Ollama).
+    pub api_key: String,
+    /// Vision-capable model name (default: `deepseek-flash`; e.g. `qwen-vl-max`, `glm-4v-flash`, `qwen2.5vl:7b`).
+    pub model: String,
+    /// Optional user default grading style instruction (e.g. "通透自然人像").
+    pub style_hint: String,
+    /// Request timeout in seconds (10..=120).
+    pub timeout_secs: u32,
+}
+
+impl Default for CloudVisionConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            api_key: String::new(),
+            model: "deepseek-flash".to_string(),
+            style_hint: String::new(),
+            timeout_secs: 45,
+        }
+    }
+}
+
+impl CloudVisionConfig {
+    pub fn completions_endpoint(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return "https://api.deepseek.com/v1/chat/completions".to_string();
+        }
+        if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/chat/completions")
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let base = self.base_url.trim();
+        let model = self.model.trim();
+        if base.is_empty() || model.is_empty() {
+            return false;
+        }
+        let is_local = base.contains("127.0.0.1")
+            || base.contains("localhost")
+            || base.contains("0.0.0.0");
+        is_local || !self.api_key.trim().is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheBudgetConfig {
     /// L2 RAM display-proxy & full-res budget in MiB (default: 25% of system RAM, clamped 1536..=4096).
@@ -111,6 +211,29 @@ pub struct AppConfig {
     pub window_height: u32,
     pub window_maximized: bool,
     pub cache: CacheBudgetConfig,
+    /// Default destination policy for adjusted-image export.
+    pub adjustment_save_mode: AdjustmentSaveMode,
+    /// Folder name used when `adjustment_save_mode` is `Subfolder`.
+    pub adjustment_subfolder: String,
+    pub adjustment_export_format: AdjustmentExportFormat,
+    /// JPEG quality used by adjusted export, clamped to 60..=100 at the call site.
+    pub adjustment_jpeg_quality: u8,
+    /// Preferred smart color grading engine (Local Adaptive 3D LUT vs Cloud Vision LLM).
+    pub smart_color_engine: SmartColorEngine,
+    /// Whether the user has already chosen or dismissed the smart color engine preference.
+    pub smart_color_engine_chosen: bool,
+    /// User-configured OpenAI-compatible Vision LLM settings.
+    pub cloud_vision: CloudVisionConfig,
+    /// Enable local Intel NPU / ONNX Runtime semantic AI acceleration when model pack is installed.
+    #[serde(default = "default_true_cfg")]
+    pub npu_ai_enabled: bool,
+    /// Cross-vendor hardware accelerator routing (Auto / PreferNpu / PreferGpu DirectML / CpuOnly).
+    #[serde(default)]
+    pub ai_accelerator: AiAcceleratorMode,
+}
+
+fn default_true_cfg() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -135,16 +258,54 @@ impl Default for AppConfig {
             window_height: 820,
             window_maximized: false,
             cache: CacheBudgetConfig::default(),
+            adjustment_save_mode: AdjustmentSaveMode::AskEveryTime,
+            adjustment_subfolder: "LumaView 调色导出".to_string(),
+            adjustment_export_format: AdjustmentExportFormat::Png,
+            adjustment_jpeg_quality: 95,
+            smart_color_engine: SmartColorEngine::LocalAdaptiveLut,
+            smart_color_engine_chosen: false,
+            cloud_vision: CloudVisionConfig::default(),
+            npu_ai_enabled: true,
+            ai_accelerator: AiAcceleratorMode::Auto,
         }
     }
 }
 
 impl AppConfig {
+    /// Effective hardware acceleration preference (honoring legacy `npu_ai_enabled = false`).
+    pub fn effective_ai_accelerator(&self) -> AiAcceleratorMode {
+        if !self.npu_ai_enabled && self.ai_accelerator == AiAcceleratorMode::Auto {
+            AiAcceleratorMode::CpuOnly
+        } else {
+            self.ai_accelerator
+        }
+    }
     pub fn clamped_window_size(&self) -> (u32, u32) {
         (
             self.window_width.clamp(680, 7680),
             self.window_height.clamp(460, 4320),
         )
+    }
+
+    pub fn sanitized_adjustment_subfolder(&self) -> String {
+        sanitize_subfolder_name(&self.adjustment_subfolder)
+    }
+}
+
+/// Ensures a user-configured export subfolder name is a single safe directory name
+/// without path traversal or invalid Windows path characters.
+pub fn sanitize_subfolder_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let cleaned = cleaned.replace("..", "");
+    let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
+    if cleaned.is_empty() {
+        "LumaView 调色导出".to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -172,6 +333,30 @@ pub fn logs_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("LumaView")
         .join("logs")
+}
+
+/// User custom `.cube` / HaldCLUT `.png` film LUT folder (`%APPDATA%\LumaView\luts`).
+pub fn user_luts_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("LumaView")
+        .join("luts")
+}
+
+/// On-demand local NPU/ONNX semantic AI model folder (`%APPDATA%\LumaView\models`).
+pub fn ai_models_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("LumaView")
+        .join("models")
+}
+
+/// Intel NPU / OpenVINO compiled binary blob cache (`%LOCALAPPDATA%\LumaView\npu_cache`).
+pub fn npu_cache_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("LumaView")
+        .join("npu_cache")
 }
 
 pub fn load_config() -> AppConfig {

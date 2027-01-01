@@ -186,12 +186,18 @@ impl LumaViewApp {
                 .is_some_and(|p| p.generation == generation && p.path == path)
     }
 
-    pub(super) fn release_detail(&mut self) {
-        self.full_res_frame = None;
-        self.full_res_requested_for = None;
+    pub(super) fn retire_zoom_tiles(&mut self) {
         for (_, (image, _)) in self.zoom_tiles.images.drain() {
             self.retired_images.retire(image);
         }
+    }
+
+    pub(super) fn release_detail(&mut self) {
+        self.full_res_frame = None;
+        self.full_res_source_frame = None;
+        self.full_res_adjusted_fp = None;
+        self.full_res_requested_for = None;
+        self.retire_zoom_tiles();
     }
 
     pub(crate) fn render_zoom_tiles(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {

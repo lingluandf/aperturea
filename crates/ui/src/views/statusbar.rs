@@ -79,6 +79,7 @@ impl LumaViewApp {
                 .when(has_photo, |el| {
                     el.on_click(cx.listener(|this, _, _, cx| {
                         this.video_auto_hid_filmstrip = false;
+                        this.adjust_auto_hid_filmstrip = false;
                         this.filmstrip_presence.toggle();
                         this.config.show_filmstrip = this.filmstrip_presence.is_open();
                         this.persist_config();
@@ -182,6 +183,9 @@ impl LumaViewApp {
                 }))
                 .when(has_photo, |el| {
                     el.on_click(cx.listener(|this, _, _, cx| {
+                        if !this.inspector_presence.is_open() {
+                            this.close_adjust_drawer(cx);
+                        }
                         this.inspector_presence.toggle();
                         cx.notify();
                     }))

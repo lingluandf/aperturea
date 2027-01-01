@@ -1,8 +1,10 @@
 //! Route cache results to panes. GPU handles never enter the decode pipeline.
 use super::{LumaViewApp, RenderedPhoto, build_active_overlay, frame_to_render_image};
 use gpui::{AppContext, Context, RenderImage};
-use lumaview_cache::{CacheEvent, ResolutionTier};
+use lumaview_adjust::{AdjustmentFingerprint, RenderQuality, apply_adjustments};
+use lumaview_cache::{CacheEvent, CacheKey, ResolutionTier};
 use lumaview_codec::{DecodedFrame, transform::apply_transform_bgra};
+use lumaview_core::formats::{FormatKind, classify_path};
 use lumaview_core::state::TransformState;
 use std::{
     path::PathBuf,
@@ -115,11 +117,48 @@ impl LumaViewApp {
         frame: Arc<DecodedFrame>,
         transform: TransformState,
     ) -> RenderedPhoto {
-        let display_frame = if transform.is_identity() {
+        let mut display_frame = if transform.is_identity() {
             Arc::clone(&frame)
         } else {
             Arc::new(apply_transform_bgra(&frame, transform))
         };
+        // Reapply persisted non-destructive edits only for image frames that actually have
+        // a saved sidecar record (zero overhead on unedited browsing). Reuse L2 adjusted cache
+        // when present to keep re-visiting edited photos instantaneous.
+        if classify_path(&path).is_none_or(|info| info.kind != FormatKind::Video)
+            && let Some(entry) = self.state.entries.get(index)
+        {
+            let layer = self.state.active_layer;
+            let version = entry.version_for_layer(layer);
+            if let Ok(Some(params)) =
+                self.cache
+                    .get_adjustment_params(&path, version.size_bytes, version.mtime_secs)
+                && !params.is_identity()
+            {
+                let fp = params.fingerprint();
+                let key = CacheKey::new(
+                    path.clone(),
+                    version.mtime_secs,
+                    version.size_bytes,
+                    ResolutionTier::from_edge(display_frame.width.max(display_frame.height)),
+                    layer == lumaview_core::scanner::ActiveLayer::RawTrueSensor,
+                )
+                .with_adjustment(fp);
+                if transform.is_identity()
+                    && let Some(hit) = self.cache.get_adjusted_frame(&key)
+                {
+                    display_frame = hit;
+                } else if let Ok(adjusted) =
+                    apply_adjustments(&display_frame, &params, RenderQuality::Preview, None)
+                {
+                    let arc = Arc::new(adjusted);
+                    if transform.is_identity() {
+                        self.cache.put_adjusted_frame(key, Arc::clone(&arc));
+                    }
+                    display_frame = arc;
+                }
+            }
+        }
         // Index alone cannot distinguish layers, rescans or edited pixels.
         let source = Arc::downgrade(&display_frame);
         let render_image =
@@ -184,7 +223,11 @@ impl LumaViewApp {
         let old = if left {
             self.compare_left_photo.replace(next)
         } else {
-            self.current_photo.replace(next)
+            self.adjust_drag_proxy = None;
+            let frame_for_hist = Arc::clone(&next.display_frame);
+            let replaced = self.current_photo.replace(next);
+            self.refresh_live_histogram(frame_for_hist, cx);
+            replaced
         };
         self.retire_photo(old);
         self.refresh_overlay(left, cx);
@@ -260,8 +303,42 @@ impl LumaViewApp {
                         continue;
                     }
                     if tier == ResolutionTier::FullRes {
-                        if is_current && self.accepts_full_res(generation, &path) {
-                            self.full_res_frame = Some(frame);
+                        let matches_pending_adj = self.pending_full_adjustment.as_ref().is_some_and(
+                            |p| p.viewer_generation == generation && p.path == path,
+                        );
+                        if is_current && (self.accepts_full_res(generation, &path) || matches_pending_adj) {
+                            self.full_res_source_frame =
+                                Some((generation, path.clone(), Arc::clone(&frame)));
+                            if let Some(pending) = self.pending_full_adjustment.take() {
+                                if pending.viewer_generation == generation && pending.path == path {
+                                    self.spawn_full_adjustment_render(
+                                        generation,
+                                        path.clone(),
+                                        pending.request,
+                                        frame,
+                                        pending.show_toast,
+                                        cx,
+                                    );
+                                } else {
+                                    self.pending_full_adjustment = Some(pending);
+                                }
+                            } else if !self.adjustment.params().is_identity() {
+                                // User zoomed into a previously adjusted photo: upgrade full-res
+                                // tiles in the background using the persisted adjustments.
+                                let request = self.adjustment.begin_full();
+                                self.spawn_full_adjustment_render(
+                                    generation,
+                                    path.clone(),
+                                    request,
+                                    frame,
+                                    false,
+                                    cx,
+                                );
+                            } else {
+                                self.full_res_frame = Some(frame);
+                                self.full_res_adjusted_fp = Some(AdjustmentFingerprint::IDENTITY);
+                                self.retire_zoom_tiles();
+                            }
                             dirty = true;
                         }
                         continue;
@@ -278,7 +355,14 @@ impl LumaViewApp {
                     let photo = self.make_photo(index, generation, path, frame, tr);
                     let old = if is_current {
                         self.state.transform = tr;
-                        self.current_photo.replace(photo)
+                        self.adjust_drag_proxy = None;
+                        let frame_for_hist = Arc::clone(&photo.display_frame);
+                        let replaced = self.current_photo.replace(photo);
+                        self.refresh_live_histogram(frame_for_hist, cx);
+                        if self.adjust_presence.is_open() {
+                            self.refresh_film_gallery_for_current_photo(cx);
+                        }
+                        replaced
                     } else {
                         self.compare_left_photo.replace(photo)
                     };
@@ -363,6 +447,8 @@ impl LumaViewApp {
                         if tier == ResolutionTier::FullRes {
                             if self.accepts_full_res(generation, &path) {
                                 self.full_res_requested_for = None;
+                                self.pending_full_adjustment = None;
+                                self.adjustment.set_rendering_full(false);
                                 self.show_toast("原图解码失败，已保留预览图", None, cx);
                             }
                             continue;

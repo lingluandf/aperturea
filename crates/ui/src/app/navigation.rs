@@ -83,6 +83,24 @@ impl LumaViewApp {
     fn begin_display_request(&mut self) {
         self.video_player.close();
         self.release_detail();
+        self.pending_full_adjustment = None;
+        self.adjust_slider_dragging = None;
+        self.curve_point_dragging = None;
+        self.adjust_drag_proxy = None;
+        self.adjust_preview_in_flight = false;
+        self.adjust_preview_dirty = None;
+        self.full_res_debounce_at = None;
+        self.live_histogram = None;
+        self.film_semantic_masks = None;
+        self.master_film_presets.clear();
+        self.master_film_thumbnails = None;
+        self.film_analysis_in_flight = false;
+        self.film_thumbnails = None;
+        self.cancel_preview_denoise();
+        self.denoised_preview_cache = None;
+        self.retinex_on_demand_in_flight = false;
+        self.retinex_status = None;
+        self.adjustment.set_semantic_masks(None);
         self.last_decode_error = None;
         self.reset_loading_preview();
         // Keep only the transition texture. The old file must no longer be
@@ -96,6 +114,23 @@ impl LumaViewApp {
         let _ = self.try_attach_loading_preview();
         self.prewarm_standalone_raw_drag_export(&entry);
         let path = entry.path_for_layer(self.state.active_layer).to_path_buf();
+        if entry.is_video() {
+            if self.adjust_presence.is_open() {
+                self.adjust_presence.close();
+            }
+            self.adjustment.set_open(false);
+            self.adjustment
+                .sync_for_photo(lumaview_adjust::AdjustmentParams::default());
+        } else {
+            let version = entry.version_for_layer(self.state.active_layer);
+            let persisted = self
+                .cache
+                .get_adjustment_params(&path, version.size_bytes, version.mtime_secs)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.adjustment.sync_for_photo(persisted);
+        }
         self.state.transform = self
             .per_photo_transforms
             .get(&path)
@@ -118,6 +153,19 @@ impl LumaViewApp {
         self.last_decode_error = None;
         self.release_detail();
         self.current_metadata = None;
+        self.live_histogram = None;
+        self.film_semantic_masks = None;
+        self.master_film_presets.clear();
+        self.master_film_thumbnails = None;
+        self.film_analysis_in_flight = false;
+        self.film_thumbnails = None;
+        self.cancel_preview_denoise();
+        self.denoised_preview_cache = None;
+        self.retinex_on_demand_in_flight = false;
+        self.retinex_status = None;
+        self.adjustment.set_semantic_masks(None);
+        self.adjust_drag_proxy = None;
+        self.full_res_debounce_at = None;
     }
 
     pub fn cycle_active_layer(&mut self, cx: &mut Context<Self>) {

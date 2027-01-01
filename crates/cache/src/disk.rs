@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumaview_codec::analyze::HistogramData;
 use lumaview_codec::metadata::PhotoMetadata;
+use lumaview_adjust::AdjustmentParams;
 use parking_lot::{Mutex, RwLock};
 use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,10 @@ const LRU_ORDER_TABLE: TableDefinition<u64, &[u8; 32]> =
 const KEY_SEQ_TABLE: TableDefinition<&[u8; 32], u64> = TableDefinition::new("lumaview_key_seq_v1");
 
 const ACCESSED: TableDefinition<u64, u64> = TableDefinition::new("lumaview_access_secs_v1");
+/// Persistent, non-expiring adjustment sidecar records. This table is deliberately
+/// outside the LRU/TTL tables so a user's edits survive cache cleanup and restarts.
+const ADJUSTMENT_PARAMS: TableDefinition<&[u8; 32], &[u8]> =
+    TableDefinition::new("lumaview_adjustment_params_v1");
 const TTL: u64 = 3600;
 const TOUCH_INTERVAL_SECS: u64 = 60;
 
@@ -117,6 +122,9 @@ impl DiskCache {
             let write_txn = db.begin_write().map_err(|e| e.to_string())?;
             {
                 write_txn.open_table(ACCESSED).map_err(|e| e.to_string())?;
+                write_txn
+                    .open_table(ADJUSTMENT_PARAMS)
+                    .map_err(|e| e.to_string())?;
                 let table = write_txn
                     .open_table(CACHE_TABLE)
                     .map_err(|e| e.to_string())?;
@@ -219,6 +227,57 @@ impl DiskCache {
         hasher.update(&size_bytes.to_le_bytes());
         hasher.update(&mtime_secs.to_le_bytes());
         *hasher.finalize().as_bytes()
+    }
+
+    fn adjustment_key(path: &Path, size_bytes: u64, mtime_secs: u64) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"lumaview-adjustment-params-v1");
+        hasher.update(path.to_string_lossy().as_bytes());
+        hasher.update(&size_bytes.to_le_bytes());
+        hasher.update(&mtime_secs.to_le_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    pub fn get_adjustment_params(
+        &self,
+        path: &Path,
+        size_bytes: u64,
+        mtime_secs: u64,
+    ) -> Result<Option<AdjustmentParams>, String> {
+        let key = Self::adjustment_key(path, size_bytes, mtime_secs);
+        let db = self.db.read();
+        let tx = db.begin_read().map_err(|e| e.to_string())?;
+        let table = tx.open_table(ADJUSTMENT_PARAMS).map_err(|e| e.to_string())?;
+        let Some(value) = table.get(&key).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(value.value())
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn put_adjustment_params(
+        &self,
+        path: &Path,
+        size_bytes: u64,
+        mtime_secs: u64,
+        params: &AdjustmentParams,
+    ) -> Result<(), String> {
+        let key = Self::adjustment_key(path, size_bytes, mtime_secs);
+        let cleaned = params.clamped();
+        let _guard = self.write_lock.lock();
+        let db = self.db.read();
+        let tx = db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = tx.open_table(ADJUSTMENT_PARAMS).map_err(|e| e.to_string())?;
+            if cleaned.is_identity() {
+                let _ = table.remove(&key).map_err(|e| e.to_string())?;
+            } else {
+                let payload = serde_json::to_vec(&cleaned).map_err(|e| e.to_string())?;
+                table.insert(&key, payload.as_slice()).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn get_entry(
@@ -553,6 +612,7 @@ impl DiskCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lumaview_adjust::AdjustmentParams;
     fn put(cache: &DiskCache, name: &str) {
         cache
             .put_entry(
@@ -685,5 +745,31 @@ mod tests {
             .unwrap()
             .expect("batch entry present");
         assert_eq!(rec.sharpness, 7.0);
+    }
+
+    #[test]
+    fn adjustment_params_are_persistent_and_outlive_cache_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("adjust.redb");
+        let photo = Path::new("photo.jpg");
+        let params = AdjustmentParams {
+            exposure: 1.25,
+            temperature: -12.0,
+            ..AdjustmentParams::default()
+        };
+        {
+            let cache = DiskCache::open(&path, 0).unwrap();
+            cache.put_adjustment_params(photo, 99, 123, &params).unwrap();
+            cache.clock.store(TTL * 10, Ordering::Relaxed);
+            cache.prune_expired().unwrap();
+            assert_eq!(cache.get_adjustment_params(photo, 99, 123).unwrap(), Some(params.clone()));
+        }
+        let reopened = DiskCache::open(&path, 0).unwrap();
+        assert_eq!(reopened.get_adjustment_params(photo, 99, 123).unwrap(), Some(params));
+        // Identity params remove the sidecar record so unedited browsing stays zero-overhead.
+        reopened
+            .put_adjustment_params(photo, 99, 123, &AdjustmentParams::default())
+            .unwrap();
+        assert_eq!(reopened.get_adjustment_params(photo, 99, 123).unwrap(), None);
     }
 }
