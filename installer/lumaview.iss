@@ -4,7 +4,7 @@
 
 #define MyAppName "Aperturea 图片查看器"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.1"
+  #define MyAppVersion "1.0.0"
 #endif
 #define MyAppPublisher "Aperturea 开发团队"
 #define MyAppExeName "lumaview.exe"

@@ -3412,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-adjust"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "image",
@@ -3426,7 +3426,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-cache"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "image",
@@ -3444,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-codec"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "fast_image_resize",
  "image",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-core"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "alphanumeric-sort",
  "dirs",
@@ -3481,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-media"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "parking_lot",
  "serde",
@@ -3492,7 +3492,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-platform-win"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "log",
  "serde",
@@ -3507,7 +3507,7 @@ dependencies = [
 
 [[package]]
 name = "lumaview-ui"
-version = "0.0.1"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "async-io",

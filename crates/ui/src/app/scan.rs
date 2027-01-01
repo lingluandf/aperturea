@@ -5,9 +5,15 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{AppContext, Context};
-use lumaview_core::scanner::{ActiveLayer, PhotoEntry, scan_directory, single_photo_entry};
+use lumaview_codec::raster::probe_oriented_dimensions_batch;
+use lumaview_core::config::OpenFolderMode;
+use lumaview_core::gallery_layout::GalleryFilter;
+use lumaview_core::scanner::{
+    ActiveLayer, PhotoEntry, list_subdirectories, scan_directory, single_photo_entry,
+};
 
 use super::LumaViewApp;
+use crate::views::gallery::ViewMode;
 
 #[derive(Default)]
 pub(super) struct ScanState {
@@ -73,14 +79,41 @@ impl LumaViewApp {
             return;
         };
 
+        self.config.record_recent_folder(&dir);
+        self.persist_config();
+
+        let opening_folder = target_file.is_none();
+        if opening_folder && self.config.open_folder_in == OpenFolderMode::Gallery {
+            self.gallery.set_view_mode_instant(ViewMode::Gallery);
+            self.gallery.filter = GalleryFilter::All;
+            self.gallery.clear_selection();
+            self.gallery.scroll_y.snap_to(0.0);
+            self.gallery.scroll_velocity = 0.0;
+            self.gallery.focus_filtered_idx = 0;
+            self.gallery.return_highlight = None;
+            self.clear_thumb_atlas();
+            self.clear_gallery_thumbs();
+            self.clear_navigation();
+            self.rebuild_gallery_filtered_list();
+            self.start_async_scan(dir, None, false, cx);
+            return;
+        }
+
+        // Opening a specific single file always launches straight into Viewer mode
+        if !opening_folder {
+            self.gallery.set_view_mode_instant(ViewMode::Viewer);
+        }
+
         // Speculatively seed the target photo with one stat() call so large directories
         // begin decoding and displaying the first frame immediately before enumeration finishes.
         let seeded = if let Some(file) = target_file.as_deref()
             && let Some(seed_entry) = single_photo_entry(file)
         {
             self.clear_thumb_atlas();
+            self.clear_gallery_thumbs();
             self.clear_navigation();
             self.state.entries = vec![seed_entry];
+            self.rebuild_gallery_filtered_list();
             self.navigate_to(0, false, cx);
             true
         } else {
@@ -88,6 +121,13 @@ impl LumaViewApp {
         };
 
         self.start_async_scan(dir, target_file, seeded, cx);
+
+        // One-time gentle onboarding hint when launching straight into Viewer from Explorer
+        if !opening_folder && !self.config.gallery_hint_shown && self.smoke_exit_ms.is_none() {
+            self.config.gallery_hint_shown = true;
+            self.persist_config();
+            self.show_toast("提示：点左上角「图库」或按 G / Esc 可浏览整个文件夹", None, cx);
+        }
     }
 
     pub fn rescan_current_dir(&mut self, cx: &mut Context<Self>) {
@@ -127,25 +167,93 @@ impl LumaViewApp {
         seeded: bool,
         cx: &mut Context<Self>,
     ) {
+        let same_dir = self.current_dir.as_deref() == Some(dir.as_path());
         self.current_dir = Some(dir.clone());
         let request_id = self.scan.next_request();
         let pairing = self.config.pairing_enabled;
         let sort = (self.config.sort_key, self.config.sort_order);
 
-        let job = cx.background_spawn(async move { scan_directory(&dir, pairing, sort) });
+        let job = cx.background_spawn(async move {
+            let subfolders = list_subdirectories(&dir);
+            let scanned = scan_directory(&dir, pairing, sort);
+            let initial_dims = match &scanned {
+                Ok(entries) => {
+                    let head_paths: Vec<PathBuf> = entries
+                        .iter()
+                        .take(320)
+                        .map(|e| e.primary_path().to_path_buf())
+                        .collect();
+                    probe_oriented_dimensions_batch(&head_paths)
+                }
+                Err(_) => Vec::new(),
+            };
+            (scanned, subfolders, initial_dims)
+        });
         cx.spawn(async move |this, cx| {
-            let result = job.await;
+            let (result, subfolders, initial_dims) = job.await;
             let _ = this.update(cx, |app, cx| {
                 if !app.scan.is_current(request_id) {
                     return;
                 }
                 app.scan.scanning = false;
+                app.gallery.subfolders = subfolders;
                 match result {
                     Ok(entries) => {
                         if entries.is_empty() {
                             app.clear_thumb_atlas();
+                            app.clear_gallery_thumbs();
                             app.clear_navigation();
-                            app.show_toast("当前目录未找到支持的图片、RAW 或视频文件", None, cx);
+                            app.rebuild_gallery_filtered_list();
+                            if !app.is_gallery_mode() {
+                                app.show_toast(
+                                    "当前目录未找到支持的图片、RAW 或视频文件",
+                                    None,
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        // Pre-populate exact upright original aspect ratios before first layout!
+                        for (path, w, h) in initial_dims {
+                            if w > 0 && h > 0 {
+                                app.gallery.orig_dims.insert(path.clone(), (w, h));
+                                app.gallery
+                                    .aspect_ratios
+                                    .insert(path, (w as f32 / h as f32).clamp(0.25, 4.0));
+                            }
+                        }
+                        app.gallery.aspect_version = app.gallery.aspect_version.wrapping_add(1);
+
+                        // For huge folders (>320 photos), continue probing remaining headers quietly
+                        // in background chunks so scrolling deep stays locked to exact original ratios.
+                        if entries.len() > 320 {
+                            let tail_paths: Vec<PathBuf> = entries[320..]
+                                .iter()
+                                .map(|e| e.primary_path().to_path_buf())
+                                .collect();
+                            app.spawn_tail_dimension_probe(request_id, tail_paths, cx);
+                        }
+
+                        if app.is_gallery_mode() {
+                            if !same_dir {
+                                app.clear_thumb_atlas();
+                                app.clear_gallery_thumbs();
+                            }
+                            app.clear_navigation();
+                            app.state.entries = entries;
+                            app.rebuild_gallery_filtered_list();
+                            if let Some(target) = target_file.as_deref()
+                                && let Some(f_idx) = app
+                                    .gallery
+                                    .filtered_indices
+                                    .iter()
+                                    .position(|&i| app.state.entries[i].matches_path(target))
+                            {
+                                app.gallery.focus_filtered_idx = f_idx;
+                            }
+                            app.ensure_gallery_layout();
+                            app.schedule_gallery_visible_thumbs(true);
                             cx.notify();
                             return;
                         }
@@ -162,6 +270,7 @@ impl LumaViewApp {
                             // the full album list, update index/scroll, and launch neighbor prefetch.
                             app.state.entries = entries;
                             app.state.current_index = initial_index;
+                            app.rebuild_gallery_filtered_list();
                             app.center_filmstrip_on_active(true);
                             app.cache.update_navigation(
                                 app.state.current_index,
@@ -176,8 +285,10 @@ impl LumaViewApp {
                         }
 
                         app.clear_thumb_atlas();
+                        app.clear_gallery_thumbs();
                         app.clear_navigation();
                         app.state.entries = entries;
+                        app.rebuild_gallery_filtered_list();
                         app.navigate_to(initial_index, false, cx);
                     }
                     Err(err) => {
@@ -189,6 +300,53 @@ impl LumaViewApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn spawn_tail_dimension_probe(
+        &self,
+        request_id: u64,
+        tail_paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            for chunk in tail_paths.chunks(400) {
+                let batch_paths = chunk.to_vec();
+                let probed = cx
+                    .background_spawn(async move { probe_oriented_dimensions_batch(&batch_paths) })
+                    .await;
+                let keep_going = this.update(cx, |app, cx| {
+                    if !app.scan.is_current(request_id) {
+                        return false;
+                    }
+                    let mut changed = false;
+                    for (path, w, h) in probed {
+                        if w > 0 && h > 0 {
+                            app.gallery.orig_dims.insert(path.clone(), (w, h));
+                            let ar = (w as f32 / h as f32).clamp(0.25, 4.0);
+                            if app
+                                .gallery
+                                .aspect_ratios
+                                .insert(path, ar)
+                                .is_none_or(|old| (old - ar).abs() > 0.02)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        app.gallery.aspect_version = app.gallery.aspect_version.wrapping_add(1);
+                        if app.is_gallery_mode() {
+                            cx.notify();
+                        }
+                    }
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 }
 

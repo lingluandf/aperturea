@@ -126,6 +126,83 @@ impl<T> BoundedThumbAtlas<T> {
     }
 }
 
+/// Byte-budgeted GPU thumbnail texture atlas storing `(tier, handle)` per file path.
+/// Automatically evicts LRU textures and returns them for safe `window.drop_image` retirement
+/// so multi-thousand-photo galleries with 512px cards never exhaust GPU VRAM.
+pub struct TieredThumbAtlas<T> {
+    entries: HashMap<PathBuf, (u32, Arc<T>, usize)>,
+    order: VecDeque<PathBuf>,
+    used_bytes: usize,
+    budget_bytes: usize,
+}
+
+impl<T> TieredThumbAtlas<T> {
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            used_bytes: 0,
+            budget_bytes: budget_bytes.max(1024 * 1024),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub fn get(&self, path: &PathBuf) -> Option<(u32, &Arc<T>)> {
+        self.entries.get(path).map(|(tier, handle, _)| (*tier, handle))
+    }
+
+    pub fn remove(&mut self, path: &PathBuf) -> Option<Arc<T>> {
+        let (_, handle, bytes) = self.entries.remove(path)?;
+        self.used_bytes = self.used_bytes.saturating_sub(bytes);
+        self.order.retain(|p| p != path);
+        Some(handle)
+    }
+
+    /// Inserts or upgrades a path's GPU texture handle and returns any replaced/evicted handles.
+    pub fn insert(&mut self, path: PathBuf, tier: u32, handle: Arc<T>, bytes: usize) -> Vec<Arc<T>> {
+        let bytes = bytes.max(4096);
+        let mut evicted = Vec::new();
+        if let Some((_, old_handle, old_bytes)) =
+            self.entries.insert(path.clone(), (tier, handle, bytes))
+        {
+            self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+            self.order.retain(|p| p != &path);
+            evicted.push(old_handle);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.order.push_back(path);
+
+        while self.used_bytes > self.budget_bytes && self.entries.len() > 1 {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some((_, old_handle, old_bytes)) = self.entries.remove(&oldest) {
+                    self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+                    evicted.push(old_handle);
+                }
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    pub fn clear(&mut self) -> Vec<Arc<T>> {
+        self.order.clear();
+        self.used_bytes = 0;
+        self.entries.drain().map(|(_, (_, h, _))| h).collect()
+    }
+}
+
 /// Enforces the spec's `>= 8px` pointer travel threshold before launching Windows OLE drag-out copy.
 pub fn exceeds_drag_threshold(origin: (f32, f32), current: (f32, f32)) -> bool {
     let dx = current.0 - origin.0;
@@ -938,5 +1015,28 @@ mod tests {
         assert_eq!(video_track_x_to_timestamp_ms(12.0, 96.0, 800.0, 17_000), 0);
         assert_eq!(video_track_x_to_timestamp_ms(1200.0, 96.0, 800.0, 17_000), 17_000);
         assert_eq!(video_track_x_to_timestamp_ms(400.0, 96.0, 800.0, 0), 0);
+    }
+
+    #[test]
+    fn tiered_thumb_atlas_enforces_byte_budget_and_retires_upgraded_tiers() {
+        let mut atlas: TieredThumbAtlas<u32> = TieredThumbAtlas::new(1024 * 1024);
+        let p0 = PathBuf::from("a.jpg");
+        let p1 = PathBuf::from("b.jpg");
+        let p2 = PathBuf::from("c.jpg");
+
+        // Upgrade p0 from tier 128 -> tier 512 retires the old handle immediately
+        assert!(atlas.insert(p0.clone(), 128, Arc::new(1), 400_000).is_empty());
+        let retired = atlas.insert(p0.clone(), 512, Arc::new(2), 512_000);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(*retired[0], 1);
+        assert_eq!(atlas.get(&p0).map(|(t, h)| (t, **h)), Some((512, 2)));
+
+        // Exceeding 1 MiB budget evicts LRU oldest entries
+        assert!(atlas.insert(p1.clone(), 512, Arc::new(3), 512_000).is_empty());
+        let evicted = atlas.insert(p2.clone(), 512, Arc::new(4), 512_000);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(*evicted[0], 2);
+        assert!(atlas.get(&p0).is_none());
+        assert!(atlas.used_bytes() <= 1024 * 1024);
     }
 }

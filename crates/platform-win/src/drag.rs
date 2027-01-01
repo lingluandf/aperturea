@@ -85,6 +85,71 @@ pub fn start_copy_drag(paths: Vec<PathBuf>) -> Result<DragOutcome, PlatformError
     Ok(DragOutcome::Cancelled)
 }
 
+/// Copies physical files onto the Windows clipboard as `CF_HDROP` so users can press `Ctrl+V`
+/// directly into Desktop, File Explorer, WeChat, QQ, or photo editors to paste real files.
+#[cfg(windows)]
+pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<(), PlatformError> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_HDROP;
+
+    if paths.is_empty() {
+        return Err(PlatformError::EmptyTargets);
+    }
+    let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+    if existing.is_empty() {
+        return Err(PlatformError::EmptyTargets);
+    }
+    let payload = build_hdrop_payload(&existing);
+
+    unsafe {
+        let mut opened = false;
+        for _ in 0..6 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if !opened {
+            return Err(PlatformError::Win32("无法打开系统剪贴板（正被其他程序占用）".into()));
+        }
+
+        let res = (|| -> Result<(), PlatformError> {
+            EmptyClipboard().map_err(|e| PlatformError::Win32(e.to_string()))?;
+            let hglobal: HGLOBAL = GlobalAlloc(GHND, payload.len())
+                .map_err(|e| PlatformError::Win32(e.to_string()))?;
+            let ptr = GlobalLock(hglobal) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hglobal));
+                return Err(PlatformError::Win32("GlobalLock 失败".into()));
+            }
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+            let _ = GlobalUnlock(hglobal);
+
+            if let Err(e) = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hglobal.0))) {
+                let _ = GlobalFree(Some(hglobal));
+                return Err(PlatformError::Win32(e.to_string()));
+            }
+            Ok(())
+        })();
+
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> Result<(), PlatformError> {
+    if paths.is_empty() {
+        return Err(PlatformError::EmptyTargets);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 unsafe fn run_ole_copy_drag(payload: Vec<u8>) -> Result<DragOutcome, PlatformError> {
     use windows::Win32::Foundation::{

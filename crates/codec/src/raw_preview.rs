@@ -818,8 +818,10 @@ pub fn export_embedded_jpg_to_temp(
     };
     let rgb = oriented.into_rgb8();
     {
-        let mut out = File::create(&part)?;
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95);
+        use std::io::{BufWriter, Write};
+        let out = File::create(&part)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, out);
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 95);
         encoder
             .encode(
                 rgb.as_raw(),
@@ -831,6 +833,10 @@ pub fn export_embedded_jpg_to_temp(
                 let _ = fs::remove_file(&part);
                 CodecError::DecodeFailed(e.to_string())
             })?;
+        writer.flush().map_err(|e| {
+            let _ = fs::remove_file(&part);
+            CodecError::Io(e)
+        })?;
     }
     fs::rename(&part, &dest)?;
     Ok(dest)

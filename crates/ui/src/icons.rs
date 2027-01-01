@@ -91,3 +91,31 @@ pub const ICON_EYE_OFF: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" vie
 pub const ICON_UNDO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>"##;
 
 pub const ICON_REDO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>"##;
+
+pub const ICON_APERTUREA_LOGO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3L3.5 19.5h4.2l1.6-3.2h5.4l1.6 3.2h4.2L12 3z"/><path d="M10.4 13L12 9.6 13.6 13h-3.2z" fill="currentColor" stroke="none"/></svg>"##;
+
+pub const ICON_GRID: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.6"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.6"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.6"/></svg>"##;
+
+pub const ICON_JUSTIFIED: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="10.5" height="6.5" rx="1.5"/><rect x="16" y="4" width="5" height="6.5" rx="1.5"/><rect x="3" y="13.5" width="6" height="6.5" rx="1.5"/><rect x="11.5" y="13.5" width="9.5" height="6.5" rx="1.5"/></svg>"##;
+
+pub const ICON_MASONRY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="10" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="6" rx="1.5"/><rect x="3.5" y="16" width="7" height="4.5" rx="1.5"/><rect x="13.5" y="12" width="7" height="8.5" rx="1.5"/></svg>"##;
+
+pub const ICON_ARROW_LEFT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="11 6 5 12 11 18"/></svg>"##;
+
+pub const ICON_ARROW_RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="13 6 19 12 13 18"/></svg>"##;
+
+pub const ICON_CLOCK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><polyline points="12 7.5 12 12 15 14"/></svg>"##;
+
+pub const ICON_SIDEBAR: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>"##;
+
+pub const ICON_SORT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16"/><polyline points="3.5 16.5 7 20 10.5 16.5"/><line x1="13" y1="6" x2="21" y2="6"/><line x1="13" y1="11.5" x2="19" y2="11.5"/><line x1="13" y1="17" x2="17" y2="17"/></svg>"##;
+
+pub const ICON_IMAGE_SMALL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="6" width="14" height="12" rx="2"/><circle cx="9.5" cy="10" r="1.2"/><path d="M19 15l-3.8-3.8L8 18"/></svg>"##;
+
+pub const ICON_IMAGE_LARGE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M21.5 15.5l-5.2-5.2L5.5 20"/></svg>"##;
+
+pub const ICON_FILE_BROKEN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.2"/><path d="M8.5 9.5l7 5"/><path d="M15.5 9.5l-7 5"/></svg>"##;
+
+pub const ICON_FOLDER_OPEN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M2 7.5A2.5 2.5 0 0 1 4.5 5h4.2l2 2.2h8.8A2.5 2.5 0 0 1 22 9.7v.8H4.6a2 2 0 0 0-1.9 1.4L2 14V7.5z"/><path d="M2.7 12l2-1.5h16.6a1.5 1.5 0 0 1 1.4 2l-1.7 5.2a2 2 0 0 1-1.9 1.3H4.3a2 2 0 0 1-1.9-2.5L2.7 12z"/></svg>"##;
+
+pub const ICON_EXPAND_UP: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><line x1="21" y1="3" x2="14" y2="10"/><polyline points="9 21 3 21 3 15"/><line x1="3" y1="21" x2="10" y2="14"/></svg>"##;

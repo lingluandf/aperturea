@@ -1,7 +1,7 @@
 //! Root GPUI application entity orchestrating core state, 4-tier cache, 120Hz animations,
 //! native Windows drag-out copy, file associations, and all UI views.
 
-mod file_ops;
+pub mod file_ops;
 mod navigation;
 mod presentation;
 mod scan;
@@ -117,6 +117,8 @@ pub enum ActiveMenu {
     SmartToolsPopover,
     ZoomMenu,
     ContextMenu,
+    GallerySortMenu,
+    GalleryContextMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +208,7 @@ pub struct LumaViewApp {
     pub focus_handle: FocusHandle,
     pub config: AppConfig,
     pub state: ViewerState,
+    pub gallery: crate::views::gallery::GalleryState,
     pub current_dir: Option<PathBuf>,
     scan: scan::ScanState,
     pub cache: Arc<CacheEngine>,
@@ -230,13 +233,14 @@ pub struct LumaViewApp {
     pub pending_nav_since: Option<Instant>,
     pub ipc_server: Option<SingleInstanceServer>,
 
-    // Async clipboard & standalone-RAW drag export channels
+    // Async clipboard, standalone-RAW drag export & rate-limited save-copy channels
     pub clipboard_tx: mpsc::Sender<Result<(), String>>,
     pub clipboard_rx: mpsc::Receiver<Result<(), String>>,
     pub drag_export_cache: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     pub drag_export_in_flight: Arc<Mutex<HashSet<PathBuf>>>,
     pub drag_export_tx: mpsc::Sender<(PathBuf, Result<PathBuf, String>)>,
     pub drag_export_rx: mpsc::Receiver<(PathBuf, Result<PathBuf, String>)>,
+    pub export_limiter: crate::app::file_ops::ExportRateLimiter,
     pub video_player: VideoPlayer,
     pub video_track_bounds: Arc<Mutex<(f32, f32)>>,
     pub(crate) video_probes_in_flight: HashSet<PathBuf>,
@@ -272,6 +276,7 @@ pub struct LumaViewApp {
     pub slider_drag_engaged: bool,
     pub slider_track_bounds: Arc<Mutex<(f32, f32)>>,
     pub viewport_size: (f32, f32),
+    pub canvas_origin: (f32, f32),
     pub canvas_size: (f32, f32),
     pub display_scale_factor: f32,
     pub pointer_pos: (f32, f32),
@@ -306,6 +311,7 @@ pub struct LumaViewApp {
     pub last_video_activity_at: Instant,
     pub video_hover_ratio: Option<f32>,
     pub video_center_osd: Option<(&'static [u8], Instant)>,
+    pub video_click_pending: bool,
     pub fullscreen_chrome_presence: PresenceAnim,
     pub fullscreen_chrome_hovered: bool,
 
@@ -2086,13 +2092,8 @@ impl LumaViewApp {
             return false;
         };
         let ((disp_w, disp_h), (ox, oy)) = self.single_photo_layout(photo);
-        let top_offset = if self.is_fullscreen && !self.fullscreen_chrome_presence.should_render() {
-            0.0
-        } else {
-            48.0
-        };
-        let left = (self.canvas_size.0 - disp_w) * 0.5 + ox;
-        let top = top_offset + (self.canvas_size.1 - disp_h) * 0.5 + oy;
+        let left = self.canvas_origin.0 + (self.canvas_size.0 - disp_w) * 0.5 + ox;
+        let top = self.canvas_origin.1 + (self.canvas_size.1 - disp_h) * 0.5 + oy;
         let u = (win_x - left) / disp_w.max(1.0);
         let v = (win_y - top) / disp_h.max(1.0);
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
@@ -2282,6 +2283,18 @@ impl LumaViewApp {
         let mut ai_style_buf = RenameTextBuffer::default();
         ai_style_buf.set_text(&config.cloud_vision.style_hint);
 
+        let initial_view_mode = match launch.initial_path.as_deref() {
+            Some(p) if !p.is_dir() => crate::views::gallery::ViewMode::Viewer,
+            Some(_) if config.open_folder_in == lumaview_core::config::OpenFolderMode::Viewer => {
+                crate::views::gallery::ViewMode::Viewer
+            }
+            _ => crate::views::gallery::ViewMode::Gallery,
+        };
+        let gallery = crate::views::gallery::GalleryState::new(
+            config.clamped_gallery_thumb_size(),
+            initial_view_mode,
+        );
+
         let mut app = Self {
             adjustment: crate::adjustment::AdjustmentController::default(),
             adjust_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
@@ -2323,6 +2336,7 @@ impl LumaViewApp {
             focus_handle,
             config,
             state: ViewerState::default(),
+            gallery,
             current_dir: None,
             scan: scan::ScanState::default(),
             cache,
@@ -2352,6 +2366,7 @@ impl LumaViewApp {
             drag_export_in_flight: Arc::new(Mutex::new(HashSet::new())),
             drag_export_tx,
             drag_export_rx,
+            export_limiter: crate::app::file_ops::ExportRateLimiter::default(),
             video_player: VideoPlayer::new(1920),
             video_track_bounds: Arc::new(Mutex::new((140.0, 600.0))),
             video_probes_in_flight: HashSet::new(),
@@ -2382,7 +2397,8 @@ impl LumaViewApp {
             slider_drag_engaged: false,
             slider_track_bounds: Arc::new(Mutex::new((1078.0, 112.0))),
             viewport_size: (1280.0, 820.0),
-            canvas_size: (1280.0, 680.0),
+            canvas_origin: (7.0, 51.0),
+            canvas_size: (1266.0, 680.0),
             display_scale_factor: 1.0,
             pointer_pos: (640.0, 340.0),
             flip_h_anim: SpringState::new(1.0),
@@ -2412,6 +2428,7 @@ impl LumaViewApp {
             last_video_activity_at: Instant::now(),
             video_hover_ratio: None,
             video_center_osd: None,
+            video_click_pending: false,
             fullscreen_chrome_presence: PresenceAnim::closed().with_config(SpringConfig::snappy()),
             fullscreen_chrome_hovered: false,
             active_menu: ActiveMenu::None,
@@ -2474,6 +2491,10 @@ impl LumaViewApp {
         .detach();
 
         app
+    }
+
+    pub(crate) fn is_scanning(&self) -> bool {
+        self.scan.scanning
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -3052,6 +3073,7 @@ impl LumaViewApp {
         animating |= self.video_hud_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.fullscreen_chrome_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.toast.tick(dt);
+        animating |= self.tick_gallery(dt);
 
         // Smooth click/wheel/Fit log-zoom, cursor-locked pan coupling, flick inertia & edge bounce
         if rm {
@@ -3141,12 +3163,16 @@ impl LumaViewApp {
             let _ = self.poll_video_playback(cx);
             animating = true;
         }
-        if self.pending_nav_since.is_some() {
+        if self.pending_nav_since.is_some()
+            || (self.is_gallery_mode() && self.cache.gallery_pending_count() > 0)
+        {
             let mut changed = self.drain_cache_events(cx);
-            changed |= self.poll_video_playback(cx);
-            let _ = self.update_loading_preview(changed);
             if self.pending_nav_since.is_some() {
-                animating = true;
+                changed |= self.poll_video_playback(cx);
+                let _ = self.update_loading_preview(changed);
+                if self.pending_nav_since.is_some() {
+                    animating = true;
+                }
             }
         }
 
@@ -3346,6 +3372,11 @@ impl LumaViewApp {
             return;
         }
 
+        if self.is_gallery_mode() {
+            self.handle_gallery_key_down(ev, window, cx);
+            return;
+        }
+
         let is_video = self.current_video_path().is_some();
         let has_photo = self.active_entry().is_some();
 
@@ -3383,6 +3414,9 @@ impl LumaViewApp {
                 } else if self.is_fullscreen {
                     window.toggle_fullscreen();
                     self.is_fullscreen = false;
+                } else if self.current_dir.is_some() || !self.state.entries.is_empty() {
+                    self.return_to_gallery(cx);
+                    return;
                 }
                 cx.notify();
             }
@@ -3433,7 +3467,14 @@ impl LumaViewApp {
             "a" if !ctrl && has_photo => {
                 self.toggle_adjust_drawer(cx);
             }
-            "g" if has_photo => {
+            "g" if !ctrl
+                && !shift
+                && !ev.keystroke.modifiers.alt
+                && (self.current_dir.is_some() || !self.state.entries.is_empty()) =>
+            {
+                self.return_to_gallery(cx);
+            }
+            "g" if !ctrl && shift && has_photo => {
                 self.video_auto_hid_filmstrip = false;
                 self.adjust_auto_hid_filmstrip = false;
                 self.filmstrip_presence.toggle();
@@ -3463,6 +3504,7 @@ impl LumaViewApp {
                     cx,
                 );
             }
+            "o" if ctrl && shift => self.open_folder_picker(cx),
             "o" if ctrl => self.open_file_picker(cx),
             "," if ctrl => self.open_settings_modal(cx),
             "f1" | "?" => {
@@ -3515,7 +3557,10 @@ impl LumaViewApp {
     /// modeled directly after Windows 11 Photos, yielding cleanly to GPUI's native pointers over
     /// buttons, menus, modals, sliders, titlebar, statusbar, and resize borders.
     pub fn sync_native_hand_cursor(&self) {
-        let mode = if self.has_blocking_overlay() || self.outbound_drag_active {
+        let mode = if self.is_gallery_mode()
+            || self.has_blocking_overlay()
+            || self.outbound_drag_active
+        {
             HandCursorMode::Default
         } else if (self.canvas_dragging && self.can_pan_current_photo()) || self.filmstrip_dragging
         {
@@ -3538,15 +3583,10 @@ impl LumaViewApp {
                 && px_y >= fs_top
                 && px_y <= fs_top + crate::interaction::FILMSTRIP_TILE_H + 8.0;
 
-            let top_offset = if self.is_fullscreen && !self.fullscreen_chrome_presence.should_render() {
-                0.0
-            } else {
-                48.0
-            };
-            let in_canvas = px_x >= 0.0
-                && px_x < self.canvas_size.0
-                && px_y >= top_offset
-                && px_y < top_offset + self.canvas_size.1;
+            let in_canvas = px_x >= self.canvas_origin.0
+                && px_x < self.canvas_origin.0 + self.canvas_size.0
+                && px_y >= self.canvas_origin.1
+                && px_y < self.canvas_origin.1 + self.canvas_size.1;
 
             if in_filmstrip || (in_canvas && self.can_pan_current_photo()) {
                 HandCursorMode::OpenHand
@@ -3724,21 +3764,45 @@ impl Render for LumaViewApp {
         }
         self.sync_native_hand_cursor();
 
-        let show_chrome = !self.is_fullscreen
+        let in_gallery = self.is_gallery_mode();
+        let tp = self.view_transition_progress();
+        let is_transitioning = self.is_view_transitioning();
+        let fullscreen_viewer = self.is_fullscreen && !in_gallery && !is_transitioning;
+        let show_chrome = in_gallery
+            || is_transitioning
+            || !self.is_fullscreen
             || self.fullscreen_chrome_presence.should_render()
             || self.has_blocking_overlay();
         let top_h = if show_chrome { 48.0 } else { 0.0 };
-        let bottom_h = if show_chrome { 42.0 } else { 0.0 };
-        let filmstrip_h = if show_chrome && !self.state.entries.is_empty() {
-            self.filmstrip_presence.progress() * 94.0
+        let bottom_h = if show_chrome { 40.0 } else { 0.0 };
+        let sidebar_allowed = vp_w >= 760.0 && !fullscreen_viewer;
+        let sidebar_w = if sidebar_allowed {
+            self.gallery.sidebar_presence.progress() * 212.0
         } else {
             0.0
         };
-        let right_drawer_w =
-            (self.inspector_presence.progress() + self.adjust_presence.progress()) * 326.0;
+        let (card_inset_x, card_inset_top, card_inset_v) = if fullscreen_viewer {
+            (0.0, 0.0, 0.0)
+        } else {
+            (7.0, 3.0, 10.0)
+        };
+        let content_w = (vp_w - sidebar_w - card_inset_x * 2.0).max(240.0);
+        let content_h = (vp_h - top_h - card_inset_v - bottom_h).max(180.0);
+        let filmstrip_h =
+            if show_chrome && (!in_gallery || is_transitioning) && !self.state.entries.is_empty() {
+                self.filmstrip_presence.progress() * 94.0
+            } else {
+                0.0
+            };
+        let right_drawer_w = if !in_gallery {
+            (self.inspector_presence.progress() + self.adjust_presence.progress()) * 326.0
+        } else {
+            0.0
+        };
+        self.canvas_origin = (sidebar_w + card_inset_x, top_h + card_inset_top);
         self.canvas_size = (
-            (vp_w - right_drawer_w).max(240.0),
-            (vp_h - top_h - bottom_h - filmstrip_h).max(200.0),
+            (content_w - right_drawer_w).max(240.0),
+            (content_h - filmstrip_h).max(160.0),
         );
 
         let palette = self.palette();
@@ -3757,10 +3821,17 @@ impl Render for LumaViewApp {
             && self.current_photo.is_some()
             && !modal_overlay_visible;
         let bottom_toast_offset = compute_toast_bottom_offset(
-            show_chrome && self.filmstrip_presence.should_render() && !self.state.entries.is_empty(),
+            !in_gallery
+                && show_chrome
+                && self.filmstrip_presence.should_render()
+                && !self.state.entries.is_empty(),
             filmstrip_h,
-            video_controls_visible,
-        ) + if adjust_pill_visible { 46.0 } else { 0.0 };
+            !in_gallery && video_controls_visible,
+        ) + if !in_gallery && adjust_pill_visible {
+            46.0
+        } else {
+            0.0
+        };
 
         // Compute optional floating hover tooltip (anchored cleanly without overlapping thumbnails!)
         enum FloatingTip {
@@ -3785,7 +3856,8 @@ impl Render for LumaViewApp {
                     label: lbl.to_owned(),
                     shortcut: sc,
                 })
-            } else if let Some(idx) = self.filmstrip_hovered_index
+            } else if !in_gallery
+                && let Some(idx) = self.filmstrip_hovered_index
                 && self.filmstrip_presence.is_open()
             {
                 self.state.entries.get(idx).map(|e| {
@@ -3826,7 +3898,11 @@ impl Render for LumaViewApp {
         let root_hand_cursor = self.slider_dragging
             || self.filmstrip_scrollbar_dragging
             || self.adjust_slider_dragging.is_some()
-            || self.curve_point_dragging.is_some();
+            || self.curve_point_dragging.is_some()
+            || self.gallery.thumb_slider_dragging
+            || self.gallery.scrollbar_dragging;
+
+        let gallery_transition_el = self.render_gallery_transition();
 
         div()
             .id("lumaview-root")
@@ -3836,11 +3912,40 @@ impl Render for LumaViewApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(palette.canvas_bg)
+            .bg(if fullscreen_viewer {
+                palette.canvas_bg
+            } else {
+                palette.outer_bg
+            })
             .text_color(palette.text_primary)
             .when(root_hand_cursor, |el| el.cursor_pointer())
             .on_key_down(cx.listener(Self::handle_key_down))
-            // Global mouse-move & mouse-up capture for filmstrip drag/scrollbar, zoom slider,
+            // Mouse side buttons (Back / Forward): instant Viewer -> Gallery return & folder history!
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|this, _, _window, cx| {
+                    if this.has_blocking_overlay() {
+                        return;
+                    }
+                    if this.is_gallery_mode() {
+                        this.gallery_go_back(cx);
+                    } else if this.current_dir.is_some() || !this.state.entries.is_empty() {
+                        this.return_to_gallery(cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(|this, _, _window, cx| {
+                    if this.has_blocking_overlay() {
+                        return;
+                    }
+                    if this.is_gallery_mode() {
+                        this.gallery_go_forward(cx);
+                    }
+                }),
+            )
+            // Global mouse-move & mouse-up capture for gallery, filmstrip drag/scrollbar, zoom slider,
             // video scrub, zoomed pan, edge arrows, immersive fullscreen reveal, and drag-out copy
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
                 let x = f32::from(ev.position.x);
@@ -3870,6 +3975,31 @@ impl Render for LumaViewApp {
                         }
                         cx.notify();
                     }
+                }
+
+                // -1. Gallery thumbnail slider, scrollbar scrub, marquee box selection & drag-out
+                if this.is_gallery_mode() {
+                    if this.gallery.thumb_slider_dragging {
+                        this.apply_gallery_thumb_slider_drag(x, false, cx);
+                        return;
+                    }
+                    if this.gallery.scrollbar_dragging {
+                        this.apply_gallery_scrollbar_scrub(y, cx);
+                        return;
+                    }
+                    if this.gallery.marquee_origin_window.is_some() {
+                        this.update_gallery_marquee((x, y), cx);
+                        return;
+                    }
+                    if let Some(cand) = this.gallery.card_drag_candidate
+                        && exceeds_drag_threshold(cand.origin, (x, y))
+                    {
+                        this.gallery.card_drag_candidate = None;
+                        this.gallery.pressed_entry = None;
+                        this.trigger_drag_out_for_gallery_selection(cand.entry_idx, cx);
+                        return;
+                    }
+                    return;
                 }
 
                 // 0. Adjustment drawer slider & tone curve scrubbing
@@ -3914,26 +4044,22 @@ impl Render for LumaViewApp {
                     }
                 }
 
-                // 3. Floating edge arrows (strictly inside canvas width [0..cw], narrow 9% band,
-                //    never stuck open when cursor enters right Inspector drawer or during panning!)
-                let top_offset = if this.is_fullscreen && !this.fullscreen_chrome_presence.is_open() {
-                    0.0
-                } else {
-                    48.0
-                };
-                let in_canvas_y = y > top_offset && y < top_offset + this.canvas_size.1;
+                // 3. Floating edge arrows (strictly inside unified canvas rect, narrow 9% band,
+                //    never stuck open when cursor enters sidebar/Inspector or during panning!)
+                let (cx0, cy0) = this.canvas_origin;
                 let cw = this.canvas_size.0.max(200.0);
+                let in_canvas_y = y > cy0 && y < cy0 + this.canvas_size.1;
                 let edge_band = (cw * 0.09).clamp(48.0, 108.0);
                 let allow_arrows = in_canvas_y
-                    && x >= 0.0
-                    && x < cw
+                    && x >= cx0
+                    && x < cx0 + cw
                     && this.state.entries.len() > 1
                     && !this.has_blocking_overlay()
                     && !this.canvas_dragging
                     && !this.slider_dragging
                     && !this.video_player.is_scrubbing();
-                let show_left = allow_arrows && x < edge_band;
-                let show_right = allow_arrows && x > (cw - edge_band) && x < cw;
+                let show_left = allow_arrows && x < cx0 + edge_band;
+                let show_right = allow_arrows && x > (cx0 + cw - edge_band) && x < cx0 + cw;
                 if show_left != this.left_arrow_hover.is_open() {
                     if show_left {
                         this.left_arrow_hover.open();
@@ -4055,6 +4181,8 @@ impl Render for LumaViewApp {
                         this.video_player.end_scrub();
                         cx.notify();
                     }
+                    this.video_click_pending = false;
+                    this.finish_gallery_pointer_interactions(cx);
                     this.sync_native_hand_cursor();
                 }),
             )
@@ -4068,49 +4196,145 @@ impl Render for LumaViewApp {
                     return;
                 }
                 if let Some(first) = paths.paths().first() {
-                    this.open_path(first, cx);
+                    if first.is_dir() {
+                        this.navigate_folder_with_history(first.clone(), cx);
+                    } else {
+                        this.open_path(first, cx);
+                    }
                 }
             }))
-            // 1. Unified 48px frameless Fluent titlebar + toolbar (auto-hides in F11 fullscreen)
+            // 1. Unified 48px Titlebar (pixel-locked across both Gallery & Viewer modes)
             .when(show_chrome, |el| el.child(self.render_titlebar(&palette, cx)))
-            // 2. Main center darkroom viewport (+ optional sliding right EXIF/histogram drawer)
+            // 2. Unified Workspace Row: shared animated Left Sidebar + unified rounded darkroom frame
             .child(
                 div()
+                    .id("unified-shell-body")
                     .flex_1()
                     .min_h_0()
-                    .relative()
+                    .w_full()
                     .flex()
                     .overflow_hidden()
-                    .child(self.render_canvas(&palette, cx))
-                    .when(self.inspector_presence.should_render(), |el| {
-                        el.child(self.render_inspector(&palette, cx))
-                    })
-                    .when(self.adjust_presence.should_render(), |el| {
-                        el.child(self.render_adjust_drawer(&palette, cx))
-                    })
-                    .when(adjust_pill_visible, |el| {
-                        let right_w = 336.0 * self.adjust_presence.progress();
-                        el.child(
-                            div()
-                                .absolute()
-                                .bottom(px(14.0))
-                                .left_0()
-                                .right(px(right_w))
-                                .flex()
-                                .justify_center()
-                                .child(self.render_canvas_adjust_pill(&palette, cx)),
-                        )
-                    }),
+                    .when(
+                        sidebar_allowed && self.gallery.sidebar_presence.should_render(),
+                        |row| row.child(self.render_gallery_sidebar(&palette, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("unified-content-card")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .bg(palette.canvas_bg)
+                            .when(!fullscreen_viewer, |card| {
+                                card.m(px(6.0))
+                                    .mt(px(2.0))
+                                    .rounded(px(12.0))
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                            })
+                            // Stacked cross-fade viewport (active target mounts on top for instant input)
+                            .child({
+                                let show_gallery_layer = in_gallery || is_transitioning;
+                                let show_viewer_layer = !in_gallery || is_transitioning;
+                                let gallery_el = show_gallery_layer.then(|| {
+                                    div()
+                                        .id("unified-gallery-layer")
+                                        .absolute()
+                                        .inset_0()
+                                        .opacity(1.0 - tp)
+                                        .child(self.render_gallery_viewport(&palette, cx))
+                                });
+                                let viewer_el = show_viewer_layer.then(|| {
+                                    div()
+                                        .id("unified-viewer-layer")
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .flex_col()
+                                        .bg(palette.canvas_bg)
+                                        .opacity(tp)
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .relative()
+                                                .flex()
+                                                .overflow_hidden()
+                                                .child(self.render_canvas(&palette, cx))
+                                                .when(
+                                                    self.inspector_presence.should_render(),
+                                                    |el| el.child(self.render_inspector(&palette, cx)),
+                                                )
+                                                .when(
+                                                    self.adjust_presence.should_render(),
+                                                    |el| {
+                                                        el.child(
+                                                            self.render_adjust_drawer(&palette, cx),
+                                                        )
+                                                    },
+                                                )
+                                                .when(adjust_pill_visible, |el| {
+                                                    let right_w =
+                                                        336.0 * self.adjust_presence.progress();
+                                                    el.child(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom(px(14.0))
+                                                            .left_0()
+                                                            .right(px(right_w))
+                                                            .flex()
+                                                            .justify_center()
+                                                            .child(
+                                                                self.render_canvas_adjust_pill(
+                                                                    &palette, cx,
+                                                                ),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                        .when(
+                                            show_chrome
+                                                && self.filmstrip_presence.should_render()
+                                                && !self.state.entries.is_empty(),
+                                            |el| el.child(self.render_filmstrip(&palette, cx)),
+                                        )
+                                });
+
+                                let mut stack = div()
+                                    .id("unified-viewport-stack")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .relative()
+                                    .overflow_hidden();
+                                if in_gallery {
+                                    if let Some(v) = viewer_el {
+                                        stack = stack.child(v);
+                                    }
+                                    if let Some(g) = gallery_el {
+                                        stack = stack.child(g);
+                                    }
+                                } else {
+                                    if let Some(g) = gallery_el {
+                                        stack = stack.child(g);
+                                    }
+                                    if let Some(v) = viewer_el {
+                                        stack = stack.child(v);
+                                    }
+                                }
+                                stack
+                            })
+                            // 3. Unified 40px Status & Scale Control Bar
+                            .when(show_chrome, |card| {
+                                card.child(self.render_statusbar(&palette, cx))
+                            }),
+                    ),
             )
-            // 3. Bottom draggable virtualized floating filmstrip dock
-            .when(
-                show_chrome
-                    && self.filmstrip_presence.should_render()
-                    && !self.state.entries.is_empty(),
-                |el| el.child(self.render_filmstrip(&palette, cx)),
-            )
-            // 4. Bottom 42px status & zoom control bar (auto-hides in F11 fullscreen)
-            .when(show_chrome, |el| el.child(self.render_statusbar(&palette, cx)))
+            // 4. Spring-driven shared-element Gallery <-> Viewer flying photo overlay
+            .when_some(gallery_transition_el, |el, tr_el| el.child(tr_el))
             // 5. Floating animated Toast / OSD capsule (centered strictly over the canvas,
             //    excluding any open right drawer so it never overlaps the Save button!)
             .when_some(

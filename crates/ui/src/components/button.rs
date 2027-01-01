@@ -58,7 +58,7 @@ fn icon_button_state(
         palette.text_muted
     } else if active {
         if palette.is_dark {
-            gpui::rgb(0x8AB8FF)
+            gpui::rgb(0xC4B5FD)
         } else {
             palette.accent
         }
@@ -152,7 +152,7 @@ pub fn pill_button_disabled(
         palette.text_muted
     } else if active {
         if palette.is_dark {
-            gpui::rgb(0x8AB8FF)
+            gpui::rgb(0xC4B5FD)
         } else {
             palette.accent
         }
@@ -245,9 +245,9 @@ pub fn primary_button(
 ) -> Stateful<Div> {
     let white = gpui::rgb(0xFFFFFF);
     let hover_bg = if palette.is_dark {
-        gpui::rgb(0x5E9AFF)
+        gpui::rgb(0x9E8CFC)
     } else {
-        gpui::rgb(0x1565C0)
+        gpui::rgb(0x5245D8)
     };
     let mut el = div()
         .id(id.into())

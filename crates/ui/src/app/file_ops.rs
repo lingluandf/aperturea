@@ -3,16 +3,18 @@
 //! and Windows default-app registration (running Win32 dialogs/ShellExecute off the UI thread
 //! to avoid re-entrant GPUI RefCell borrows).
 
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context};
-use lumaview_adjust::{RenderQuality, apply_adjustments_with_context};
+use lumaview_adjust::{AdjustmentFingerprint, RenderQuality, apply_adjustments_with_context};
 use lumaview_codec::DecodeMode;
 use lumaview_codec::raster::decode_display_frame;
 use lumaview_codec::raw_preview::export_embedded_jpg_to_temp;
 use lumaview_codec::transform::{
-    apply_transform_bgra, resolve_unique_export_path, save_visible_image_safe,
+    apply_transform_bgra, reserve_unique_export_path, run_on_export_pool, save_visible_image_safe,
 };
 use lumaview_core::config::{
     AdjustmentExportFormat, AdjustmentSaveMode, AppConfig, StandaloneRawDragPolicy,
@@ -29,7 +31,7 @@ use lumaview_platform_win::associations::{
     register_associations_direct,
 };
 use lumaview_platform_win::display::{atomic_rename_batch, move_to_recycle_bin};
-use lumaview_platform_win::drag::{DragOutcome, start_copy_drag};
+use lumaview_platform_win::drag::{DragOutcome, copy_files_to_clipboard, start_copy_drag};
 use lumaview_platform_win::editors::{
     ExternalEditor, discover_installed_editors, launch_editor, open_windows_open_with_dialog,
 };
@@ -37,14 +39,14 @@ use lumaview_platform_win::editors::{
 use super::{AssocPreset, LumaViewApp};
 
 struct DeletePlan {
-    primary_path: PathBuf,
+    primary_paths: Vec<PathBuf>,
     paths: Vec<PathBuf>,
     toast_msg: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct PendingDeleteConfirm {
-    pub primary_path: PathBuf,
+    pub primary_paths: Vec<PathBuf>,
     pub paths: Vec<PathBuf>,
     pub title: String,
     pub detail: String,
@@ -69,7 +71,7 @@ fn plan_delete_action(
         format!("已移入回收站：{}", entry.display_name())
     };
     Some(DeletePlan {
-        primary_path: entry.primary_path().to_path_buf(),
+        primary_paths: vec![entry.primary_path().to_path_buf()],
         paths,
         toast_msg,
     })
@@ -81,6 +83,79 @@ fn renamed_selection_target(pairs: &[(PathBuf, PathBuf)], active_path: &Path) ->
         .find(|(src, _)| src == active_path)
         .or_else(|| pairs.first())
         .map(|(_, dst)| dst.clone())
+}
+
+/// Unique identity for an in-flight export job (photo path + adjustments + orientation + format).
+pub type ExportJobKey = (PathBuf, AdjustmentFingerprint, u8, bool, bool, &'static str);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportGateReject {
+    AlreadyExportingSame,
+    RateLimited,
+    ConcurrencyFull,
+}
+
+/// Click-rate and concurrency guard for full-resolution photo exports:
+/// - Rate limit: max 2 triggers per rolling 1.0s window with >= 450ms minimum interval between clicks.
+/// - Concurrency cap: max 2 active background exports globally to prevent multi-GB RAM spikes & UI stalls.
+/// - In-flight deduplication: blocks duplicate triggers on the exact same photo + params + format.
+#[derive(Debug, Default)]
+pub struct ExportRateLimiter {
+    recent_clicks: VecDeque<Instant>,
+    active_keys: HashSet<ExportJobKey>,
+    active_count: usize,
+}
+
+impl ExportRateLimiter {
+    pub const MAX_PER_SECOND: usize = 2;
+    pub const MIN_INTERVAL: Duration = Duration::from_millis(450);
+    pub const MAX_CONCURRENT: usize = 2;
+
+    pub fn try_acquire(
+        &mut self,
+        key: ExportJobKey,
+        now: Instant,
+    ) -> Result<(), ExportGateReject> {
+        if self.active_keys.contains(&key) {
+            return Err(ExportGateReject::AlreadyExportingSame);
+        }
+        if self.active_count >= Self::MAX_CONCURRENT {
+            return Err(ExportGateReject::ConcurrencyFull);
+        }
+        while let Some(&front) = self.recent_clicks.front() {
+            if now.saturating_duration_since(front) >= Duration::from_secs(1) {
+                self.recent_clicks.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(&last) = self.recent_clicks.back()
+            && now.saturating_duration_since(last) < Self::MIN_INTERVAL
+        {
+            return Err(ExportGateReject::RateLimited);
+        }
+        if self.recent_clicks.len() >= Self::MAX_PER_SECOND {
+            return Err(ExportGateReject::RateLimited);
+        }
+        self.recent_clicks.push_back(now);
+        self.active_keys.insert(key);
+        self.active_count += 1;
+        Ok(())
+    }
+
+    pub fn release(&mut self, key: &ExportJobKey) {
+        if self.active_keys.remove(key) {
+            self.active_count = self.active_count.saturating_sub(1);
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_count
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.active_count > 0
+    }
 }
 
 impl LumaViewApp {
@@ -190,6 +265,197 @@ impl LumaViewApp {
         .detach();
     }
 
+    /// Copies the selected gallery entries (or the currently focused entry) as real Windows
+    /// `CF_HDROP` files onto the system clipboard so `Ctrl+V` pastes directly into Desktop / WeChat.
+    pub fn copy_gallery_selection_files(&mut self, cx: &mut Context<Self>) {
+        let mut indices: Vec<usize> = if !self.gallery.selected_entries.is_empty() {
+            self.gallery.selected_entries.iter().copied().collect()
+        } else if let Some(&e_idx) = self
+            .gallery
+            .filtered_indices
+            .get(self.gallery.focus_filtered_idx)
+        {
+            vec![e_idx]
+        } else {
+            return;
+        };
+        indices.sort_unstable();
+
+        let mut paths = Vec::new();
+        for idx in &indices {
+            if let Some(entry) = self.state.entries.get(*idx) {
+                match resolve_drag_targets(entry, entry.default_layer(), &self.config) {
+                    ResolvedDragTarget::PhysicalFiles(ps) => paths.extend(ps),
+                    ResolvedDragTarget::ExtractEmbeddedJpgFromRaw(raw) => paths.push(raw),
+                }
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let file_count = paths.len();
+        let job = cx.background_spawn(async move {
+            copy_files_to_clipboard(&paths).map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(()) => app.show_toast(
+                    format!("已复制 {file_count} 个文件（可直接 Ctrl+V 粘贴到桌面 / 微信 / 文件夹）"),
+                    Some(app.palette().accent),
+                    cx,
+                ),
+                Err(e) => app.show_toast(format!("复制文件失败: {e}"), None, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Drag-out copy from Gallery: drags all selected items (or the clicked item if unselected)
+    /// into Explorer or any external Windows application via native OLE DoDragDrop.
+    pub fn trigger_drag_out_for_gallery_selection(
+        &mut self,
+        clicked_entry_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.outbound_drag_active {
+            return;
+        }
+        let indices: Vec<usize> = if self.gallery.selected_entries.contains(&clicked_entry_idx)
+            && self.gallery.selected_entries.len() > 1
+        {
+            let mut v: Vec<usize> = self.gallery.selected_entries.iter().copied().collect();
+            v.sort_unstable();
+            v
+        } else {
+            if let Some(entry) = self.state.entries.get(clicked_entry_idx).cloned() {
+                self.trigger_drag_out_for_entry(&entry, cx);
+            }
+            return;
+        };
+
+        let mut paths = Vec::new();
+        for idx in &indices {
+            if let Some(entry) = self.state.entries.get(*idx) {
+                match resolve_drag_targets(entry, entry.default_layer(), &self.config) {
+                    ResolvedDragTarget::PhysicalFiles(ps) => paths.extend(ps),
+                    ResolvedDragTarget::ExtractEmbeddedJpgFromRaw(raw) => paths.push(raw),
+                }
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let label = format!("{} 个文件", paths.len());
+        self.outbound_drag_active = true;
+        cx.spawn(async move |this, cx| {
+            let result = start_copy_drag(paths).map_err(|e| e.to_string());
+            let _ = this.update(cx, |app, cx| {
+                app.outbound_drag_active = false;
+                app.outbound_drag_finished_at = Some(std::time::Instant::now());
+                match result {
+                    Ok(DragOutcome::Copied) => app.show_toast(
+                        format!("已复制至目标文件夹：{label}"),
+                        Some(app.palette().accent),
+                        cx,
+                    ),
+                    Ok(DragOutcome::Cancelled) => app.show_toast("已取消拖拽复制", None, cx),
+                    Err(e) => app.show_toast(format!("拖拽复制失败: {e}"), None, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Humane delete entry point for Gallery mode: supports both multi-selection and focused item.
+    pub fn request_delete_gallery_selection(&mut self, cx: &mut Context<Self>) {
+        if self.delete_in_flight {
+            return;
+        }
+        let mut target_indices: Vec<usize> = if !self.gallery.selected_entries.is_empty() {
+            self.gallery.selected_entries.iter().copied().collect()
+        } else if let Some(&e_idx) = self
+            .gallery
+            .filtered_indices
+            .get(self.gallery.focus_filtered_idx)
+        {
+            vec![e_idx]
+        } else {
+            return;
+        };
+        target_indices.sort_unstable();
+
+        let mut primary_paths = Vec::new();
+        let mut physical_paths = Vec::new();
+        let mut any_paired_both = false;
+        for idx in &target_indices {
+            if let Some(entry) = self.state.entries.get(*idx) {
+                let resolved = resolve_delete_targets(entry, entry.default_layer(), &self.config);
+                if resolved.len() > 1 {
+                    any_paired_both = true;
+                }
+                primary_paths.push(entry.primary_path().to_path_buf());
+                physical_paths.extend(resolved);
+            }
+        }
+        if physical_paths.is_empty() {
+            return;
+        }
+
+        let count = primary_paths.len();
+        let toast_msg = if count == 1 {
+            let name = primary_paths[0]
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("文件");
+            format!("已移入回收站：{name}")
+        } else {
+            format!("已将 {count} 项 ({} 个文件) 移入回收站", physical_paths.len())
+        };
+        let plan = DeletePlan {
+            primary_paths: primary_paths.clone(),
+            paths: physical_paths.clone(),
+            toast_msg: toast_msg.clone(),
+        };
+
+        if self.skip_delete_confirm_session {
+            self.execute_delete_plan(plan, cx);
+            return;
+        }
+
+        let title = if count == 1 {
+            if any_paired_both {
+                "将 RAW + JPG 双文件移入回收站？".to_owned()
+            } else {
+                "将此文件移入回收站？".to_owned()
+            }
+        } else {
+            format!("将选中的 {count} 个项目移入回收站？")
+        };
+        let names: Vec<String> = physical_paths
+            .iter()
+            .take(4)
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(ToOwned::to_owned))
+            .collect();
+        let detail = if physical_paths.len() > 4 {
+            format!("{} 等共 {} 个文件", names.join("、"), physical_paths.len())
+        } else {
+            names.join("  +  ")
+        };
+
+        self.close_menus(cx);
+        self.pending_delete_confirm = Some(PendingDeleteConfirm {
+            primary_paths,
+            paths: physical_paths,
+            title,
+            detail,
+            is_paired_both: any_paired_both,
+            toast_msg,
+        });
+        self.delete_confirm_presence.open();
+        cx.notify();
+    }
+
     /// Humane delete entry point: opens a lightweight confirmation modal showing exact file(s)
     /// (and whether RAW+JPG will both be moved to Recycle Bin), unless the user opted into
     /// session-wide skip ("本次运行不再提示") during fast culling.
@@ -234,7 +500,7 @@ impl LumaViewApp {
         let detail = file_names.join("  +  ");
         self.close_menus(cx);
         self.pending_delete_confirm = Some(PendingDeleteConfirm {
-            primary_path: plan.primary_path,
+            primary_paths: plan.primary_paths,
             paths: plan.paths,
             title,
             detail,
@@ -253,7 +519,7 @@ impl LumaViewApp {
         };
         self.execute_delete_plan(
             DeletePlan {
-                primary_path: pending.primary_path,
+                primary_paths: pending.primary_paths,
                 paths: pending.paths,
                 toast_msg: pending.toast_msg,
             },
@@ -307,18 +573,58 @@ impl LumaViewApp {
     }
 
     fn apply_delete_success(&mut self, plan: DeletePlan, cx: &mut Context<Self>) {
+        if self.is_gallery_mode() || plan.primary_paths.len() > 1 {
+            self.state.entries.retain(|entry| {
+                !plan
+                    .primary_paths
+                    .iter()
+                    .any(|deleted| entry.matches_path(deleted))
+            });
+            for deleted in &plan.primary_paths {
+                self.retired_images
+                    .retire_opt(self.gallery.thumbs.remove(deleted));
+                self.retired_images
+                    .retire_opt(self.thumb_images.remove(deleted));
+                self.gallery.aspect_ratios.remove(deleted);
+                self.gallery.failed_thumbs.remove(deleted);
+            }
+            self.gallery.clear_selection();
+            if self.state.entries.is_empty() {
+                self.clear_navigation();
+            } else {
+                self.state.current_index = self
+                    .state
+                    .current_index
+                    .min(self.state.entries.len() - 1);
+            }
+            self.rebuild_gallery_filtered_list();
+            self.ensure_gallery_layout();
+            self.schedule_gallery_visible_thumbs(true);
+            self.show_toast(plan.toast_msg, None, cx);
+            return;
+        }
+
+        let Some(primary_path) = plan.primary_paths.first() else {
+            self.show_toast(plan.toast_msg, None, cx);
+            return;
+        };
         let Some(target_idx) = self
             .state
             .entries
             .iter()
-            .position(|entry| entry.matches_path(&plan.primary_path))
+            .position(|entry| entry.matches_path(primary_path))
         else {
             self.show_toast(plan.toast_msg, None, cx);
             return;
         };
         self.state.entries.remove(target_idx);
+        self.rebuild_gallery_filtered_list();
         if self.state.entries.is_empty() {
             self.clear_navigation();
+            if self.current_dir.is_some() {
+                self.gallery
+                    .set_view_mode_instant(crate::views::gallery::ViewMode::Gallery);
+            }
         } else if let Some(mut cmp) = self.state.compare {
             match cmp.on_entry_removed(target_idx, self.state.entries.len()) {
                 CompareRemovalOutcome::ExitCompare { remaining_index } => {
@@ -406,6 +712,28 @@ impl LumaViewApp {
         .detach();
     }
 
+    pub fn open_folder_picker(&mut self, cx: &mut Context<Self>) {
+        let start_dir = self.current_dir.clone();
+        let job = cx.background_spawn(async move {
+            let mut dlg = rfd::FileDialog::new().set_title("选择文件夹以图库浏览");
+            if let Some(dir) = start_dir
+                && dir.is_dir()
+            {
+                dlg = dlg.set_directory(dir);
+            }
+            dlg.pick_folder()
+        });
+        cx.spawn(async move |this, cx| {
+            let Some(dir) = job.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.navigate_folder_with_history(dir, cx);
+            });
+        })
+        .detach();
+    }
+
     pub fn save_visible_dialog(&mut self, cx: &mut Context<Self>) {
         if self.current_video_path().is_some() {
             return;
@@ -422,6 +750,36 @@ impl LumaViewApp {
         let is_raw = classify_path(&source_path)
             .is_some_and(|info| info.kind == FormatKind::CameraRaw);
         let prefer_true_raw = is_raw || self.state.active_layer == ActiveLayer::RawTrueSensor;
+
+        let jpeg_quality = self.config.adjustment_jpeg_quality;
+        let default_ext = match self.config.adjustment_export_format {
+            AdjustmentExportFormat::Jpeg => "jpg",
+            AdjustmentExportFormat::Tiff => "tiff",
+            AdjustmentExportFormat::Png => "png",
+        };
+        let job_key: ExportJobKey = (
+            source_path.clone(),
+            params_fp,
+            transform.quarter_turns,
+            transform.flip_h,
+            transform.flip_v,
+            default_ext,
+        );
+        match self.export_limiter.try_acquire(job_key.clone(), Instant::now()) {
+            Ok(()) => {}
+            Err(ExportGateReject::AlreadyExportingSame) => {
+                self.show_toast("正在导出当前图片，请稍候…", None, cx);
+                return;
+            }
+            Err(ExportGateReject::RateLimited) => {
+                self.show_toast("点击过快，每秒最多触发 2 次导出", None, cx);
+                return;
+            }
+            Err(ExportGateReject::ConcurrencyFull) => {
+                self.show_toast("已有导出任务在进行中，请稍候片刻", None, cx);
+                return;
+            }
+        }
 
         // Reuse already-rendered full-resolution frame when its fingerprint matches;
         // otherwise pass already-decoded full-res source or decode full-res off UI thread.
@@ -442,12 +800,6 @@ impl LumaViewApp {
             .filter(|(g, p, _)| *g == viewer_gen && p == &source_path)
             .map(|(_, _, f)| Arc::clone(f));
 
-        let jpeg_quality = self.config.adjustment_jpeg_quality;
-        let default_ext = match self.config.adjustment_export_format {
-            AdjustmentExportFormat::Jpeg => "jpg",
-            AdjustmentExportFormat::Tiff => "tiff",
-            AdjustmentExportFormat::Png => "png",
-        };
         let stem = source_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -462,12 +814,17 @@ impl LumaViewApp {
         let cache_dir = lumaview_core::config::npu_cache_dir();
         let hw_pref = self.ai_hw_pref();
         let will_run_full_denoise = params.has_ai_denoise() && self.model_pack_status.has_drunet;
-        if will_run_full_denoise {
-            self.show_toast(
-                "正在 NPU 全分辨率分块降噪并保存副本…",
-                Some(self.palette().accent),
-                cx,
-            );
+        let start_toast = if will_run_full_denoise {
+            "正在 NPU 全分辨率分块降噪并保存副本…"
+        } else if save_mode != AdjustmentSaveMode::AskEveryTime {
+            "正在导出全分辨率副本…"
+        } else {
+            ""
+        };
+        if !start_toast.is_empty() {
+            self.show_toast(start_toast, Some(self.palette().accent), cx);
+        } else {
+            cx.notify();
         }
 
         let job = cx.background_spawn(async move {
@@ -476,121 +833,183 @@ impl LumaViewApp {
                 AdjustmentSaveMode::Subfolder => source_dir.map(|dir| dir.join(&subfolder)),
                 AdjustmentSaveMode::AskEveryTime => None,
             };
-            let dest = if let Some(dir) = configured_dir {
+            let (dest, reserved_placeholder) = if let Some(dir) = configured_dir {
                 if let Err(err) = std::fs::create_dir_all(&dir) {
-                    return Some((dir, Err(format!("无法创建导出目录: {err}"))));
+                    return Some((dir, Err(format!("无法创建导出目录: {err}")), None, None));
                 }
-                resolve_unique_export_path(&dir, &stem, default_ext)
+                match reserve_unique_export_path(&dir, &stem, default_ext) {
+                    Ok(path) => (path, true),
+                    Err(err) => {
+                        return Some((dir, Err(format!("无法分配唯一导出文件名: {err}")), None, None));
+                    }
+                }
             } else {
-                rfd::FileDialog::new()
-                    .set_title("保存调色副本（不会覆盖原图）")
-                    .set_file_name(&default_name)
-                    .add_filter("JPEG", &["jpg", "jpeg"])
-                    .add_filter("PNG", &["png"])
-                    .add_filter("TIFF", &["tif", "tiff"])
-                    .add_filter("WebP", &["webp"])
-                    .save_file()?
+                (
+                    rfd::FileDialog::new()
+                        .set_title("保存调色副本（不会覆盖原图）")
+                        .set_file_name(&default_name)
+                        .add_filter("JPEG", &["jpg", "jpeg"])
+                        .add_filter("PNG", &["png"])
+                        .add_filter("TIFF", &["tif", "tiff"])
+                        .add_filter("WebP", &["webp"])
+                        .save_file()?,
+                    false,
+                )
             };
 
-            // Produce the exact full-resolution adjusted & oriented frame off the UI thread.
-            let export_frame = if let Some(full_adj) = cached_adjusted_full {
-                if transform.is_identity() {
-                    full_adj
-                } else {
-                    Arc::new(apply_transform_bgra(&full_adj, transform))
-                }
-            } else {
-                let raw_full = if let Some(src_full) = cached_source_full {
-                    Ok(src_full)
-                } else {
-                    let mode = if prefer_true_raw {
-                        DecodeMode::TrueRaw
-                    } else {
-                        DecodeMode::FastPreview
-                    };
-                    decode_display_frame(&source_path, 0, None, mode)
-                        .or_else(|err| {
-                            if prefer_true_raw {
-                                decode_display_frame(&source_path, 0, None, DecodeMode::FastPreview)
-                            } else {
-                                Err(err)
-                            }
-                        })
-                        .map(Arc::new)
-                };
-                match raw_full {
-                    Ok(full_src) => {
-                        let oriented = if transform.is_identity() {
-                            full_src
+            // Produce & encode the full-resolution frame inside the core-capped export pool
+            // so heavy 45MP Rayon work always leaves >=2 cores free for the 120Hz UI thread.
+            let (export_frame, newly_decoded_source, newly_rendered_full, res) =
+                run_on_export_pool(|| {
+                    let mut newly_decoded_source = None;
+                    let mut newly_rendered_full = None;
+                    let export_frame = if let Some(full_adj) = cached_adjusted_full {
+                        if transform.is_identity() {
+                            full_adj
                         } else {
-                            Arc::new(apply_transform_bgra(&full_src, transform))
+                            Arc::new(apply_transform_bgra(&full_adj, transform))
+                        }
+                    } else {
+                        let raw_full = if let Some(src_full) = cached_source_full {
+                            Ok(src_full)
+                        } else {
+                            let mode = if prefer_true_raw {
+                                DecodeMode::TrueRaw
+                            } else {
+                                DecodeMode::FastPreview
+                            };
+                            decode_display_frame(&source_path, 0, None, mode)
+                                .or_else(|err| {
+                                    if prefer_true_raw {
+                                        decode_display_frame(
+                                            &source_path,
+                                            0,
+                                            None,
+                                            DecodeMode::FastPreview,
+                                        )
+                                    } else {
+                                        Err(err)
+                                    }
+                                })
+                                .map(|f| {
+                                    let arc = Arc::new(f);
+                                    newly_decoded_source = Some(Arc::clone(&arc));
+                                    arc
+                                })
                         };
-                        let base_full = if will_run_full_denoise {
-                            match crate::film_bridge::run_drunet_denoise_frame(
-                                &oriented,
-                                params.ai_denoise,
-                                &models_dir,
-                                &cache_dir,
-                                hw_pref,
-                                None,
-                                |_, _| {},
-                            ) {
-                                Ok((denoised, _, _)) => Arc::new(denoised),
-                                Err(e) => {
-                                    log::warn!("全分辨率 DRUNet 降噪回退原图: {e}");
+                        match raw_full {
+                            Ok(full_src) => {
+                                let oriented = if transform.is_identity() {
+                                    full_src
+                                } else {
+                                    Arc::new(apply_transform_bgra(&full_src, transform))
+                                };
+                                let base_full = if will_run_full_denoise {
+                                    match crate::film_bridge::run_drunet_denoise_frame(
+                                        &oriented,
+                                        params.ai_denoise,
+                                        &models_dir,
+                                        &cache_dir,
+                                        hw_pref,
+                                        None,
+                                        |_, _| {},
+                                    ) {
+                                        Ok((denoised, _, _)) => Arc::new(denoised),
+                                        Err(e) => {
+                                            log::warn!("全分辨率 DRUNet 降噪回退原图: {e}");
+                                            oriented
+                                        }
+                                    }
+                                } else {
                                     oriented
+                                };
+                                if params.is_identity() {
+                                    base_full
+                                } else {
+                                    match apply_adjustments_with_context(
+                                        &base_full,
+                                        &params,
+                                        RenderQuality::Full,
+                                        semantic_masks.as_deref(),
+                                        None,
+                                    ) {
+                                        Ok(adj) => {
+                                            let arc = Arc::new(adj);
+                                            if transform.is_identity() {
+                                                newly_rendered_full = Some(Arc::clone(&arc));
+                                            }
+                                            arc
+                                        }
+                                        Err(e) => {
+                                            return (
+                                                base_full,
+                                                newly_decoded_source,
+                                                None,
+                                                Err(e.to_string()),
+                                            );
+                                        }
+                                    }
                                 }
                             }
-                        } else {
-                            oriented
-                        };
-                        if params.is_identity() {
-                            base_full
-                        } else {
-                            match apply_adjustments_with_context(
-                                &base_full,
-                                &params,
-                                RenderQuality::Full,
-                                semantic_masks.as_deref(),
-                                None,
-                            ) {
-                                Ok(adj) => Arc::new(adj),
-                                Err(e) => return Some((dest, Err(e.to_string()))),
-                            }
+                            Err(_) => fallback_display,
                         }
-                    }
-                    Err(_) => fallback_display,
-                }
-            };
+                    };
 
-            let res = save_visible_image_safe(&export_frame, &source_path, &dest, jpeg_quality)
-                .map_err(|e| e.to_string());
-            Some((dest, res))
+                    let res =
+                        save_visible_image_safe(&export_frame, &source_path, &dest, jpeg_quality)
+                            .map_err(|e| e.to_string());
+                    (export_frame, newly_decoded_source, newly_rendered_full, res)
+                });
+            let _ = export_frame;
+            if res.is_err() && reserved_placeholder {
+                let _ = std::fs::remove_file(&dest);
+            }
+            Some((dest, res, newly_decoded_source, newly_rendered_full))
         });
         cx.spawn(async move |this, cx| {
-            let Some((dest, res)) = job.await else {
-                return;
-            };
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(()) => {
-                    // Only refresh album silently if exported directly into the current viewed dir,
-                    // preserving the active original photo without flashing or index jumping.
-                    if let (Some(cur_dir), Some(dest_parent)) =
-                        (app.current_dir.as_deref(), dest.parent())
-                        && cur_dir == dest_parent
-                    {
-                        app.rescan_preserving_current(cx);
+            let outcome = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.export_limiter.release(&job_key);
+                let Some((dest, res, decoded_src, rendered_adj)) = outcome else {
+                    cx.notify();
+                    return;
+                };
+                // Cache full-resolution decoded source & adjusted output back for instant re-export
+                if app.state.generation == viewer_gen
+                    && app.state.current_path() == Some(job_key.0.as_path())
+                {
+                    if let Some(src_full) = decoded_src {
+                        app.full_res_source_frame = Some((viewer_gen, job_key.0.clone(), src_full));
                     }
-                    app.show_toast(
-                        format!(
-                            "已保存副本：{}",
-                            dest.file_name().and_then(|s| s.to_str()).unwrap_or("")
-                        ),
-                        Some(app.palette().accent),
-                        cx,
-                    );
+                    if let Some(adj_full) = rendered_adj
+                        && app.adjustment.params().clamped().fingerprint() == params_fp
+                    {
+                        app.full_res_requested_for = Some((viewer_gen, job_key.0.clone()));
+                        app.full_res_frame = Some(adj_full);
+                        app.full_res_adjusted_fp = Some(params_fp);
+                    }
                 }
-                Err(e) => app.show_toast(format!("保存失败: {e}"), None, cx),
+                match res {
+                    Ok(()) => {
+                        // Only refresh album silently if exported directly into the current viewed dir,
+                        // preserving the active original photo without flashing or index jumping.
+                        if let (Some(cur_dir), Some(dest_parent)) =
+                            (app.current_dir.as_deref(), dest.parent())
+                            && cur_dir == dest_parent
+                        {
+                            app.rescan_preserving_current(cx);
+                        }
+                        app.show_toast(
+                            format!(
+                                "已保存副本：{}",
+                                dest.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                            ),
+                            Some(app.palette().accent),
+                            cx,
+                        );
+                    }
+                    Err(e) => app.show_toast(format!("保存失败: {e}"), None, cx),
+                }
             });
         })
         .detach();
@@ -815,5 +1234,72 @@ mod tests {
             renamed_selection_target(&pairs, &raw),
             Some(dir.path().join("日落_047.CR3"))
         );
+    }
+
+    #[test]
+    fn export_rate_limiter_enforces_per_second_cooldown_dedup_and_concurrency() {
+        let mut limiter = ExportRateLimiter::default();
+        let t0 = Instant::now();
+        let k1: ExportJobKey = (
+            PathBuf::from("a.jpg"),
+            AdjustmentFingerprint::IDENTITY,
+            0,
+            false,
+            false,
+            "jpg",
+        );
+        let k2: ExportJobKey = (
+            PathBuf::from("b.jpg"),
+            AdjustmentFingerprint::IDENTITY,
+            0,
+            false,
+            false,
+            "jpg",
+        );
+        let k3: ExportJobKey = (
+            PathBuf::from("c.jpg"),
+            AdjustmentFingerprint::IDENTITY,
+            0,
+            false,
+            false,
+            "jpg",
+        );
+
+        // 1st click succeeds
+        assert_eq!(limiter.try_acquire(k1.clone(), t0), Ok(()));
+        // Duplicate click on same photo/params while running is rejected immediately
+        assert_eq!(
+            limiter.try_acquire(k1.clone(), t0 + Duration::from_millis(500)),
+            Err(ExportGateReject::AlreadyExportingSame)
+        );
+        // Different photo clicked within 450ms cooldown is rate-limited
+        assert_eq!(
+            limiter.try_acquire(k2.clone(), t0 + Duration::from_millis(200)),
+            Err(ExportGateReject::RateLimited)
+        );
+        // After 500ms (>= 450ms), 2nd distinct photo succeeds (2/sec cap reached)
+        assert_eq!(
+            limiter.try_acquire(k2.clone(), t0 + Duration::from_millis(500)),
+            Ok(())
+        );
+        // 3rd concurrent export is rejected by concurrency cap
+        assert_eq!(
+            limiter.try_acquire(k3.clone(), t0 + Duration::from_millis(950)),
+            Err(ExportGateReject::ConcurrencyFull)
+        );
+        // Release k1, but still 2 triggers within the 1.0s rolling window -> rate-limited
+        limiter.release(&k1);
+        assert_eq!(
+            limiter.try_acquire(k3.clone(), t0 + Duration::from_millis(960)),
+            Err(ExportGateReject::RateLimited)
+        );
+        // Once > 1.0s has elapsed since t0, 3rd export succeeds cleanly
+        assert_eq!(
+            limiter.try_acquire(k3.clone(), t0 + Duration::from_millis(1050)),
+            Ok(())
+        );
+        limiter.release(&k2);
+        limiter.release(&k3);
+        assert!(!limiter.is_busy());
     }
 }

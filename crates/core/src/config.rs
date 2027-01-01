@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
@@ -47,6 +47,24 @@ pub enum AdjustmentExportFormat {
     Png,
     Jpeg,
     Tiff,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GalleryLayoutMode {
+    /// Original aspect-ratio staggered waterfall columns (zero cropping, Eagle/Pinterest style).
+    #[default]
+    Masonry,
+    /// Original aspect-ratio full-width equal-height rows (zero cropping, Google Photos style).
+    Justified,
+    /// Classic uniform 1:1 square grid.
+    SquareGrid,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OpenFolderMode {
+    #[default]
+    Gallery,
+    Viewer,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,10 +248,29 @@ pub struct AppConfig {
     /// Cross-vendor hardware accelerator routing (Auto / PreferNpu / PreferGpu DirectML / CpuOnly).
     #[serde(default)]
     pub ai_accelerator: AiAcceleratorMode,
+    /// Persistent gallery thumbnail card edge size in logical pixels (`72..=400`).
+    #[serde(default = "default_gallery_thumb_size")]
+    pub gallery_thumb_size: u32,
+    /// Gallery card arrangement mode (`SquareGrid` or aspect-ratio preserving `Justified`).
+    #[serde(default)]
+    pub gallery_layout: GalleryLayoutMode,
+    /// Whether opening a directory enters the Gallery grid first or jumps straight to single-image Viewer.
+    #[serde(default)]
+    pub open_folder_in: OpenFolderMode,
+    /// Recently visited folders shown in the gallery sidebar (most recent first, max 8).
+    #[serde(default)]
+    pub recent_folders: Vec<PathBuf>,
+    /// Whether the one-time Viewer discovery hint pointing to the top-bar Gallery switcher was shown.
+    #[serde(default)]
+    pub gallery_hint_shown: bool,
 }
 
 fn default_true_cfg() -> bool {
     true
+}
+
+fn default_gallery_thumb_size() -> u32 {
+    crate::gallery_layout::GALLERY_DEFAULT_SIZE
 }
 
 impl Default for AppConfig {
@@ -259,7 +296,7 @@ impl Default for AppConfig {
             window_maximized: false,
             cache: CacheBudgetConfig::default(),
             adjustment_save_mode: AdjustmentSaveMode::AskEveryTime,
-            adjustment_subfolder: "LumaView 调色导出".to_string(),
+            adjustment_subfolder: "Aperturea 调色导出".to_string(),
             adjustment_export_format: AdjustmentExportFormat::Png,
             adjustment_jpeg_quality: 95,
             smart_color_engine: SmartColorEngine::LocalAdaptiveLut,
@@ -267,11 +304,36 @@ impl Default for AppConfig {
             cloud_vision: CloudVisionConfig::default(),
             npu_ai_enabled: true,
             ai_accelerator: AiAcceleratorMode::Auto,
+            gallery_thumb_size: crate::gallery_layout::GALLERY_DEFAULT_SIZE,
+            gallery_layout: GalleryLayoutMode::SquareGrid,
+            open_folder_in: OpenFolderMode::Gallery,
+            recent_folders: Vec::new(),
+            gallery_hint_shown: false,
         }
     }
 }
 
 impl AppConfig {
+    pub fn clamped_gallery_thumb_size(&self) -> u32 {
+        crate::gallery_layout::clamp_thumb_size(self.gallery_thumb_size)
+    }
+
+    pub fn record_recent_folder(&mut self, dir: &Path) {
+        self.recent_folders.retain(|existing| {
+            #[cfg(windows)]
+            {
+                !existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&dir.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                existing != dir
+            }
+        });
+        self.recent_folders.insert(0, dir.to_path_buf());
+        self.recent_folders.truncate(8);
+    }
     /// Effective hardware acceleration preference (honoring legacy `npu_ai_enabled = false`).
     pub fn effective_ai_accelerator(&self) -> AiAcceleratorMode {
         if !self.npu_ai_enabled && self.ai_accelerator == AiAcceleratorMode::Auto {
@@ -303,7 +365,7 @@ pub fn sanitize_subfolder_name(raw: &str) -> String {
     let cleaned = cleaned.replace("..", "");
     let cleaned = cleaned.trim_matches(|c| c == '.' || c == ' ').to_string();
     if cleaned.is_empty() {
-        "LumaView 调色导出".to_string()
+        "Aperturea 调色导出".to_string()
     } else {
         cleaned
     }

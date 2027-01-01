@@ -22,8 +22,6 @@ use crate::interaction::{
 };
 use crate::theme::{ThemePalette, with_alpha};
 
-const TITLEBAR_HEIGHT: f32 = 48.0;
-
 fn loading_preview_fit_size(
     tex_w: f32,
     tex_h: f32,
@@ -41,12 +39,13 @@ fn loading_preview_fit_size(
 
 fn point_in_single_photo_window_rect(
     point: (f32, f32),
+    canvas_origin: (f32, f32),
     canvas_size: (f32, f32),
     photo_size: (f32, f32),
     pan: (f32, f32),
 ) -> bool {
-    let left = (canvas_size.0 - photo_size.0) * 0.5 + pan.0;
-    let top = TITLEBAR_HEIGHT + (canvas_size.1 - photo_size.1) * 0.5 + pan.1;
+    let left = canvas_origin.0 + (canvas_size.0 - photo_size.0) * 0.5 + pan.0;
+    let top = canvas_origin.1 + (canvas_size.1 - photo_size.1) * 0.5 + pan.1;
     point.0 >= left
         && point.0 <= left + photo_size.0
         && point.1 >= top
@@ -55,7 +54,7 @@ fn point_in_single_photo_window_rect(
 
 impl LumaViewApp {
     /// Returns true only when a left-drag begins inside the currently rendered single photo
-    /// in window coordinates (accounting for the 48px custom titlebar above the canvas).
+    /// in window coordinates (accounting for the unified titlebar, card inset, and optional sidebar).
     /// Empty canvas background stays idle and does not start an outbound file drag.
     fn pointer_over_single_photo(&self, x: f32, y: f32) -> bool {
         if self.state.compare.is_some() {
@@ -65,7 +64,13 @@ impl LumaViewApp {
             return false;
         };
         let (photo_size, pan) = self.single_photo_layout(photo);
-        point_in_single_photo_window_rect((x, y), self.canvas_size, photo_size, pan)
+        point_in_single_photo_window_rect(
+            (x, y),
+            self.canvas_origin,
+            self.canvas_size,
+            photo_size,
+            pan,
+        )
     }
 
     pub(crate) fn render_canvas(
@@ -122,18 +127,22 @@ impl LumaViewApp {
                     let now = std::time::Instant::now();
                     let is_double_click = this.double_click_tracker.on_mouse_down(now, (x, y));
 
-                    // Video canvas follows desktop video player conventions:
-                    // single-click toggles Play/Pause (with crisp center OSD), double-click toggles Fullscreen.
+                    // Video canvas: double-click toggles Fullscreen; press+drag >= 8px copies video
+                    // file via Windows OLE drag; clean single-click (MouseUp) toggles Play/Pause!
                     if this.current_video_path().is_some() {
                         this.note_video_activity();
                         if is_double_click {
                             this.canvas_dragging = false;
                             this.drag_origin = None;
+                            this.video_click_pending = false;
                             window.toggle_fullscreen();
                             this.is_fullscreen = !this.is_fullscreen;
                             cx.notify();
                         } else if this.pointer_over_single_photo(x, y) {
-                            this.toggle_video_playback_with_osd(cx);
+                            this.canvas_dragging = true;
+                            this.drag_origin = Some((x, y));
+                            this.drag_out_dispatched = false;
+                            this.video_click_pending = true;
                         }
                         return;
                     }
@@ -214,14 +223,15 @@ impl LumaViewApp {
                     && let Some((ox, oy)) = this.drag_origin
                 {
                     let allow_drag_out = this.state.compare.is_none()
-                        && this.current_video_path().is_none()
-                        && (this.is_unzoomed()
+                        && (this.current_video_path().is_some()
+                            || this.is_unzoomed()
                             || (ev.modifiers.alt && this.pointer_over_single_photo(ox, oy)));
                     if allow_drag_out
                         && !this.drag_out_dispatched
                         && exceeds_drag_threshold((ox, oy), (x, y))
                     {
                         this.double_click_tracker.reset();
+                        this.video_click_pending = false;
                         this.drag_out_dispatched = true;
                         this.canvas_dragging = false;
                         if let Some(entry) = this.active_entry().cloned() {
@@ -237,12 +247,18 @@ impl LumaViewApp {
                     let was_panning = this.canvas_dragging
                         && this.pan_drag_engaged
                         && this.can_pan_current_photo();
+                    let was_video_click =
+                        this.video_click_pending && !this.drag_out_dispatched && this.current_video_path().is_some();
+                    this.video_click_pending = false;
                     this.double_click_tracker.on_mouse_up(std::time::Instant::now());
                     this.canvas_dragging = false;
                     this.drag_origin = None;
                     this.pending_drag_out = None;
                     this.slider_dragging = false;
                     this.slider_drag_engaged = false;
+                    if was_video_click {
+                        this.toggle_video_playback_with_osd(cx);
+                    }
                     if was_panning {
                         this.finish_pan_drag(cx);
                     }
@@ -422,6 +438,7 @@ impl LumaViewApp {
             .active_layer_display_info()
             .map(|(name, _, _)| name)
             .unwrap_or_default();
+        let hide_for_transition = self.is_gallery_transition_active();
         div()
             .size_full()
             .relative()
@@ -429,6 +446,7 @@ impl LumaViewApp {
             .items_center()
             .justify_center()
             .overflow_hidden()
+            .when(hide_for_transition, |el| el.opacity(0.0))
             .when_some(preview, |el, texture| {
                 let sz = texture.size(0);
                 let (draw_w, draw_h) = loading_preview_fit_size(
@@ -535,11 +553,13 @@ impl LumaViewApp {
                 (elapsed < 0.45).then(|| (ic, (1.0 - elapsed / 0.45).clamp(0.0, 1.0)))
             });
 
+        let hide_for_transition = self.is_gallery_transition_active();
         div()
             .size_full()
             .relative()
             .overflow_hidden()
-            // Active crisp GPU photo frame (0ms hard-cut switching, zero fade dip)
+            // Active crisp GPU photo frame (hidden during the shared-element spring flight
+            // so the flying overlay is the sole rendered instance — zero double-image flash!)
             .child(
                 div()
                     .absolute()
@@ -547,6 +567,7 @@ impl LumaViewApp {
                     .top(px(photo_top))
                     .w(px(disp_w))
                     .h(px(disp_h))
+                    .when(hide_for_transition, |el| el.opacity(0.0))
                     .when(tiles.is_empty() || !photo.has_alpha, |el| el.child(
                         img(Arc::clone(&photo.render_image))
                             .w(px(disp_w))
@@ -1089,7 +1110,7 @@ impl LumaViewApp {
                 div()
                     .text_size(px(18.0))
                     .text_color(palette.text_primary)
-                    .child("LumaView 极速相机 RAW 查看器"),
+                    .child("Aperturea 极速相机 RAW 与图库查看器"),
             )
             .child(
                 div()
@@ -1105,9 +1126,20 @@ impl LumaViewApp {
                     .mt(px(6.0))
                     .child(
                         primary_button(
+                            "empty-open-folder",
+                            "打开文件夹 (图库)",
+                            Some(icons::ICON_FOLDER_OPEN),
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_folder_picker(cx))),
+                    )
+                    .child(
+                        pill_button(
                             "empty-open-file",
-                            "打开图片 / RAW 文件 (Ctrl+O)",
-                            Some(icons::ICON_FOLDER),
+                            "打开单张图片 (Ctrl+O)",
+                            Some(icons::ICON_IMAGE_DIM),
+                            None,
+                            false,
                             palette,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open_file_picker(cx))),
@@ -1115,7 +1147,7 @@ impl LumaViewApp {
                     .child(
                         pill_button(
                             "empty-settings",
-                            "偏好设置 & 默认打开方式",
+                            "偏好设置",
                             Some(icons::ICON_SETTINGS),
                             None,
                             false,
@@ -1133,25 +1165,31 @@ fn rgba_white_subtle() -> gpui::Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::{TITLEBAR_HEIGHT, loading_preview_fit_size, point_in_single_photo_window_rect};
+    use super::{loading_preview_fit_size, point_in_single_photo_window_rect};
 
     #[test]
-    fn single_photo_hit_rect_accounts_for_titlebar_offset() {
-        // Canvas is 1280x640 starting at y = 48 (48..688); centered 600x600 photo sits at
-        // x in [340, 940], y in [48 + 20, 48 + 620] = [68, 668].
-        let canvas = (1280.0, 640.0);
+    fn single_photo_hit_rect_accounts_for_unified_canvas_origin() {
+        // Unified card canvas starts at (7, 51) with size 1266x640; centered 600x600 photo sits at
+        // x in [340, 940], y in [51 + 20, 51 + 620] = [71, 671].
+        let origin = (7.0, 51.0);
+        let canvas = (1266.0, 640.0);
         let photo = (600.0, 600.0);
         let pan = (0.0, 0.0);
 
         // Inside titlebar above photo -> must NOT hit
-        assert!(!point_in_single_photo_window_rect((640.0, TITLEBAR_HEIGHT - 4.0), canvas, photo, pan));
-        // Inside empty top margin of canvas (y = 56) -> must NOT hit
-        assert!(!point_in_single_photo_window_rect((640.0, 56.0), canvas, photo, pan));
-        // Inside bottom 48px of photo (y = 655, which failed before the +48px fix) -> MUST hit
-        assert!(point_in_single_photo_window_rect((640.0, 655.0), canvas, photo, pan));
+        assert!(!point_in_single_photo_window_rect((640.0, 44.0), origin, canvas, photo, pan));
+        // Inside empty top margin of canvas (y = 60) -> must NOT hit
+        assert!(!point_in_single_photo_window_rect((640.0, 60.0), origin, canvas, photo, pan));
+        // Inside bottom of photo (y = 660) -> MUST hit
+        assert!(point_in_single_photo_window_rect((640.0, 660.0), origin, canvas, photo, pan));
         // Inside empty left/right dark margins -> must NOT hit
-        assert!(!point_in_single_photo_window_rect((200.0, 360.0), canvas, photo, pan));
-        assert!(!point_in_single_photo_window_rect((1080.0, 360.0), canvas, photo, pan));
+        assert!(!point_in_single_photo_window_rect((200.0, 360.0), origin, canvas, photo, pan));
+        assert!(!point_in_single_photo_window_rect((1080.0, 360.0), origin, canvas, photo, pan));
+
+        // With 212px sidebar open (origin.x = 219.0), left edge shifts right cleanly by 212px
+        let sb_origin = (219.0, 51.0);
+        assert!(!point_in_single_photo_window_rect((400.0, 360.0), sb_origin, (1054.0, 640.0), photo, pan));
+        assert!(point_in_single_photo_window_rect((500.0, 360.0), sb_origin, (1054.0, 640.0), photo, pan));
     }
 
     #[test]

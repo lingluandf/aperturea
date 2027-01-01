@@ -105,6 +105,14 @@ pub enum CacheEvent {
         path: PathBuf,
         frame: Arc<DecodedFrame>,
     },
+    GalleryThumbnailReady {
+        path: PathBuf,
+        tier: u32,
+        frame: Arc<DecodedFrame>,
+    },
+    GalleryThumbnailFailed {
+        path: PathBuf,
+    },
     MetadataReady {
         path: PathBuf,
         analysis: Arc<PhotoAnalysis>,
@@ -151,7 +159,7 @@ impl CacheEngine {
         // never starves the 120Hz GPUI/D3D11 UI thread or foreground preview decoders.
         let active_threads = 2usize;
         let prefetch_threads = (cpus / 4).clamp(1, 2);
-        let thumb_threads = 1usize;
+        let thumb_threads = (cpus / 3).clamp(2, 4);
 
         let active_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(active_threads)
@@ -322,8 +330,67 @@ impl CacheEngine {
             .put_adjustment_params(path, size_bytes, mtime_secs, params)
     }
 
-    pub fn get_thumbnail(&self, path: &PathBuf) -> Option<Arc<DecodedFrame>> {
+    pub fn get_thumbnail(&self, path: &Path) -> Option<Arc<DecodedFrame>> {
         self.thumbnails.lock().get_thumbnail(path)
+    }
+
+    pub fn get_thumbnail_for_tier(
+        &self,
+        path: &Path,
+        desired_tier: u32,
+    ) -> (Option<(u32, Arc<DecodedFrame>)>, bool) {
+        self.thumbnails
+            .lock()
+            .get_thumbnail_for_tier(path, desired_tier)
+    }
+
+    pub fn get_cached_aspect_ratio(&self, path: &Path) -> Option<f32> {
+        self.thumbnails.lock().get_aspect_ratio(path)
+    }
+
+    pub fn thumb_ram_bytes(&self) -> usize {
+        self.thumbnails.lock().thumb_ram_bytes()
+    }
+
+    pub fn gallery_pending_count(&self) -> usize {
+        self.thumbnails.lock().thumb_pending_count()
+    }
+
+    /// Schedules visible + direction-biased prefetch gallery thumbnails at the target tier
+    /// (`128`, `256`, or `512`), cancelling stale jobs from previous scroll windows before disk I/O.
+    pub fn schedule_gallery_window(
+        &self,
+        gallery_generation: u64,
+        visible: &[(&PhotoEntry, u32)],
+        prefetch: &[(&PhotoEntry, u32)],
+    ) {
+        self.thumbnails.lock().advance_gallery(gallery_generation);
+        for &(entry, tier) in visible {
+            let layer = entry.default_layer();
+            let version = entry.version_for_layer(layer);
+            let path = entry.primary_path().to_path_buf();
+            self.schedule_gallery_thumb(
+                path,
+                version.size_bytes,
+                version.mtime_secs,
+                tier,
+                gallery_generation,
+                true,
+            );
+        }
+        for &(entry, tier) in prefetch {
+            let layer = entry.default_layer();
+            let version = entry.version_for_layer(layer);
+            let path = entry.primary_path().to_path_buf();
+            self.schedule_gallery_thumb(
+                path,
+                version.size_bytes,
+                version.mtime_secs,
+                tier,
+                gallery_generation,
+                false,
+            );
+        }
     }
 
     pub fn get_metadata(&self, path: &PathBuf) -> Option<Arc<PhotoAnalysis>> {

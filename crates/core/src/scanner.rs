@@ -336,21 +336,31 @@ pub fn scan_directory(
     Ok(entries)
 }
 
+/// Windows Explorer-style case-insensitive natural sorting (e.g., `clip_test.mp4` < `IMG_2.jpg` < `IMG_10.jpg`),
+/// breaking identical case-folded ties deterministically by original string order.
+fn compare_natural_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let al = a.to_ascii_lowercase();
+    let bl = b.to_ascii_lowercase();
+    alphanumeric_sort::compare_str(&al, &bl).then_with(|| alphanumeric_sort::compare_str(a, b))
+}
+
 pub fn sort_entries(entries: &mut [PhotoEntry], key: SortKey, order: SortOrder) {
     entries.sort_by(|a, b| {
-        let ord =
-            match key {
-                SortKey::Name => alphanumeric_sort::compare_str(a.display_name(), b.display_name()),
-                SortKey::Modified => a.mtime_secs.cmp(&b.mtime_secs).then_with(|| {
-                    alphanumeric_sort::compare_str(a.display_name(), b.display_name())
-                }),
-                SortKey::Size => a.size_bytes.cmp(&b.size_bytes).then_with(|| {
-                    alphanumeric_sort::compare_str(a.display_name(), b.display_name())
-                }),
-                SortKey::Format => a.primary_ext_label.cmp(&b.primary_ext_label).then_with(|| {
-                    alphanumeric_sort::compare_str(a.display_name(), b.display_name())
-                }),
-            };
+        let ord = match key {
+            SortKey::Name => compare_natural_ci(a.display_name(), b.display_name()),
+            SortKey::Modified => a
+                .mtime_secs
+                .cmp(&b.mtime_secs)
+                .then_with(|| compare_natural_ci(a.display_name(), b.display_name())),
+            SortKey::Size => a
+                .size_bytes
+                .cmp(&b.size_bytes)
+                .then_with(|| compare_natural_ci(a.display_name(), b.display_name())),
+            SortKey::Format => a
+                .primary_ext_label
+                .cmp(&b.primary_ext_label)
+                .then_with(|| compare_natural_ci(a.display_name(), b.display_name())),
+        };
         match order {
             SortOrder::Asc => ord,
             SortOrder::Desc => ord.reverse(),
@@ -360,4 +370,59 @@ pub fn sort_entries(entries: &mut [PhotoEntry], key: SortKey, order: SortOrder) 
 
 pub fn find_entry_index(entries: &[PhotoEntry], target: &Path) -> Option<usize> {
     entries.iter().position(|e| e.matches_path(target))
+}
+
+/// Lists immediate visible subdirectories of `dir`, sorted naturally by folder name.
+pub fn list_subdirectories(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = read_dir
+        .flatten()
+        .filter_map(|entry| {
+            let ft = entry.file_type().ok()?;
+            if !ft.is_dir() {
+                return None;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') || name_str.starts_with('$') {
+                return None;
+            }
+            Some(entry.path())
+        })
+        .collect();
+    dirs.sort_by(|a, b| {
+        let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        compare_natural_ci(an, bn)
+    });
+    dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_natural_ci;
+
+    #[test]
+    fn natural_sort_is_case_insensitive_like_windows_explorer() {
+        let mut names = vec![
+            "IMG_0010.jpg",
+            "NIK_0486.jpg",
+            "clip_test.mp4",
+            "IMG_0002.jpg",
+            "中文 名称.jpg",
+        ];
+        names.sort_by(|a, b| compare_natural_ci(a, b));
+        assert_eq!(
+            names,
+            vec![
+                "clip_test.mp4",
+                "IMG_0002.jpg",
+                "IMG_0010.jpg",
+                "NIK_0486.jpg",
+                "中文 名称.jpg",
+            ]
+        );
+    }
 }

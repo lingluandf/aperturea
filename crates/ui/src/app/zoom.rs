@@ -566,25 +566,18 @@ impl LumaViewApp {
     }
 
     fn zoom_anchor_center(&self, cursor_x: f32) -> (f32, f32) {
-        let top_h = if self.is_fullscreen
-            && !self.fullscreen_chrome_presence.should_render()
-            && !self.has_blocking_overlay()
-        {
-            0.0
-        } else {
-            48.0
-        };
+        let (ox, oy) = self.canvas_origin;
         if self.state.compare.is_some() {
             let half_w = self.canvas_size.0 * 0.5;
-            let cx = if cursor_x < half_w {
-                half_w * 0.5
+            let cx = if cursor_x < ox + half_w {
+                ox + half_w * 0.5
             } else {
-                half_w * 1.5
+                ox + half_w * 1.5
             };
-            let cy = top_h + 44.0 + (self.canvas_size.1 - 50.0) * 0.5;
+            let cy = oy + 44.0 + (self.canvas_size.1 - 50.0) * 0.5;
             (cx, cy)
         } else {
-            (self.canvas_size.0 * 0.5, top_h + self.canvas_size.1 * 0.5)
+            (ox + self.canvas_size.0 * 0.5, oy + self.canvas_size.1 * 0.5)
         }
     }
 

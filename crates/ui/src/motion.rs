@@ -53,6 +53,11 @@ impl SpringConfig {
         Self::new(260.0, 32.25, 1.0).with_epsilon(0.2)
     }
 
+    /// Smooth view transition spring (Gallery <-> Viewer shared-element glide, ~250ms, zeta = 1.0).
+    pub const fn view_transition() -> Self {
+        Self::new(340.0, 36.88, 1.0).with_epsilon(0.001)
+    }
+
     /// Playful subtle tactile flip/rotate response (~160ms).
     pub const fn transform() -> Self {
         Self::new(360.0, 30.0, 1.0)

@@ -203,7 +203,7 @@ impl LumaViewApp {
         self.show_toast(msg, Some(self.palette().accent), cx);
     }
 
-    pub(super) fn clear_compare(&mut self) {
+    pub(crate) fn clear_compare(&mut self) {
         self.state.compare = None;
         let old = self.compare_left_photo.take();
         self.retire_photo(old);

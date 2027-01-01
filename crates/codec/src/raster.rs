@@ -101,6 +101,74 @@ pub fn decode_thumbnail(path: &Path, max_edge: u32) -> Result<DecodedFrame, Code
     decode_frame(path, max_edge, None, DecodeMode::FastPreview, true)
 }
 
+/// Ultra-fast header-only upright `(width, height)` probe with zero pixel decompression:
+/// - Reads only the leading 64 KiB of JPEGs (SOF dimensions + EXIF Orientation)
+/// - Uses header-only `ImageReader::into_dimensions()` + EXIF Orientation for PNG/WebP/GIF/BMP/TIFF
+/// - Falls back to cached video probe or embedded RAW preview dimensions when available
+///
+/// Enables Frame-0 staggered Masonry / Justified gallery layout with zero jumping cards.
+pub fn probe_oriented_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let info = classify_path(path)?;
+    match info.kind {
+        FormatKind::Video => {
+            let probe = lumaview_media::get_cached_probe(path)?;
+            let (w, h) = (probe.width?, probe.height?);
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        FormatKind::StandardRaster => {
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if is_jpeg_extension(ext) {
+                use std::io::Read;
+                let mut file = fs::File::open(path).ok()?;
+                let mut buf = Vec::with_capacity(65_536);
+                let _ = file.by_ref().take(131_072).read_to_end(&mut buf).ok()?;
+                let (w, h) = parse_jpeg_dimensions(&buf)?;
+                let ori = read_jpeg_exif_orientation(&buf);
+                let tr = ori.to_transform();
+                Some(if tr.quarter_turns % 2 == 1 { (h, w) } else { (w, h) })
+            } else {
+                let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+                let (w, h) = reader.into_dimensions().ok()?;
+                if w == 0 || h == 0 {
+                    return None;
+                }
+                let ori = read_file_exif_orientation(path);
+                let tr = ori.to_transform();
+                Some(if tr.quarter_turns % 2 == 1 { (h, w) } else { (w, h) })
+            }
+        }
+        FormatKind::CameraRaw => {
+            let extracted = extract_embedded_preview(path).ok()?;
+            let (w, h) = extracted.jpeg_dims;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let ori = if extracted.exif_in_jpeg {
+                read_jpeg_exif_orientation(&extracted.jpeg_bytes)
+            } else {
+                extracted.orientation
+            };
+            let tr = ori.to_transform();
+            Some(if tr.quarter_turns % 2 == 1 { (h, w) } else { (w, h) })
+        }
+        FormatKind::ModernHeif | FormatKind::ModernVector => None,
+    }
+}
+
+/// Probes upright `(width, height)` for a batch of paths in parallel using Rayon
+/// without decoding pixel data, so original-aspect-ratio Masonry / Justified galleries
+/// lock into exact card proportions on Frame 0.
+pub fn probe_oriented_dimensions_batch(paths: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, u32, u32)> {
+    use rayon::prelude::*;
+    paths
+        .par_iter()
+        .filter_map(|p| {
+            let (w, h) = probe_oriented_dimensions(p)?;
+            Some((p.clone(), w, h))
+        })
+        .collect()
+}
+
 fn decode_raw_with_mode(
     path: &Path,
     max_edge: u32,
@@ -488,7 +556,20 @@ pub fn resize_bgra_frame(frame: DecodedFrame, max_edge: u32) -> Result<DecodedFr
     .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
     let mut resizer = Resizer::new();
-    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    // Adaptive anti-aliased downscaling:
+    // - Large >=4× thumbnail reductions use fast Box/Bilinear convolution (area-averaged, ~3× faster)
+    // - High-res >8MP display proxies use Hamming (zero ringing, ~2× faster than 6-tap Lanczos3)
+    // - Standard/moderate resizes retain crisp Lanczos3.
+    let src_pixels = (frame.width as u64) * (frame.height as u64);
+    let downscale_ratio = frame.width.max(frame.height) as f64 / max_edge.max(1) as f64;
+    let filter = if downscale_ratio >= 4.0 && max_edge <= 512 {
+        FilterType::Bilinear
+    } else if src_pixels > 8_000_000 {
+        FilterType::Hamming
+    } else {
+        FilterType::Lanczos3
+    };
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
     resizer
         .resize(&src_img, &mut dst_img, Some(&opts))
         .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;

@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod formats;
+pub mod gallery_layout;
 pub mod scanner;
 pub mod shortcuts;
 pub mod state;

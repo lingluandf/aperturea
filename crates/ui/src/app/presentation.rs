@@ -406,6 +406,9 @@ impl LumaViewApp {
                     }
                     self.retired_images
                         .retire_opt(self.thumb_images.remove(&path));
+                    self.retired_images
+                        .retire_opt(self.gallery.thumbs.remove(&path));
+                    self.gallery.failed_thumbs.remove(&path);
                     dirty = true;
                 }
                 CacheEvent::ThumbnailReady { path, .. } => {
@@ -421,11 +424,40 @@ impl LumaViewApp {
                     }
                     dirty = true;
                 }
-                // Gallery thumbnails are consumed by the gallery surface. The
-                // main viewer must still drain these events without treating
-                // them as a display-frame transition.
-                CacheEvent::GalleryThumbnailReady { .. }
-                | CacheEvent::GalleryThumbnailFailed { .. } => {}
+                CacheEvent::GalleryThumbnailReady { path, tier, frame } => {
+                    self.gallery.failed_thumbs.remove(&path);
+                    if frame.orig_width > 0 && frame.orig_height > 0 {
+                        self.gallery
+                            .orig_dims
+                            .insert(path.clone(), (frame.orig_width, frame.orig_height));
+                    }
+                    let ar = if frame.orig_height > 0 {
+                        (frame.orig_width as f32 / frame.orig_height as f32).clamp(0.25, 4.0)
+                    } else {
+                        (frame.width.max(1) as f32 / frame.height.max(1) as f32).clamp(0.25, 4.0)
+                    };
+                    let prev_ar = self.gallery.aspect_ratios.insert(path.clone(), ar);
+                    if prev_ar.is_none_or(|old| (old - ar).abs() > 0.02) {
+                        self.gallery.aspect_version = self.gallery.aspect_version.wrapping_add(1);
+                    }
+                    let should_upload = self
+                        .gallery
+                        .thumbs
+                        .get(&path)
+                        .is_none_or(|(existing_tier, _)| tier >= existing_tier);
+                    if should_upload {
+                        let image = frame_to_render_image(&frame);
+                        let bytes = frame.bgra_pixels.len();
+                        for evicted in self.gallery.thumbs.insert(path, tier, image, bytes) {
+                            self.retired_images.retire(evicted);
+                        }
+                    }
+                    dirty = true;
+                }
+                CacheEvent::GalleryThumbnailFailed { path } => {
+                    self.gallery.failed_thumbs.insert(path);
+                    dirty = true;
+                }
                 CacheEvent::MetadataReady { path, analysis } => {
                     if self.state.current_path() == Some(path.as_path()) {
                         self.current_metadata = Some(analysis);

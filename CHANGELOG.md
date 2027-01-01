@@ -1,21 +1,39 @@
 # Changelog
 
-All notable changes to Aperturea will be documented in this file.
+All notable changes to Aperturea are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+## [1.0.0] - 2027-01-01
 
-## [0.0.1] - 2027-01-01
-
-> 首个公开预览发布版本，对外使用产品名 Aperturea。内部 crate 名称仍保留 lumaview，以保证现有依赖和缓存协议稳定。
-
-### Public preview
-- Published the first public Windows preview of Aperturea.
-- Added a generated Aperturea application icon and branded installer metadata.
-- Added a real viewer screenshot using a synthetic demo image with no personal content.
+Aperturea 1.0.0 is the first complete public Windows milestone. It consolidates the image, RAW, video, cache, adjustment, Windows integration, and update-center work completed in the project workspace.
 
 ### Added
-- **原生 Windows 图像与 RAW 引擎**：基于 Rust（Edition 2024）与 GPUI 0.3（Direct3D 11），支持 15 种常见/现代图像格式与 24 种相机专有 RAW 格式，支持 RAW+JPG 智能配对与图层切换（JPG / RAW 预览 / 真 RAW）。
-- **极速启动与多级缓存**：大目录单文件首图抢先解码与后台自然排序无闪烁合并，四级缓存（VRAM / L2 RAM / `redb` 磁盘缓存 / ±10 预取），以及超大图分块渲染与 L2 内存预算保护。
-- **看图与专业检视工具**：120Hz 弹簧缩放/惯性平移、2-Up 双图同步对比、EXIF 与直方图抽屉、焦点峰值热力图、高光/暗部溢出警示、胶片条、幻灯片播放、深浅色主题与快捷键速查面板（`F1` / `?`）。
-- **Windows 系统集成与安装器**：单实例命名管道转发与窗口前置激活、右键「打开方式」与默认应用注册（支持 HKCU/HKLM 检测）、独立 STA 线程 OLE 拖出、回收站删除、批量重命名、外部编辑器调用，以及 Inno Setup 6 安装脚本（`installer/lumaview.iss`）。
-- **诊断与工程化**：`%LOCALAPPDATA%\LumaView\logs\` 滚动文件日志与 panic 崩溃记录、crate 分层依赖守卫（`scripts/check-layers.ps1`）、Windows PowerShell 5.1 全量验证脚本（`scripts/verify-all.ps1`）与 GitHub Actions Windows CI 配置。\r\n
+
+- Native Windows image, RAW, and video viewer built with Rust 2024, GPUI, and Direct3D 11.
+- Broad image and camera RAW coverage with RAW+JPG pairing and switchable RAW layers.
+- MP4, MOV, MKV, WebM, BRAW, R3D, and other supported video container paths with play, pause, resume, and seeking.
+- Current-frame priority, current-thumbnail fallback, directional prefetch, bounded multi-level cache, stale-request invalidation, and slow-reader black-screen protection.
+- Filmstrip virtualization, natural ordering, thumbnail concurrency limits, and cache eviction for large folders.
+- EXIF and camera metadata, histogram, clipping warnings, focus peaking, two-up comparison, zoom, pan, slideshow, themes, and shortcuts.
+- Exposure, white balance, curves, HSL, dehaze, LUT import/recommendation, optical depth blur, AI lighting, low-light reconstruction, and NPU denoise paths.
+- Full-resolution background adjustment rendering and atomic export paths.
+- Windows file associations, Open With registration, single-instance activation, drag-out copy, recycle-bin deletion, batch rename, and external editor launching.
+- Chinese installer metadata, portable packaging, generated Aperturea icon, and SHA256 checksum support.
+- GitHub update center with version check, official-first download, mirror fallback, progress reporting, SHA256 verification, and installation confirmation.
+- Separate Chinese and English project documentation with safe generated screenshots.
+
+### Improved
+
+- Layer boundaries are checked with `scripts/check-layers.ps1`.
+- Heavy decoding, cache work, adjustment rendering, and model tasks remain outside the UI view layer.
+- The release homepage now documents the feature matrix, architecture, screenshots, build steps, release policy, and known limitations.
+
+### Known limitations
+
+- Video hardware acceleration depends on Windows, GPU drivers, and source-file parameters.
+- Public download mirrors are third-party services and remain subject to availability.
+- The update center verifies and stages downloads but does not silently replace the running executable.
+- The virtualized folder gallery continues as a separate follow-up milestone.
+
+## [0.0.1]
+
+The initial public preview branding and packaging work. Historical details remain available in the repository history.

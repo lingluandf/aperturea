@@ -8,10 +8,28 @@ use lumaview_core::scanner::{ActiveLayer, SortKey, SortOrder};
 use lumaview_platform_win::display::reveal_in_explorer;
 
 use crate::app::{ActiveMenu, ActiveSubmenu, LumaViewApp};
-use crate::components::button::{menu_divider, menu_item_row, svg_icon};
+use crate::components::button::{menu_divider, menu_item_row, menu_item_row_danger, svg_icon};
 use crate::icons;
 use crate::interaction::compute_submenu_layout;
 use crate::theme::{ThemePalette, with_alpha};
+
+/// Computes a viewport-safe top Y coordinate for a floating context menu:
+/// opens downward when space permits, flips cleanly upward above the cursor when near the bottom,
+/// and clamps inside `[52.0 .. vp_h - est_h - 12.0]` when clicking near the vertical center.
+fn clamp_context_menu_top(click_y: f32, est_height: f32, vp_h: f32) -> f32 {
+    const MIN_Y: f32 = 52.0;
+    const BOTTOM_MARGIN: f32 = 12.0;
+    if click_y + est_height <= vp_h - BOTTOM_MARGIN {
+        click_y.max(MIN_Y)
+    } else {
+        let flipped = click_y - est_height;
+        if flipped >= MIN_Y {
+            flipped
+        } else {
+            (vp_h - est_height - BOTTOM_MARGIN).max(MIN_Y)
+        }
+    }
+}
 
 impl LumaViewApp {
     pub(crate) fn render_active_menus(
@@ -27,6 +45,8 @@ impl LumaViewApp {
             ActiveMenu::SmartToolsPopover => 336.0,
             ActiveMenu::ZoomMenu => 224.0,
             ActiveMenu::ContextMenu => 276.0,
+            ActiveMenu::GallerySortMenu => 218.0,
+            ActiveMenu::GalleryContextMenu => 248.0,
             ActiveMenu::None => 240.0,
         };
         let submenu_w: f32 = 254.0;
@@ -43,29 +63,45 @@ impl LumaViewApp {
         let vp_w = self.viewport_size.0;
         let (raw_x, anchor_y) = match self.active_menu {
             ActiveMenu::EditPopover => (10.0, 50.0),
-            ActiveMenu::MoreMenu => (286.0, 50.0),
-            // Right-align cleanly underneath [打开方式 ⌄] (left of 146px window caption controls)
-            ActiveMenu::OpenWithMenu => ((vp_w - 146.0 - menu_w).max(12.0), 50.0),
+            ActiveMenu::MoreMenu => ((vp_w - 142.0 - menu_w).max(12.0), 50.0),
+            // Right-align cleanly underneath [打开方式 ⌄] (left of ••• + window caption controls)
+            ActiveMenu::OpenWithMenu => ((vp_w - 178.0 - menu_w).max(12.0), 50.0),
             // Centered directly above bottom-center (i) + [focus] buttons
             ActiveMenu::SmartToolsPopover => (((vp_w - menu_w) * 0.5).max(12.0), 0.0),
             // Aligned directly above bottom-right [xx% ⌄] zoom dropdown pill
             ActiveMenu::ZoomMenu => ((vp_w - 248.0 - menu_w).max(12.0), 0.0),
-            ActiveMenu::ContextMenu => (
+            ActiveMenu::GallerySortMenu => {
+                let (bx, by, bw, bh) = *self.gallery.sort_btn_bounds.lock();
+                let x = (bx + bw - menu_w).clamp(12.0, (vp_w - menu_w - 12.0).max(12.0));
+                (x, (by + bh + 4.0).max(52.0))
+            }
+            ActiveMenu::GalleryContextMenu => (
                 self.context_menu_pos.0,
-                self.context_menu_pos
-                    .1
-                    .clamp(52.0, (self.viewport_size.1 - 434.0).max(52.0)),
+                clamp_context_menu_top(self.context_menu_pos.1, 316.0, self.viewport_size.1),
             ),
+            ActiveMenu::ContextMenu => {
+                let est_h = if self.current_video_path().is_some() {
+                    372.0
+                } else {
+                    496.0
+                };
+                (
+                    self.context_menu_pos.0,
+                    clamp_context_menu_top(self.context_menu_pos.1, est_h, self.viewport_size.1),
+                )
+            }
             ActiveMenu::None => (0.0, 0.0),
         };
         let (anchor_x, flip_left) = compute_submenu_layout(raw_x, menu_w, submenu_w, vp_w);
+        let max_panel_h = (self.viewport_size.1 - 64.0).max(160.0);
 
         let mut primary = div()
             .id("active-menu-panel")
             .w(px(menu_w))
+            .max_h(px(max_panel_h))
             .p(px(5.0))
             .rounded(px(10.0))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .bg(with_alpha(palette.surface, 0.99 * p))
             .border_1()
             .border_color(with_alpha(palette.border, p))
@@ -119,6 +155,27 @@ impl LumaViewApp {
                     );
             }
             ActiveMenu::MoreMenu => {
+                let in_viewer_image = !self.is_gallery_mode()
+                    && self.active_entry().is_some()
+                    && self.current_video_path().is_none();
+                if !self.is_gallery_mode()
+                    && (self.current_dir.is_some() || !self.state.entries.is_empty())
+                {
+                    primary = primary
+                        .child(
+                            menu_item_row("more-back-gallery", "返回图库网格", Some("G / Esc"), false, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_menus(cx);
+                                    this.return_to_gallery(cx);
+                                })),
+                        )
+                        .child(menu_divider(palette));
+                }
                 primary = primary
                     .child(
                         menu_item_row("more-open", "打开图片或 RAW 文件...", Some("Ctrl+O"), false, false, palette)
@@ -132,38 +189,63 @@ impl LumaViewApp {
                                 this.open_file_picker(cx);
                             })),
                     )
-                    .child(menu_divider(palette))
                     .child(
-                        menu_item_row("more-sub-sort", "排序方式", None, false, true, palette)
+                        menu_item_row("more-open-folder", "打开文件夹 (图库模式)...", Some("Ctrl+Shift+O"), false, false, palette)
                             .on_hover(cx.listener(|this, hovered, _, cx| {
                                 if *hovered {
-                                    this.open_submenu(ActiveSubmenu::SortBy, cx);
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
                                 }
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_submenu(ActiveSubmenu::SortBy, cx);
+                                this.close_menus(cx);
+                                this.open_folder_picker(cx);
+                            })),
+                    )
+                    .child(menu_divider(palette))
+                    .when(in_viewer_image, |m| {
+                        m.child(
+                            menu_item_row("more-sub-transform", "预览变换 (旋转 / 镜像 / 重置)", None, false, true, palette)
+                                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.open_submenu_directed(ActiveSubmenu::Transform, flip_left, cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_submenu_directed(ActiveSubmenu::Transform, flip_left, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        menu_item_row("more-sub-sort", "排序方式", None, false, true, palette)
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                if *hovered {
+                                    this.open_submenu_directed(ActiveSubmenu::SortBy, flip_left, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_submenu_directed(ActiveSubmenu::SortBy, flip_left, cx);
                             })),
                     )
                     .child(
                         menu_item_row("more-sub-decode", "RAW 解码与配对", None, false, true, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
                                 if *hovered {
-                                    this.open_submenu(ActiveSubmenu::DecodeMode, cx);
+                                    this.open_submenu_directed(ActiveSubmenu::DecodeMode, flip_left, cx);
                                 }
                             }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_submenu(ActiveSubmenu::DecodeMode, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_submenu_directed(ActiveSubmenu::DecodeMode, flip_left, cx);
                             })),
                     )
                     .child(
                         menu_item_row("more-sub-drag", "拖拽复制目标策略", None, false, true, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
                                 if *hovered {
-                                    this.open_submenu(ActiveSubmenu::DragPolicy, cx);
+                                    this.open_submenu_directed(ActiveSubmenu::DragPolicy, flip_left, cx);
                                 }
                             }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_submenu(ActiveSubmenu::DragPolicy, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_submenu_directed(ActiveSubmenu::DragPolicy, flip_left, cx);
                             })),
                     )
                     .child(menu_divider(palette))
@@ -470,6 +552,21 @@ impl LumaViewApp {
 
                 primary = primary.child(quick_bar).child(menu_divider(palette));
 
+                primary = primary
+                    .child(
+                        menu_item_row("ctx-back-gallery", "返回图库网格", Some("G / Esc"), false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menus(cx);
+                                this.return_to_gallery(cx);
+                            })),
+                    )
+                    .child(menu_divider(palette));
+
                 // Group 1: Save / Open With / Copy Path / Reveal in Explorer
                 if !is_video {
                     primary = primary.child(
@@ -575,7 +672,7 @@ impl LumaViewApp {
                             } else {
                                 "显示电影胶片"
                             },
-                            Some("G"),
+                            Some("Shift+G"),
                             false,
                             false,
                             palette,
@@ -645,6 +742,209 @@ impl LumaViewApp {
                                 }
                                 this.inspector_presence.toggle();
                                 this.close_menus(cx);
+                            })),
+                    );
+            }
+            ActiveMenu::GallerySortMenu => {
+                for (id, label, key) in [
+                    ("gal-sort-name", "按文件名 (自然排序)", SortKey::Name),
+                    ("gal-sort-mtime", "按修改日期", SortKey::Modified),
+                    ("gal-sort-size", "按文件大小", SortKey::Size),
+                    ("gal-sort-fmt", "按文件格式", SortKey::Format),
+                ] {
+                    primary = primary.child(
+                        menu_item_row(id, label, None, self.config.sort_key == key, false, palette)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let order = this.config.sort_order;
+                                this.apply_sort_preserving_selection(key, order, cx);
+                                this.close_menus(cx);
+                            })),
+                    );
+                }
+                primary = primary
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row(
+                            "gal-sort-asc",
+                            "升序 (A → Z / 旧 → 新)",
+                            None,
+                            self.config.sort_order == SortOrder::Asc,
+                            false,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let key = this.config.sort_key;
+                            this.apply_sort_preserving_selection(key, SortOrder::Asc, cx);
+                            this.close_menus(cx);
+                        })),
+                    )
+                    .child(
+                        menu_item_row(
+                            "gal-sort-desc",
+                            "降序 (Z → A / 新 → 旧)",
+                            None,
+                            self.config.sort_order == SortOrder::Desc,
+                            false,
+                            palette,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let key = this.config.sort_key;
+                            this.apply_sort_preserving_selection(key, SortOrder::Desc, cx);
+                            this.close_menus(cx);
+                        })),
+                    );
+            }
+            ActiveMenu::GalleryContextMenu => {
+                let target_idx = self
+                    .gallery
+                    .context_target_entry
+                    .unwrap_or(self.state.current_index);
+                let sel_count = self.gallery.selected_entries.len();
+                let is_multi = sel_count > 1 && self.gallery.selected_entries.contains(&target_idx);
+                let delete_label = if is_multi {
+                    format!("移入回收站 ({sel_count} 项)")
+                } else {
+                    "移入回收站".to_owned()
+                };
+
+                primary = primary
+                    .child(
+                        menu_item_row("gal-ctx-open", "在查看器中打开", Some("Enter"), false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_menus(cx);
+                                this.open_entry_from_gallery(target_idx, None, cx);
+                            })),
+                    )
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row("gal-ctx-reveal", "在资源管理器中显示", None, false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(entry) = this.state.entries.get(target_idx) {
+                                    let _ = reveal_in_explorer(entry.primary_path());
+                                }
+                                this.close_menus(cx);
+                            })),
+                    )
+                    .child(
+                        menu_item_row(
+                            "gal-ctx-copy-files",
+                            if is_multi {
+                                format!("复制文件 ({sel_count} 项)")
+                            } else {
+                                "复制文件".to_owned()
+                            },
+                            Some("Ctrl+C"),
+                            false,
+                            false,
+                            palette,
+                        )
+                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                            if *hovered {
+                                this.maybe_close_submenu_on_non_sub_hover(cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !is_multi {
+                                this.gallery.focus_filtered_idx = this
+                                    .gallery
+                                    .filtered_indices
+                                    .iter()
+                                    .position(|&i| i == target_idx)
+                                    .unwrap_or(this.gallery.focus_filtered_idx);
+                            }
+                            this.copy_gallery_selection_files(cx);
+                            this.close_menus(cx);
+                        })),
+                    )
+                    .child(
+                        menu_item_row("gal-ctx-copy-path", "复制文件路径", None, false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let text = if is_multi {
+                                    let mut ids: Vec<usize> =
+                                        this.gallery.selected_entries.iter().copied().collect();
+                                    ids.sort_unstable();
+                                    ids.iter()
+                                        .filter_map(|&i| this.state.entries.get(i))
+                                        .map(|e| e.primary_path().display().to_string())
+                                        .collect::<Vec<_>>()
+                                        .join("\r\n")
+                                } else {
+                                    this.state
+                                        .entries
+                                        .get(target_idx)
+                                        .map(|e| e.primary_path().display().to_string())
+                                        .unwrap_or_default()
+                                };
+                                if !text.is_empty()
+                                    && let Ok(mut cb) = arboard::Clipboard::new()
+                                {
+                                    let _ = cb.set_text(text);
+                                    this.show_toast("已复制文件路径到剪贴板", None, cx);
+                                }
+                                this.close_menus(cx);
+                            })),
+                    )
+                    .when(!is_multi, |m| {
+                        m.child(
+                            menu_item_row("gal-ctx-rename", "重命名文件", Some("F2"), false, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.current_index = target_idx;
+                                    this.open_rename_modal(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("gal-ctx-openwith", "打开方式", None, false, true, palette)
+                                .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.state.current_index = target_idx;
+                                        this.open_submenu_directed(
+                                            ActiveSubmenu::OpenWith,
+                                            flip_left,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.current_index = target_idx;
+                                    this.open_submenu_directed(
+                                        ActiveSubmenu::OpenWith,
+                                        flip_left,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .child(menu_divider(palette))
+                    .child(
+                        menu_item_row_danger("gal-ctx-delete", delete_label, Some("Del"), palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_menus(cx);
+                                this.request_delete_gallery_selection(cx);
                             })),
                     );
             }
@@ -943,5 +1243,25 @@ impl LumaViewApp {
                     .child(primary)
                     .when_some(submenu_el, |el, s| el.child(s)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_context_menu_top;
+
+    #[test]
+    fn context_menu_flips_upward_and_never_clips_bottom_edge() {
+        let vp_h = 820.0;
+        let menu_h = 496.0;
+        // Click near top -> opens downward at click Y
+        assert_eq!(clamp_context_menu_top(120.0, menu_h, vp_h), 120.0);
+        // Click in lower middle (y = 400, previously clipped!) -> clamped safely above bottom margin
+        let mid_y = clamp_context_menu_top(400.0, menu_h, vp_h);
+        assert!(mid_y >= 52.0 && mid_y + menu_h <= vp_h - 12.0 + 0.01);
+        // Click near bottom (y = 740) -> flips cleanly upward above cursor
+        let bot_y = clamp_context_menu_top(740.0, menu_h, vp_h);
+        assert_eq!(bot_y, 740.0 - menu_h);
+        assert!(bot_y >= 52.0 && bot_y + menu_h <= vp_h - 12.0);
     }
 }

@@ -310,13 +310,19 @@ impl LumaViewApp {
             let is_active = idx == current;
             let is_pinned_left = self.state.compare.is_some_and(|c| c.left_index == idx);
 
-            let thumb_img = self.thumb_images.get(&primary).cloned().or_else(|| {
-                let frame = self.cache.get_thumbnail(&primary)?;
-                let image = frame_to_render_image(&frame);
-                let old = self.thumb_images.insert(primary.clone(), Arc::clone(&image));
-                self.retired_images.retire_opt(old);
-                Some(image)
-            });
+            let thumb_img = self
+                .gallery
+                .thumbs
+                .get(&primary)
+                .map(|(_, h)| Arc::clone(h))
+                .or_else(|| self.thumb_images.get(&primary).cloned())
+                .or_else(|| {
+                    let frame = self.cache.get_thumbnail(&primary)?;
+                    let image = frame_to_render_image(&frame);
+                    let old = self.thumb_images.insert(primary.clone(), Arc::clone(&image));
+                    self.retired_images.retire_opt(old);
+                    Some(image)
+                });
             if thumb_img.is_none() {
                 self.request_visible_filmstrip_thumb(primary.clone(), cx);
             }
@@ -556,7 +562,8 @@ impl LumaViewApp {
 
         // Seamless Windows 11 Photos strip: merges cleanly into canvas_bg with zero heavy outer tray
         let mut strip_body = div()
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
             .py(px(3.0))
@@ -640,6 +647,42 @@ impl LumaViewApp {
             );
         }
 
+        let hover_bg = palette.pill_hover;
+        let hover_border = with_alpha(palette.accent, 0.55);
+        let expand_gallery_btn = div()
+            .id("filmstrip-expand-gallery")
+            .flex_shrink_0()
+            .w(px(52.0))
+            .h(px(FILMSTRIP_TILE_H))
+            .mb(px(if scrollable { 16.0 } else { 3.0 }))
+            .rounded(px(8.0))
+            .bg(palette.pill_bg)
+            .border_1()
+            .border_color(palette.border_subtle)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .cursor_pointer()
+            .opacity(p)
+            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                this.set_hover_tooltip(*hovered, "展开完整图库网格", Some("G"), cx);
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.return_to_gallery(cx);
+            }))
+            .child(svg_icon(icons::ICON_EXPAND_UP, 14.5, palette.accent))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .child("图库"),
+            );
+
         div()
             .id("filmstrip-dock")
             .h(px(height))
@@ -651,7 +694,9 @@ impl LumaViewApp {
             .overflow_hidden()
             .flex()
             .items_end()
+            .gap(px(6.0))
             .bg(palette.canvas_bg)
             .child(strip_body)
+            .child(expand_gallery_btn)
     }
 }

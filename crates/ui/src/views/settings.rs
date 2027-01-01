@@ -4,9 +4,11 @@
 use gpui::prelude::*;
 use gpui::{Context, ElementInputHandler, MouseButton, canvas, div, px};
 use lumaview_core::config::{
-    AdjustmentExportFormat, AdjustmentSaveMode, AiAcceleratorMode, PairedDeletePolicy,
-    PairedDragPolicy, SmartColorEngine, StandaloneRawDragPolicy, ThemeMode,
+    AdjustmentExportFormat, AdjustmentSaveMode, AiAcceleratorMode, GalleryLayoutMode,
+    OpenFolderMode, PairedDeletePolicy, PairedDragPolicy, SmartColorEngine,
+    StandaloneRawDragPolicy, ThemeMode,
 };
+use lumaview_core::gallery_layout::GALLERY_DEFAULT_SIZE;
 use lumaview_core::formats::all_supported_extensions;
 
 use crate::app::{ActiveTextInput, AssocPreset, LumaViewApp};
@@ -282,6 +284,132 @@ impl LumaViewApp {
                                     ),
                             ),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(section_title("图库与文件夹默认打开方式"))
+                            .child(hint_text(
+                                "打开单个文件始终直接进入查看器；打开整个文件夹时可选择默认界面：".into(),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(
+                                        pill_button(
+                                            "set-folder-gallery",
+                                            "打开文件夹默认进图库网格",
+                                            (self.config.open_folder_in == OpenFolderMode::Gallery)
+                                                .then_some(icons::ICON_CHECK),
+                                            None,
+                                            self.config.open_folder_in == OpenFolderMode::Gallery,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.open_folder_in = OpenFolderMode::Gallery;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-folder-viewer",
+                                            "打开文件夹直接进单图查看器",
+                                            (self.config.open_folder_in == OpenFolderMode::Viewer)
+                                                .then_some(icons::ICON_CHECK),
+                                            None,
+                                            self.config.open_folder_in == OpenFolderMode::Viewer,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.open_folder_in = OpenFolderMode::Viewer;
+                                            this.persist_config();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(
+                                        pill_button(
+                                            "set-gal-masonry",
+                                            "瀑布流（原画幅错峰 · 推荐）",
+                                            (self.config.gallery_layout == GalleryLayoutMode::Masonry)
+                                                .then_some(icons::ICON_CHECK),
+                                            None,
+                                            self.config.gallery_layout == GalleryLayoutMode::Masonry,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_gallery_layout_mode(
+                                                GalleryLayoutMode::Masonry,
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-gal-justified",
+                                            "等高行（原画幅满宽）",
+                                            (self.config.gallery_layout == GalleryLayoutMode::Justified)
+                                                .then_some(icons::ICON_CHECK),
+                                            None,
+                                            self.config.gallery_layout == GalleryLayoutMode::Justified,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_gallery_layout_mode(
+                                                GalleryLayoutMode::Justified,
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-gal-square",
+                                            "1:1 正方形网格",
+                                            (self.config.gallery_layout == GalleryLayoutMode::SquareGrid)
+                                                .then_some(icons::ICON_CHECK),
+                                            None,
+                                            self.config.gallery_layout == GalleryLayoutMode::SquareGrid,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_gallery_layout_mode(
+                                                GalleryLayoutMode::SquareGrid,
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        pill_button(
+                                            "set-gal-reset-size",
+                                            format!(
+                                                "重置缩略图尺寸 (当前 {}px)",
+                                                self.config.clamped_gallery_thumb_size()
+                                            ),
+                                            None,
+                                            None,
+                                            false,
+                                            palette,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_gallery_thumb_size_anchored(
+                                                GALLERY_DEFAULT_SIZE as f32,
+                                                None,
+                                                true,
+                                                cx,
+                                            );
+                                        })),
+                                    ),
+                            ),
+                    )
             }
             1 => {
                 // Tab 1: High-capacity RAM + Disk Cache Settings (clamped to hardware-safe ceiling)
@@ -339,6 +467,18 @@ impl LumaViewApp {
                                                 palette,
                                             )
                                             .when(exceeds_cap, |el| el.opacity(0.45))
+                                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                                if exceeds_cap {
+                                                    this.set_hover_tooltip(
+                                                        *hovered,
+                                                        "超出本机 20% 物理内存安全上限，点击将自动限流至安全上限防卡死",
+                                                        None,
+                                                        cx,
+                                                    );
+                                                } else if !*hovered {
+                                                    this.set_hover_tooltip(false, "", None, cx);
+                                                }
+                                            }))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let clamped = mb.clamp(512, this.safe_ram_cap_mb);
                                                 this.config.cache.ram_budget_mb = clamped;
@@ -1272,7 +1412,7 @@ impl LumaViewApp {
                                         div()
                                             .text_size(px(16.0))
                                             .text_color(palette.text_primary)
-                                            .child("LumaView 偏好设置"),
+                                            .child("Aperturea 偏好设置"),
                                     )
                                     .child(
                                         div()

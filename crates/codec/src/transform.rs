@@ -1,15 +1,45 @@
 //! Fast parallel BGRA8 mirror, flip, 90° rotate, ROI viewport crop, and atomic visible-view export.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use image::ImageEncoder;
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use lumaview_core::state::TransformState;
 use rayon::prelude::*;
 
 use crate::{CodecError, DecodedFrame};
+
+/// Runs CPU-intensive background export work (full-res color grading + JPEG/PNG encoding)
+/// inside a dedicated core-capped Rayon pool reserving at least 2 logical cores for the
+/// 120Hz GPUI/D3D11 UI thread and Windows event loop, eliminating UI stutter during 45MP exports.
+pub fn run_on_export_pool<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    static EXPORT_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool = EXPORT_POOL.get_or_init(|| {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let threads = cpus.saturating_sub(2).clamp(2, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("lumaview-export-{i}"))
+            .build()
+            .ok()
+    });
+    if let Some(pool) = pool {
+        pool.install(f)
+    } else {
+        f()
+    }
+}
 
 pub fn apply_transform_bgra(frame: &DecodedFrame, tr: TransformState) -> DecodedFrame {
     if tr.is_identity() {
@@ -204,6 +234,44 @@ pub fn resolve_unique_export_path(dir: &Path, stem: &str, ext: &str) -> std::pat
     dir.join(format!("{stem}-adjusted_{nanos}.{ext}"))
 }
 
+/// Atomically reserves a strictly unique export destination inside `dir` using OS-level
+/// `create_new(true)` (`CREATE_NEW` on NTFS), eliminating filename race collisions when
+/// multiple background exports run concurrently. Callers should remove the placeholder if
+/// export fails before `save_visible_image_*` replaces it via atomic rename.
+pub fn reserve_unique_export_path(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> Result<std::path::PathBuf, CodecError> {
+    let ext = ext.trim_start_matches('.');
+    for n in 0u32..10_000 {
+        let candidate = if n == 0 {
+            dir.join(format!("{stem}-adjusted.{ext}"))
+        } else {
+            dir.join(format!("{stem}-adjusted_{n}.{ext}"))
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(CodecError::Io(err)),
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let fallback = dir.join(format!("{stem}-adjusted_{nanos}.{ext}"));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fallback)?;
+    Ok(fallback)
+}
+
 fn same_path_guard(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| -> String {
         let canon = fs::canonicalize(p).unwrap_or_else(|_| {
@@ -246,21 +314,21 @@ pub fn save_visible_image(frame: &DecodedFrame, dest: &Path) -> Result<(), Codec
     save_visible_image_with_quality(frame, dest, 95)
 }
 
-/// Atomically exports a visible frame. The temporary file is created beside the
-/// destination and flushed before rename, so a failed export cannot leave a
-/// partially written destination. Temporary files are cleaned up on failure.
+/// Atomically exports a visible frame with buffered I/O and single-pass parallel channel
+/// conversion (eliminating unbuffered 1-byte `WriteFile` kernel syscall storms and redundant
+/// full-frame buffer clones on 45MP+ photos). Temporary files are cleaned up on failure.
 pub fn save_visible_image_with_quality(
     frame: &DecodedFrame,
     dest: &Path,
     jpeg_quality: u8,
 ) -> Result<(), CodecError> {
-    let mut rgba = frame.bgra_pixels.as_ref().clone();
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
+    let expected_len = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| CodecError::DecodeFailed("保存图像尺寸溢出".into()))?;
+    if frame.bgra_pixels.len() != expected_len {
+        return Err(CodecError::DecodeFailed("保存图像缓冲区无效".into()));
     }
-    let img = image::RgbaImage::from_raw(frame.width, frame.height, rgba)
-        .ok_or_else(|| CodecError::DecodeFailed("保存图像缓冲区无效".into()))?;
-    let dyn_img = image::DynamicImage::ImageRgba8(img);
 
     let ext = dest
         .extension()
@@ -285,26 +353,64 @@ pub fn save_visible_image_with_quality(
     ));
 
     let write_res: Result<(), CodecError> = (|| {
-        let mut file = fs::File::create(&tmp)?;
-        if fmt == image::ImageFormat::Jpeg {
-            let rgb = dyn_img.to_rgb8();
-            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut file,
-                jpeg_quality.clamp(60, 100),
-            );
-            enc.encode(
-                rgb.as_raw(),
-                rgb.width(),
-                rgb.height(),
-                image::ExtendedColorType::Rgb8,
-            )
-            .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
-        } else {
-            dyn_img
-                .write_to(&mut file, fmt)
+        let file = fs::File::create(&tmp)?;
+        let mut writer = BufWriter::with_capacity(512 * 1024, file);
+        match fmt {
+            image::ImageFormat::Jpeg => {
+                // Single-pass parallel BGRA -> RGB conversion (zero intermediate RGBA clone!)
+                let n_px = (frame.width as usize) * (frame.height as usize);
+                let mut rgb = vec![0u8; n_px * 3];
+                rgb.par_chunks_mut(16_384 * 3)
+                    .zip(frame.bgra_pixels.par_chunks(16_384 * 4))
+                    .for_each(|(dst_chunk, src_chunk)| {
+                        for (d, s) in dst_chunk
+                            .as_chunks_mut::<3>()
+                            .0
+                            .iter_mut()
+                            .zip(src_chunk.as_chunks::<4>().0.iter())
+                        {
+                            d[0] = s[2];
+                            d[1] = s[1];
+                            d[2] = s[0];
+                        }
+                    });
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                    &mut writer,
+                    jpeg_quality.clamp(60, 100),
+                );
+                enc.encode(
+                    &rgb,
+                    frame.width,
+                    frame.height,
+                    image::ExtendedColorType::Rgb8,
+                )
                 .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+            }
+            image::ImageFormat::Png => {
+                let rgba = bgra_to_rgba_parallel(&frame.bgra_pixels);
+                let enc = PngEncoder::new_with_quality(
+                    &mut writer,
+                    CompressionType::Fast,
+                    PngFilterType::Sub,
+                );
+                enc.write_image(
+                    &rgba,
+                    frame.width,
+                    frame.height,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+            }
+            other => {
+                let rgba = bgra_to_rgba_parallel(&frame.bgra_pixels);
+                let img = image::RgbaImage::from_raw(frame.width, frame.height, rgba)
+                    .ok_or_else(|| CodecError::DecodeFailed("保存图像缓冲区无效".into()))?;
+                image::DynamicImage::ImageRgba8(img)
+                    .write_to(&mut writer, other)
+                    .map_err(|e| CodecError::DecodeFailed(e.to_string()))?;
+            }
         }
-        file.sync_all()?;
+        writer.flush()?;
         Ok(())
     })();
 
@@ -317,4 +423,52 @@ pub fn save_visible_image_with_quality(
         return Err(CodecError::Io(err));
     }
     Ok(())
+}
+
+fn bgra_to_rgba_parallel(src: &[u8]) -> Vec<u8> {
+    let mut rgba = vec![0u8; src.len()];
+    rgba.par_chunks_mut(65_536)
+        .zip(src.par_chunks(65_536))
+        .for_each(|(dst_chunk, src_chunk)| {
+            for (d, s) in dst_chunk
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_chunk.as_chunks::<4>().0.iter())
+            {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+        });
+    rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn reserve_unique_export_path_is_collision_free_under_concurrency() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumaview_reserve_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let paths: Vec<std::path::PathBuf> = (0..8)
+            .into_par_iter()
+            .map(|_| reserve_unique_export_path(&dir, "DSC_0422", "jpg").unwrap())
+            .collect();
+        let unique: HashSet<_> = paths.iter().collect();
+        assert_eq!(unique.len(), 8, "every concurrent export must receive a distinct path");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

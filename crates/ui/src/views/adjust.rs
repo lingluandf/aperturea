@@ -615,14 +615,22 @@ impl LumaViewApp {
                         cx.notify();
                     })),
             )
-            .child(
+            .child({
+                let exporting_n = self.export_limiter.active_count();
+                let save_label = if exporting_n > 1 {
+                    format!("导出中 ({exporting_n})…")
+                } else if exporting_n == 1 {
+                    "导出中…".to_owned()
+                } else {
+                    "保存副本".to_owned()
+                };
                 div().flex_1().child(
                     pill_button_disabled(
                         "btn-adjust-save",
-                        "保存副本",
+                        save_label,
                         Some(icons::ICON_SAVE),
                         None,
-                        !is_identity,
+                        !is_identity || exporting_n > 0,
                         false,
                         palette,
                     )
@@ -632,7 +640,7 @@ impl LumaViewApp {
                     .on_hover(cx.listener(|this, hovered, _, cx| {
                         this.set_hover_tooltip(
                             *hovered,
-                            "无损导出全分辨率副本（永不覆盖原图）",
+                            "无损导出全分辨率副本（永不覆盖原图，每秒限流 2 次防连点卡顿）",
                             Some("Ctrl+S"),
                             cx,
                         );
@@ -641,8 +649,8 @@ impl LumaViewApp {
                         this.adjustment.export_popover_open = false;
                         this.save_visible_dialog(cx);
                     })),
-                ),
-            );
+                )
+            });
 
         let card = div()
             .w(px(320.0))

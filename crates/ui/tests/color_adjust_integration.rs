@@ -81,6 +81,6 @@ fn export_refuses_to_overwrite_original_and_resolves_unique_names() {
 #[test]
 fn subfolder_name_sanitization_blocks_traversal() {
     assert_eq!(sanitize_subfolder_name("../evil/..\\dir:*?"), "evildir");
-    assert_eq!(sanitize_subfolder_name("   ...   "), "LumaView 调色导出");
+    assert_eq!(sanitize_subfolder_name("   ...   "), "Aperturea 调色导出");
     assert_eq!(sanitize_subfolder_name("LumaView 调色"), "LumaView 调色");
 }
