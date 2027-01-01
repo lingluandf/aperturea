@@ -421,6 +421,11 @@ impl LumaViewApp {
                     }
                     dirty = true;
                 }
+                // Gallery thumbnails are consumed by the gallery surface. The
+                // main viewer must still drain these events without treating
+                // them as a display-frame transition.
+                CacheEvent::GalleryThumbnailReady { .. }
+                | CacheEvent::GalleryThumbnailFailed { .. } => {}
                 CacheEvent::MetadataReady { path, analysis } => {
                     if self.state.current_path() == Some(path.as_path()) {
                         self.current_metadata = Some(analysis);
