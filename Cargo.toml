@@ -26,6 +26,7 @@ lumaview-platform-win = { path = "crates/platform-win" }
 
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+async-io = "2.7"
 
 mimalloc = { version = "0.1", default-features = false }
 memmap2 = "0.9"

@@ -25,6 +25,7 @@ dirs.workspace = true
 env_logger.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+async-io.workspace = true
 image.workspace = true
 log.workspace = true
 mimalloc.workspace = true

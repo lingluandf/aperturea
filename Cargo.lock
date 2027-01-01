@@ -3510,6 +3510,7 @@ name = "lumaview-ui"
 version = "0.0.1"
 dependencies = [
  "arboard",
+ "async-io",
  "dirs",
  "env_logger",
  "gpui",

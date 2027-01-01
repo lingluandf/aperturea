@@ -6,9 +6,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui::{
-    AppContext, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
+use gpui::{AppContext, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use lumaview_core::config::{load_config, logs_dir, temp_drag_export_dir};
 use lumaview_platform_win::drag::cleanup_stale_drag_exports;
 use lumaview_platform_win::single_instance::{
@@ -125,7 +123,8 @@ fn main() {
         // GPUI 0.3: open_window returns a Task<Result<WindowHandle<V>>>; dropping it cancels window creation!
         let open_task = cx.open_window(options, move |window, cx| {
             log::info!("Opening LumaView GPUI window...");
-            let app = cx.new(|cx| LumaViewApp::new(launch_clone.clone(), cfg, ipc_server, window, cx));
+            let app =
+                cx.new(|cx| LumaViewApp::new(launch_clone.clone(), cfg, ipc_server, window, cx));
             if update_center::should_check_on_start(launch_clone.smoke_exit_ms) {
                 let app_for_update = app.clone();
                 let job = cx.background_spawn(async move { update_center::check_latest_release() });
@@ -133,13 +132,15 @@ fn main() {
                     if let Ok(release) = job.await
                         && update_center::is_available(env!("CARGO_PKG_VERSION"), &release.tag)
                     {
+                        let release_for_dialog = release.clone();
                         app_for_update.update(cx, |app, cx| {
                             app.show_toast(
-                                format!("发现 Aperturea {} 更新，可打开 GitHub Release 下载", release.tag),
+                                format!("发现 Aperturea {} 更新，已打开更新中心", release.tag),
                                 Some(app.palette().accent),
                                 cx,
                             );
                         });
+                        cx.update(|cx| update_center::open_update_dialog(release_for_dialog, cx));
                     }
                 })
                 .detach();
