@@ -76,6 +76,16 @@ fn preferred_asset(release: &LatestRelease) -> Option<ReleaseAsset> {
         .cloned()
 }
 
+fn install_action_label(is_installer: bool, confirmation_pending: bool) -> &'static str {
+    if !is_installer {
+        "打开下载目录"
+    } else if confirmation_pending {
+        "确认运行安装程序"
+    } else {
+        "运行安装程序"
+    }
+}
+
 struct UpdateDialog {
     release: LatestRelease,
     asset: ReleaseAsset,
@@ -246,15 +256,10 @@ impl Render for UpdateDialog {
                                 .rounded(px(6.0))
                                 .bg(rgb(0x2E3342))
                                 .cursor_pointer()
-                                .child(if self.asset_is_installer {
-                                    if self.install_confirm_pending {
-                                        "确认运行安装程序"
-                                    } else {
-                                        "运行安装程序"
-                                    }
-                                } else {
-                                    "打开下载目录"
-                                })
+                                .child(install_action_label(
+                                    self.asset_is_installer,
+                                    self.install_confirm_pending,
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(path) = &this.downloaded_path {
                                         if this.asset_is_installer {
@@ -282,7 +287,7 @@ impl Render for UpdateDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_available, preferred_asset, should_check_on_start};
+    use super::{install_action_label, is_available, preferred_asset, should_check_on_start};
     use lumaview_platform_win::update::{LatestRelease, ReleaseAsset};
 
     #[test]
@@ -322,5 +327,12 @@ mod tests {
             preferred_asset(&release).unwrap().name,
             "Aperturea-Setup-x64.exe"
         );
+    }
+
+    #[test]
+    fn installer_requires_a_second_confirmation_click() {
+        assert_eq!(install_action_label(true, false), "运行安装程序");
+        assert_eq!(install_action_label(true, true), "确认运行安装程序");
+        assert_eq!(install_action_label(false, false), "打开下载目录");
     }
 }

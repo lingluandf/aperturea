@@ -44,7 +44,8 @@ pub fn parse_latest_release_json(body: &str) -> Result<LatestRelease, String> {
         size: u64,
         digest: Option<String>,
     }
-    let release: ApiRelease = serde_json::from_str(body).map_err(|e| format!("Release JSON 无效: {e}"))?;
+    let release: ApiRelease =
+        serde_json::from_str(body).map_err(|e| format!("Release JSON 无效: {e}"))?;
     let assets = release
         .assets
         .into_iter()
@@ -52,7 +53,9 @@ pub fn parse_latest_release_json(body: &str) -> Result<LatestRelease, String> {
             name: asset.name,
             download_url: asset.browser_download_url,
             size: asset.size,
-            sha256: asset.digest.and_then(|d| d.strip_prefix("sha256:").map(str::to_owned)),
+            sha256: asset
+                .digest
+                .and_then(|d| d.strip_prefix("sha256:").map(str::to_owned)),
         })
         .collect();
     Ok(LatestRelease {
@@ -97,13 +100,31 @@ pub fn download_verified_asset(
     dest: &std::path::Path,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<String, String> {
+    download_verified_asset_with(asset, dest, &mut on_progress, |url, path, progress| {
+        crate::http::download_file(url, path, 300_000, progress)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[cfg(windows)]
+fn download_verified_asset_with(
+    asset: &ReleaseAsset,
+    dest: &std::path::Path,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+    mut download: impl FnMut(
+        &str,
+        &std::path::Path,
+        &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<(), String>,
+) -> Result<String, String> {
     let expected = asset
         .sha256
         .as_deref()
         .ok_or_else(|| "Release 缺少 SHA256 digest，已停止更新".to_string())?;
     let mut last_error = String::new();
     for url in release_download_candidates(&asset.download_url) {
-        if let Err(err) = crate::http::download_file(&url, dest, 300_000, &mut on_progress) {
+        if let Err(err) = download(&url, dest, on_progress) {
             last_error = err.to_string();
             continue;
         }
@@ -165,7 +186,11 @@ pub const MIRROR_WARNING_ZH: &str =
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer_version, parse_latest_release_json, release_download_candidates};
+    use super::{
+        ReleaseAsset, download_verified_asset_with, is_newer_version, parse_latest_release_json,
+        release_download_candidates,
+    };
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn parses_release_assets_and_sha256_digest() {
@@ -191,7 +216,10 @@ mod tests {
             "https://github.com/lingluandf/aperturea/releases/download/v0.0.1/Aperturea.zip",
         );
         assert_eq!(urls.len(), 4);
-        assert_eq!(urls[0], "https://github.com/lingluandf/aperturea/releases/download/v0.0.1/Aperturea.zip");
+        assert_eq!(
+            urls[0],
+            "https://github.com/lingluandf/aperturea/releases/download/v0.0.1/Aperturea.zip"
+        );
         assert!(urls[1].starts_with("https://gh-proxy.com/https://github.com/"));
         assert!(urls[2].starts_with("https://ghfast.top/https://github.com/"));
         assert!(urls[3].starts_with("https://ghproxy.net/https://github.com/"));
@@ -206,5 +234,60 @@ mod tests {
         ] {
             assert_eq!(release_download_candidates(url), vec![url.to_string()]);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn simulated_release_falls_back_to_mirror_and_verifies_progress() {
+        let bytes = b"simulated Aperturea 0.0.2 installer";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let asset = ReleaseAsset {
+            name: "Aperturea-Setup-x64.exe".into(),
+            download_url: "https://github.com/lingluandf/aperturea/releases/download/v0.0.2/Aperturea-Setup-x64.exe".into(),
+            size: bytes.len() as u64,
+            sha256: Some(digest),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join(&asset.name);
+        let mut progress = Vec::new();
+        let source = download_verified_asset_with(
+            &asset,
+            &dest,
+            &mut |done, total| progress.push((done, total)),
+            |url, path, callback| {
+                if url == asset.download_url {
+                    return Err("simulated official endpoint failure".into());
+                }
+                std::fs::write(path, bytes).unwrap();
+                callback(bytes.len() as u64, Some(bytes.len() as u64));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(source.starts_with("https://gh-proxy.com/"));
+        assert_eq!(std::fs::read(dest).unwrap(), bytes);
+        assert_eq!(
+            progress,
+            vec![(bytes.len() as u64, Some(bytes.len() as u64))]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn simulated_release_rejects_bad_sha256_after_all_sources() {
+        let asset = ReleaseAsset {
+            name: "Aperturea-Setup-x64.exe".into(),
+            download_url: "https://github.com/lingluandf/aperturea/releases/download/v0.0.2/Aperturea-Setup-x64.exe".into(),
+            size: 3,
+            sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".into()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join(&asset.name);
+        let result = download_verified_asset_with(&asset, &dest, &mut |_, _| {}, |_, path, _| {
+            std::fs::write(path, b"bad").unwrap();
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("SHA256 不匹配"));
+        assert!(!dest.exists());
     }
 }
