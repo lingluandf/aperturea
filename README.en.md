@@ -17,7 +17,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/lingluandf/aperturea/releases/latest"><strong>Download v1.5.0</strong></a>
+  <a href="https://github.com/lingluandf/aperturea/releases/latest"><strong>Download v1.5.1</strong></a>
   &nbsp;·&nbsp;
   <a href="#highlights">Highlights</a>
   &nbsp;·&nbsp;
@@ -131,8 +131,8 @@ Press `A` to open a responsive non-destructive darkroom right beside your photo�
   <img src="docs/media/showcase-settings-light.png" alt="Aperturea 5-Tab Settings Studio in Light Mode" width="100%">
 </p>
 
-- **Clean 5-category Settings Studio (`Ctrl+,`)**: Appearance, Drag & Pairing, Smart Color & AI, Cache Budgets, and System & Updates—changes apply live.
-- **Native Windows citizenship**: One-click Open With & non-intrusive file associations, single-instance activation, Recycle Bin deletion, conflict-safe batch rename, external editor handoff (Lightroom, Photoshop, Capture One), and a **SHA256-verified Update Center** with mirror fallback.
+- **Clean 5-category Settings Studio (`Ctrl+,`)**: Drag & Pairing, Cache Budgets, File Associations, Appearance, and Smart Color & AI—plus one-click manual **Check for Updates** right in the Settings header and More Menu.
+- **Native Windows citizenship & Rollback-Safe Updates**: One-click Open With & non-intrusive file associations, single-instance activation, Recycle Bin deletion, conflict-safe batch rename, external editor handoff, and a **3-tier rate-limit-proof, SHA256-verified in-place updater** (silent installer upgrade / atomic portable hot-swap with automatic `.bak` rollback).
 
 ---
 
@@ -142,8 +142,8 @@ Grab the latest Windows x64 builds from [**GitHub Releases**](https://github.com
 
 | Package | Best For | Notes |
 | --- | --- | --- |
-| **`Aperturea-1.5.0-Setup-x64.exe`** | **Daily driver (Recommended)** | Inno Setup installer with per-user install option, Open With & file association setup, and clean uninstall |
-| **`Aperturea-1.5.0-Portable-x64.zip`** | **Portable / USB use** | Extract and run immediately with zero system footprint |
+| **`Aperturea-1.5.1-Setup-x64.exe`** | **Daily driver (Recommended)** | Inno Setup installer with per-user install option, Open With & file association setup, clean uninstall, and silent in-place upgrades |
+| **`Aperturea-1.5.1-Portable-x64.zip`** | **Portable / USB use** | Extract and run immediately with zero system footprint and atomic binary hot-swap updates |
 | **`SHA256SUMS.txt`** | **Integrity verification** | SHA256 checksums for all release archives |
 
 ---

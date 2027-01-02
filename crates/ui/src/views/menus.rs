@@ -318,6 +318,19 @@ impl LumaViewApp {
                             })),
                     )
                     .child(
+                        menu_item_row("more-check-update", "检查更新", None, false, false, palette)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                if *hovered {
+                                    this.maybe_close_submenu_on_non_sub_hover(cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_tooltip = None;
+                                this.close_menus(cx);
+                                this.trigger_manual_update_check(cx);
+                            })),
+                    )
+                    .child(
                         menu_item_row("more-settings", "偏好设置与默认打开方式...", Some("Ctrl+,"), false, false, palette)
                             .on_hover(cx.listener(|this, hovered, _, cx| {
                                 if *hovered {

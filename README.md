@@ -17,7 +17,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/lingluandf/aperturea/releases/latest"><strong>立即下载 v1.5.0</strong></a>
+  <a href="https://github.com/lingluandf/aperturea/releases/latest"><strong>立即下载 v1.5.1</strong></a>
   &nbsp;·&nbsp;
   <a href="#功能一览">功能一览</a>
   &nbsp;·&nbsp;
@@ -133,9 +133,9 @@ Aperturea 把**轻量图库浏览、专业 RAW 检视、双图挑片对比、胶
   <img src="docs/media/showcase-settings-light.png" alt="Aperturea 5 分类设置中心（浅色主题）" width="100%">
 </p>
 
-- **清晰直观的 5 分类设置中心 (`Ctrl+,`)**：外观与体验、拖拽与配对、智能调色与 AI、高速缓存、系统与更新一目了然，改动即时生效。
+- **清晰直观的 5 分类设置中心 (`Ctrl+,`)**：拖拽与配对、高速缓存、默认打开方式、外观与体验、智能调色与 AI 一目了然，顶栏与「更多菜单」随时可点击「检查更新」，改动即时生效。
 - **原生 Windows 集成**：一键注册文件关联与右键「打开方式」、单实例窗口复用、安全删入回收站、批量重命名冲突检查与回滚、一键调用 Lightroom / Photoshop / Capture One 等外部编辑器。
-- **可验证的内置更新中心**：后台轻量检查新版本，支持官方源与镜像回退，强制 **SHA256 完整性校验**与安装前二次确认，绝不静默执行未校验文件。
+- **一键原地更新与自动回滚**：三层防限流与国内加速节点发现机制，强制 **SHA256 完整性校验**；安装版支持静默原地升级、便携版支持原子热替换并自动恢复当前浏览，异常时自动从 `.bak` 备份回滚至原版本。
 
 ---
 
@@ -145,8 +145,8 @@ Aperturea 把**轻量图库浏览、专业 RAW 检视、双图挑片对比、胶
 
 | 版本 | 适用场景 | 说明 |
 | --- | --- | --- |
-| **`Aperturea-1.5.0-Setup-x64.exe`** | **日常主力（推荐）** | 中文 Inno Setup 安装向导，支持单用户免管理员安装，自动注册右键「打开方式」与文件关联，支持干净卸载 |
-| **`Aperturea-1.5.0-Portable-x64.zip`** | **免安装 / U 盘随身** | 解压即用的单文件绿色版，配置与缓存独立存放 |
+| **`Aperturea-1.5.1-Setup-x64.exe`** | **日常主力（推荐）** | 中文 Inno Setup 安装向导，支持单用户免管理员安装，自动注册右键「打开方式」与文件关联，支持干净卸载与后续一键原地升级 |
+| **`Aperturea-1.5.1-Portable-x64.zip`** | **免安装 / U 盘随身** | 解压即用的单文件绿色版，支持后续一键热替换升级，配置与缓存独立存放 |
 | **`SHA256SUMS.txt`** | **文件完整性校验** | 用于核验下载的安装包与便携包哈希值 |
 
 > **系统要求**：Windows 10 / 11 (64-bit)，支持 Direct3D 11 的显卡即可流畅运行；AI 景深与降噪支持自动路由至 Intel NPU、DirectML GPU 或 CPU。

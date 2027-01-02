@@ -2,6 +2,29 @@
 
 All notable changes to Aperturea are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.5.1] - 2027-01-02
+
+Aperturea 1.5.1 全面打通**防限流 / 国内高可用更新发现、手动检查更新入口、以及带自动回滚的一键原地更新与重启闭环**。
+
+### 新增 (Added)
+
+- **三层防限流 & 国内高可用版本发现机制 (`crates/platform-win/src/update.rs`, `http.rs`)**
+  - **主通道（零 API 限流）**：通过 WinHTTP `HEAD` 探测 `github.com/lingluandf/aperturea/releases/latest` 的 302 重定向获取最新版本号，再拉取对应版本的 `SHA256SUMS.txt` 清单，彻底避开 GitHub 匿名 60 次/小时的 REST API 403 限流。
+  - **次通道**：回退官方 `api.github.com/.../releases/latest` 获取原生 `digest: sha256:...` 与文件体积元数据。
+  - **国内加速兜底**：当直连 GitHub 均不可达时，自动通过实测可用的 4 个公共加速节点（`cdn.gh-proxy.org` / `gh-proxy.com` / `edgeone.gh-proxy.org` / `gh-proxy.org`，已移除失效的 `ghfast.top`）发现版本并强制核对已发布 Release 的 `SHA256SUMS.txt`。
+- **一键原地更新、自动重启与异常自动回滚**
+  - 自动识别当前运行环境为**安装版**（存在 `unins000.exe`）或**便携版**，分别自动优选 `Setup-x64.exe` 或 `Portable-x64.zip`。
+  - 校验通过并二次确认「一键更新并重启 → 确认关闭并更新」后，自动优雅退出当前实例、备份旧版为 `lumaview.exe.bak`，执行安装版静默原地升级（`/VERYSILENT /DIR=...`）或便携版 PE 原子热替换，随后自动重启并恢复更新前正在浏览的照片/图库目录。
+  - 内置 1.5 秒启动健康守护：若安装/解压/替换或新版启动失败，自动从 `lumaview.exe.bak` 还原旧版并重新拉起，绝不留坏环境。
+- **手动「检查更新」入口**
+  - 接入 `UpdateTaskGuard` 防重入状态机，在**偏好设置顶栏**（版本号旁实时展示 `检查更新 / 检查中… / 已是最新 / 发现 vX.Y.Z`）与**顶栏「更多菜单 (`...`)」**中新增随时可点的手动检查更新入口。
+
+### 测试与验证 (Verified)
+
+- 新增真实回滚集成测试（损坏更新包自动还原原二进制并清理 `.bak`）与端到端实网测试（直连拉取真实 GitHub Release → SHA256 校验 → 便携版原子替换 27MB PE 可执行文件）。
+
+---
+
 ## [1.5.0] - 2027-01-02
 
 Aperturea 1.5.0 是一次里程碑级版本跃升，正式交付**原画幅统一图库、物理弹簧动效体系、全新 5 分类设置中心、画质与性能全面升级的 NPU / DirectML 本地 AI 调色引擎**，并对桌面图标、应用内 SVG 图标、Windows 安装程序、右键菜单与数十处交互细节做了系统性精修。
@@ -13,7 +36,7 @@ Aperturea 1.5.0 是一次里程碑级版本跃升，正式交付**原画幅统�
   - 新增图库侧栏导航（当前目录、快捷入口、可滚动「最近打开」记录）、底部实时缩略图缩放滑块、多选操作浮层条、900ms 首字母键入快速定位，以及原生拖出到桌面/资源管理器直接复制导出。
   - 引入物理弹簧动效引擎（图库 ↔ 查看器过渡、抽屉平滑进出、设置页签弹性指示条、模态与 Toast 动效），并自动尊重 Windows「减少动态效果」系统设置。
 - **全新 5 分类设置中心 (Settings Studio)**
-  - 重构为「外观与体验 / 拖拽与配对 / 智能调色与 AI / 高速缓存 / 系统与更新」五栏侧边导航，支持窄窗口自动降级、修改即时生效与清除缓存二次确认。
+  - 重构为「拖拽与配对 / 高速缓存 / 默认打开方式 / 外观与体验 / 智能调色与 AI」五栏侧边导航，支持窄窗口自动降级、修改即时生效与清除缓存二次确认。
 - **本地 NPU / DirectML GPU AI 暗房引擎与胶片滤镜库**
   - 新增**光学级人像景深虚化**：结合 Depth Anything V2 深度估计与 MODNet FP16 人像抠图边缘引导，支持自然/强虚化边缘模式与焦点平面选择，显著消除高反差主体边缘白边/黑边光晕（Halo）。
   - 新增**DRUNet 分块无接缝 AI 降噪**：自动路由 Intel AI Boost NPU、DirectML GPU（NVIDIA/AMD/Intel）或 CPU，结合 YCbCr 色度去噪与纹理保护门控，无拼接缝且支持中途取消。

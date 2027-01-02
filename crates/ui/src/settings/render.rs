@@ -354,7 +354,55 @@ impl LumaViewApp {
                                             .text_size(px(tokens::FONT_CAPTION))
                                             .text_color(palette.text_secondary)
                                             .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-                                    ),
+                                    )
+                                    .child({
+                                        use crate::tasks::update_tasks::UpdateTaskState;
+                                        let (label, checking, has_update) = match self.update_guard.state() {
+                                            UpdateTaskState::Checking { .. } => ("检查中…".to_string(), true, false),
+                                            UpdateTaskState::UpToDate => ("已是最新".to_string(), false, false),
+                                            UpdateTaskState::Available { version } => {
+                                                (format!("发现 {version}"), false, true)
+                                            }
+                                            _ => ("检查更新".to_string(), false, false),
+                                        };
+                                        let pill_hover = if has_update {
+                                            with_alpha(palette.accent, 0.28)
+                                        } else {
+                                            palette.pill_hover.into()
+                                        };
+                                        div()
+                                            .id("btn-settings-check-update")
+                                            .ml(px(4.0))
+                                            .px(px(8.0))
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .bg(if has_update {
+                                                palette.accent_soft
+                                            } else {
+                                                palette.pill_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if has_update {
+                                                palette.accent
+                                            } else {
+                                                palette.border_subtle
+                                            })
+                                            .text_size(px(11.0))
+                                            .text_color(if has_update {
+                                                palette.accent
+                                            } else {
+                                                palette.text_secondary
+                                            })
+                                            .when(checking, |el| el.opacity(0.6).cursor_default())
+                                            .when(!checking, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(move |s| s.bg(pill_hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.trigger_manual_update_check(cx);
+                                                    }))
+                                            })
+                                            .child(label)
+                                    }),
                             )
                             .child(
                                 div()

@@ -139,16 +139,25 @@ fn main() {
                         && update_center::is_available(env!("CARGO_PKG_VERSION"), &release.tag)
                     {
                         let release_for_dialog = release.clone();
-                        app_for_update.update(cx, |app, cx| {
+                        let (update_theme, relaunch_path) = app_for_update.update(cx, |app, cx| {
+                            let req_id = app.update_guard.begin_check();
+                            app.update_guard
+                                .finish_check(req_id, Some(release.tag.clone()));
+                            app.pending_update_release = Some(release.clone());
                             app.show_toast(
                                 format!("发现 Aperturea {} 更新，已打开更新中心", release.tag),
                                 Some(app.palette().accent),
                                 cx,
                             );
+                            (app.config.theme, app.current_relaunch_path())
                         });
-                        let update_theme = app_for_update.read_with(cx, |app, _| app.config.theme);
                         cx.update(|cx| {
-                            update_center::open_update_dialog(release_for_dialog, update_theme, cx)
+                            update_center::open_update_dialog(
+                                release_for_dialog,
+                                update_theme,
+                                relaunch_path,
+                                cx,
+                            )
                         });
                     }
                 })

@@ -98,7 +98,7 @@ pub fn post_json(
     let parsed = parse_http_url(url)?;
     let timeout = timeout_ms.clamp(3_000, 180_000) as i32;
 
-    let ua = to_wide("LumaView/0.1 (Windows Native)");
+    let ua = to_wide("Aperturea/1.5 (Windows Native)");
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(ua.as_ptr()),
@@ -242,6 +242,347 @@ pub fn post_json(
     Err(PlatformError::Win32("当前平台不支持 WinHTTP".into()))
 }
 
+/// Probes a URL with an HTTP `HEAD` request without auto-following redirects and returns
+/// the `Location` header target when a `301/302/303/307/308` redirect is received.
+#[cfg(windows)]
+pub fn probe_redirect_location(url: &str, timeout_ms: u32) -> Result<String, PlatformError> {
+    use std::ffi::c_void;
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WinHttpSetTimeouts,
+    };
+    use windows::core::PCWSTR;
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let parsed = parse_http_url(url)?;
+    let timeout = timeout_ms.clamp(3_000, 60_000) as i32;
+    let ua = to_wide("Aperturea/1.5 (Windows Native)");
+    let session = unsafe {
+        WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err(PlatformError::Win32("无法初始化 WinHTTP 会话".into()));
+    }
+    let session_guard = HandleGuard(session);
+    unsafe {
+        let _ = WinHttpSetTimeouts(session_guard.0, timeout, timeout, timeout, timeout);
+    }
+
+    let host_w = to_wide(&parsed.host);
+    let conn = unsafe { WinHttpConnect(session_guard.0, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
+    if conn.is_null() {
+        return Err(PlatformError::Win32(format!(
+            "连接失败: {}:{}",
+            parsed.host, parsed.port
+        )));
+    }
+    let conn_guard = HandleGuard(conn);
+
+    let verb_w = to_wide("HEAD");
+    let path_w = to_wide(&parsed.path_and_query);
+    let flags = if parsed.https {
+        WINHTTP_FLAG_SECURE
+    } else {
+        Default::default()
+    };
+    let req = unsafe {
+        WinHttpOpenRequest(
+            conn_guard.0,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        )
+    };
+    if req.is_null() {
+        return Err(PlatformError::Win32("创建探测请求失败".into()));
+    }
+    let req_guard = HandleGuard(req);
+
+    let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
+    unsafe {
+        let _ = WinHttpSetOption(
+            Some(req_guard.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&policy_bytes),
+        );
+        WinHttpSendRequest(req_guard.0, None, None, 0, 0, 0)
+            .map_err(|e| PlatformError::Win32(format!("发送探测请求失败: {e}")))?;
+        WinHttpReceiveResponse(req_guard.0, std::ptr::null_mut())
+            .map_err(|e| PlatformError::Win32(format!("等待探测响应失败: {e}")))?;
+    }
+
+    let mut status: u32 = 0;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            req_guard.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status as *mut u32).cast::<c_void>()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| PlatformError::Win32(format!("读取状态码失败: {e}")))?;
+    }
+
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return Err(PlatformError::Win32(format!("未返回重定向 (HTTP {status})")));
+    }
+
+    let mut loc_buf = vec![0u16; 2048];
+    let mut loc_bytes = (loc_buf.len() * 2) as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            req_guard.0,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(loc_buf.as_mut_ptr().cast::<c_void>()),
+            &mut loc_bytes,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| PlatformError::Win32(format!("读取重定向地址失败: {e}")))?;
+    }
+    let len_u16 = (loc_bytes as usize) / 2;
+    let loc = String::from_utf16_lossy(&loc_buf[..len_u16])
+        .trim_matches('\0')
+        .trim()
+        .to_string();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        Ok(loc)
+    } else if loc.starts_with('/') {
+        let scheme = if parsed.https { "https" } else { "http" };
+        Ok(format!("{scheme}://{}{loc}", parsed.host))
+    } else {
+        Err(PlatformError::Win32(format!("无法解析重定向目标: {loc}")))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn probe_redirect_location(_url: &str, _timeout_ms: u32) -> Result<String, PlatformError> {
+    Err(PlatformError::Win32("当前平台不支持 WinHTTP".into()))
+}
+
+/// Performs an HTTP/HTTPS `GET` request returning a UTF-8 text body, following up to 8 redirects.
+#[cfg(windows)]
+pub fn get_text(
+    url: &str,
+    timeout_ms: u32,
+    max_bytes: usize,
+) -> Result<HttpResponse, PlatformError> {
+    use std::ffi::c_void;
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    };
+    use windows::core::PCWSTR;
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let timeout = timeout_ms.clamp(3_000, 120_000) as i32;
+    let ua = to_wide("Aperturea/1.5 (Windows Native)");
+    let session = unsafe {
+        WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err(PlatformError::Win32("无法初始化 WinHTTP 会话".into()));
+    }
+    let session_guard = HandleGuard(session);
+    unsafe {
+        let _ = WinHttpSetTimeouts(session_guard.0, timeout, timeout, timeout, timeout);
+    }
+
+    let mut current_url = url.to_string();
+    for _hop in 0..8 {
+        let parsed = parse_http_url(&current_url)?;
+        let host_w = to_wide(&parsed.host);
+        let conn =
+            unsafe { WinHttpConnect(session_guard.0, PCWSTR(host_w.as_ptr()), parsed.port, 0) };
+        if conn.is_null() {
+            return Err(PlatformError::Win32(format!(
+                "连接失败: {}:{}",
+                parsed.host, parsed.port
+            )));
+        }
+        let conn_guard = HandleGuard(conn);
+
+        let verb_w = to_wide("GET");
+        let path_w = to_wide(&parsed.path_and_query);
+        let flags = if parsed.https {
+            WINHTTP_FLAG_SECURE
+        } else {
+            Default::default()
+        };
+        let req = unsafe {
+            WinHttpOpenRequest(
+                conn_guard.0,
+                PCWSTR(verb_w.as_ptr()),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
+            )
+        };
+        if req.is_null() {
+            return Err(PlatformError::Win32("创建 GET 请求失败".into()));
+        }
+        let req_guard = HandleGuard(req);
+
+        let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
+        unsafe {
+            let _ = WinHttpSetOption(
+                Some(req_guard.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&policy_bytes),
+            );
+            WinHttpSendRequest(req_guard.0, None, None, 0, 0, 0)
+                .map_err(|e| PlatformError::Win32(format!("发送请求失败: {e}")))?;
+            WinHttpReceiveResponse(req_guard.0, std::ptr::null_mut())
+                .map_err(|e| PlatformError::Win32(format!("等待响应失败: {e}")))?;
+        }
+
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            WinHttpQueryHeaders(
+                req_guard.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status as *mut u32).cast::<c_void>()),
+                &mut status_len,
+                std::ptr::null_mut(),
+            )
+            .map_err(|e| PlatformError::Win32(format!("读取状态码失败: {e}")))?;
+        }
+
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let mut loc_buf = vec![0u16; 2048];
+            let mut loc_bytes = (loc_buf.len() * 2) as u32;
+            unsafe {
+                WinHttpQueryHeaders(
+                    req_guard.0,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    Some(loc_buf.as_mut_ptr().cast::<c_void>()),
+                    &mut loc_bytes,
+                    std::ptr::null_mut(),
+                )
+                .map_err(|e| PlatformError::Win32(format!("读取重定向地址失败: {e}")))?;
+            }
+            let len_u16 = (loc_bytes as usize) / 2;
+            let loc = String::from_utf16_lossy(&loc_buf[..len_u16])
+                .trim_matches('\0')
+                .trim()
+                .to_string();
+            if loc.starts_with("http://") || loc.starts_with("https://") {
+                current_url = loc;
+            } else if loc.starts_with('/') {
+                let scheme = if parsed.https { "https" } else { "http" };
+                current_url = format!("{scheme}://{}{loc}", parsed.host);
+            } else {
+                return Err(PlatformError::Win32(format!("无法解析重定向目标: {loc}")));
+            }
+            continue;
+        }
+
+        let cap = max_bytes.clamp(1024, 4 * 1024 * 1024);
+        let mut out = Vec::with_capacity(4096);
+        loop {
+            let mut avail: u32 = 0;
+            unsafe {
+                WinHttpQueryDataAvailable(req_guard.0, &mut avail)
+                    .map_err(|e| PlatformError::Win32(format!("查询响应流失败: {e}")))?;
+            }
+            if avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(65_536);
+            if out.len().saturating_add(to_read) > cap {
+                return Err(PlatformError::Win32("响应体超过安全上限".into()));
+            }
+            let mut chunk = vec![0u8; to_read];
+            let mut read: u32 = 0;
+            unsafe {
+                WinHttpReadData(
+                    req_guard.0,
+                    chunk.as_mut_ptr().cast::<c_void>(),
+                    to_read as u32,
+                    &mut read,
+                )
+                .map_err(|e| PlatformError::Win32(format!("读取响应失败: {e}")))?;
+            }
+            if read == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..read as usize]);
+        }
+
+        return Ok(HttpResponse {
+            status: status as u16,
+            body: String::from_utf8_lossy(&out).into_owned(),
+        });
+    }
+
+    Err(PlatformError::Win32("重定向次数过多".into()))
+}
+
+#[cfg(not(windows))]
+pub fn get_text(
+    _url: &str,
+    _timeout_ms: u32,
+    _max_bytes: usize,
+) -> Result<HttpResponse, PlatformError> {
+    Err(PlatformError::Win32("当前平台不支持 WinHTTP".into()))
+}
+
 /// Downloads a binary file over HTTP/HTTPS via native WinHTTP, following 301/302/303/307/308
 /// redirects cleanly (required for `hf-mirror.com` / HuggingFace Xet CDN) and atomically
 /// writing to `dest_path` via a `.part` temporary file.
@@ -284,7 +625,7 @@ pub fn download_file(
     }
 
     let timeout = timeout_ms.clamp(10_000, 300_000) as i32;
-    let ua = to_wide("LumaView/0.1 (Windows Native)");
+    let ua = to_wide("Aperturea/1.5 (Windows Native)");
     let session = unsafe {
         WinHttpOpen(
             PCWSTR(ua.as_ptr()),
@@ -399,7 +740,7 @@ pub fn download_file(
         }
 
         if status != 200 {
-            return Err(PlatformError::Win32(format!("模型下载失败 (HTTP {status})")));
+            return Err(PlatformError::Win32(format!("下载失败 (HTTP {status})")));
         }
 
         let mut content_len: u32 = 0;

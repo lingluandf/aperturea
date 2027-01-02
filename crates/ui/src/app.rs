@@ -198,6 +198,8 @@ pub struct LumaViewApp {
     pub(crate) full_res_debounce_at: Option<Instant>,
     pub live_histogram: Option<Arc<HistogramData>>,
     pub(crate) live_hist_seq: u64,
+    pub(crate) live_hist_in_flight: bool,
+    pub(crate) live_hist_pending: Option<Arc<DecodedFrame>>,
     pub active_text_input: ActiveTextInput,
     pub ai_url_buf: RenameTextBuffer,
     pub ai_key_buf: RenameTextBuffer,
@@ -364,6 +366,8 @@ pub struct LumaViewApp {
     pub settings_tab_bar_left: Arc<Mutex<f32>>,
     pub(crate) config_persistence: ConfigPersistenceState,
     pub(crate) clear_cache_confirm_until: Option<Instant>,
+    pub update_guard: crate::tasks::update_tasks::UpdateTaskGuard,
+    pub pending_update_release: Option<lumaview_platform_win::update::LatestRelease>,
 
     // Frame timing & startup telemetry
     pub last_frame_time: Instant,
@@ -384,6 +388,87 @@ pub struct LumaViewApp {
 }
 
 impl LumaViewApp {
+    pub fn current_relaunch_path(&self) -> Option<PathBuf> {
+        if !self.is_gallery_mode()
+            && let Some(entry) = self.active_entry()
+        {
+            return Some(entry.path_for_layer(self.state.active_layer).to_path_buf());
+        }
+        self.current_dir.clone()
+    }
+
+    pub fn trigger_manual_update_check(&mut self, cx: &mut Context<Self>) {
+        use crate::tasks::update_tasks::UpdateTaskState;
+
+        if let UpdateTaskState::Checking { .. } = self.update_guard.state() {
+            self.show_toast("正在检查更新，请稍候…", None, cx);
+            return;
+        }
+        if let Some(release) = self.pending_update_release.clone()
+            && crate::update_center::is_available(env!("CARGO_PKG_VERSION"), &release.tag)
+        {
+            let theme = self.config.theme;
+            let relaunch = self.current_relaunch_path();
+            cx.spawn(async move |_this, cx| {
+                cx.update(|cx| {
+                    crate::update_center::open_update_dialog(release, theme, relaunch, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let req_id = self.update_guard.begin_check();
+        self.show_toast("正在检查 GitHub 最新版本…", None, cx);
+        cx.notify();
+
+        let job = cx.background_spawn(async move { crate::update_center::check_latest_release() });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let mut open_payload = None;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(release) => {
+                        if crate::update_center::is_available(
+                            env!("CARGO_PKG_VERSION"),
+                            &release.tag,
+                        ) {
+                            let tag = release.tag.clone();
+                            app.update_guard.finish_check(req_id, Some(tag.clone()));
+                            app.pending_update_release = Some(release.clone());
+                            app.show_toast(
+                                format!("发现 Aperturea {tag} 更新，正在打开更新中心"),
+                                Some(app.palette().accent),
+                                cx,
+                            );
+                            open_payload =
+                                Some((release, app.config.theme, app.current_relaunch_path()));
+                        } else {
+                            app.update_guard.finish_check(req_id, None);
+                            app.pending_update_release = None;
+                            app.show_toast(
+                                format!("当前已是最新版本 v{}", env!("CARGO_PKG_VERSION")),
+                                Some(app.palette().accent),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        app.update_guard.fail(req_id, err.clone());
+                        app.show_toast(format!("检查更新失败：{err}"), None, cx);
+                    }
+                }
+                cx.notify();
+            });
+            if let Some((release, theme, relaunch)) = open_payload {
+                cx.update(|cx| {
+                    crate::update_center::open_update_dialog(release, theme, relaunch, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn ai_hw_pref(&self) -> AiHardwarePreference {
         match self.config.effective_ai_accelerator() {
             AiAcceleratorMode::Auto => AiHardwarePreference::Auto,
@@ -477,16 +562,25 @@ impl LumaViewApp {
         frame: Arc<DecodedFrame>,
         cx: &mut Context<Self>,
     ) {
+        if self.live_hist_in_flight {
+            self.live_hist_pending = Some(frame);
+            return;
+        }
         self.live_hist_seq = self.live_hist_seq.wrapping_add(1);
         let seq = self.live_hist_seq;
         let viewer_gen = self.state.generation;
+        self.live_hist_in_flight = true;
         let job = cx.background_spawn(async move { Arc::new(compute_histogram(&frame)) });
         cx.spawn(async move |this, cx| {
             let hist = job.await;
             let _ = this.update(cx, |app, cx| {
+                app.live_hist_in_flight = false;
                 if app.live_hist_seq == seq && app.state.generation == viewer_gen {
                     app.live_histogram = Some(hist);
                     cx.notify();
+                }
+                if let Some(next) = app.live_hist_pending.take() {
+                    app.refresh_live_histogram(next, cx);
                 }
             });
         })
@@ -2516,6 +2610,8 @@ impl LumaViewApp {
             full_res_debounce_at: None,
             live_histogram: None,
             live_hist_seq: 0,
+            live_hist_in_flight: false,
+            live_hist_pending: None,
             active_text_input: ActiveTextInput::None,
             ai_url_buf,
             ai_key_buf,
@@ -2667,6 +2763,8 @@ impl LumaViewApp {
             settings_tab_bar_left: Arc::new(Mutex::new(0.0)),
             config_persistence,
             clear_cache_confirm_until: None,
+            update_guard: crate::tasks::update_tasks::UpdateTaskGuard::default(),
+            pending_update_release: None,
             last_frame_time: Instant::now(),
             was_animating: false,
             started_at: launch.started_at,
