@@ -1,14 +1,15 @@
-; LumaView Windows 中文安装脚本（Inno Setup 6+）
+﻿; Aperturea Windows 中文安装脚本（Inno Setup 6+）
 ; 支持单用户免管理员权限（HKCU）与全用户（HKLM）安装，
 ; 直接注册相机 RAW、常规图片与主流视频容器的右键「打开方式」与文件关联，并支持干净卸载。
 
 #define MyAppName "Aperturea 图片查看器"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.5.0"
 #endif
 #define MyAppPublisher "Aperturea 开发团队"
 #define MyAppExeName "lumaview.exe"
 #define MyAppId "LumaView"
+#define MyAppAumid "Aperturea.ImageViewer"
 
 [Setup]
 AppId={{8E74A2B1-5C3D-4F90-B12A-67E4D91C8F02}
@@ -22,12 +23,13 @@ VersionInfoProductName={#MyAppName}
 VersionInfoCompany={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
+UninstallDisplayName={#MyAppName}
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\target\installer
 OutputBaseFilename=Aperturea-{#MyAppVersion}-Setup-x64
 SetupIconFile=..\assets\icons\aperturea.ico
-UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayIcon={app}\{#MyAppExeName},0
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -47,12 +49,11 @@ Name: "registerassoc"; Description: "直接注册右键「打开方式」与相�
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\assets\icons\aperturea.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; AppUserModelID: "{#MyAppAumid}"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; AppUserModelID: "{#MyAppAumid}"; Tasks: desktopicon
 
 [Registry]
 ; 应用能力声明与系统注册表入口（自动随安装模式写入 HKCU 或 HKLM）
@@ -62,17 +63,24 @@ Root: HKA; Subkey: "Software\{#MyAppId}\Capabilities"; ValueType: string; ValueN
 Root: HKA; Subkey: "Software\{#MyAppId}\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: registerassoc
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#MyAppId}"; ValueData: "Software\{#MyAppId}\Capabilities"; Flags: uninsdeletevalue; Tasks: registerassoc
 
+; Applications\lumaview.exe 声明（确保系统「选择其他应用」始终显示中文品牌名与图标）
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey; Tasks: registerassoc
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: registerassoc
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Tasks: registerassoc
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: registerassoc
+
 ; 共享 ProgID（支持右键打开方式与未锁定扩展名直接默认打开）
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image"; ValueType: string; ValueName: ""; ValueData: "Aperturea 媒体文件"; Flags: uninsdeletekey; Tasks: registerassoc
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: registerassoc
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Tasks: registerassoc
 Root: HKA; Subkey: "Software\Classes\{#MyAppId}.Image\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: registerassoc
 
-; 为所有支持格式写入未锁定默认关联、OpenWithProgids 与 Capabilities\FileAssociations
+; 为所有支持格式写入未锁定默认关联、OpenWithProgids、Capabilities\FileAssociations 与 Applications\SupportedTypes
 #define RegisterExt(str Ext) \
   "Root: HKA; Subkey: ""Software\Classes\." + Ext + """; ValueType: string; ValueName: """"; ValueData: """ + MyAppId + ".Image""; Flags: createvalueifdoesntexist uninsdeletevalue; Tasks: registerassoc" + NewLine + \
   "Root: HKA; Subkey: ""Software\Classes\." + Ext + "\OpenWithProgids""; ValueType: none; ValueName: """ + MyAppId + ".Image""; Flags: uninsdeletevalue; Tasks: registerassoc" + NewLine + \
-  "Root: HKA; Subkey: ""Software\" + MyAppId + "\Capabilities\FileAssociations""; ValueType: string; ValueName: ""." + Ext + """; ValueData: """ + MyAppId + ".Image""; Tasks: registerassoc"
+  "Root: HKA; Subkey: ""Software\" + MyAppId + "\Capabilities\FileAssociations""; ValueType: string; ValueName: ""." + Ext + """; ValueData: """ + MyAppId + ".Image""; Tasks: registerassoc" + NewLine + \
+  "Root: HKA; Subkey: ""Software\Classes\Applications\" + MyAppExeName + "\SupportedTypes""; ValueType: none; ValueName: ""." + Ext + """; Tasks: registerassoc"
 
 ; 常规与现代图片格式
 #emit RegisterExt("jpg")

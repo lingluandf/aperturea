@@ -11,6 +11,7 @@ use lumaview_platform_win::display::reveal_in_explorer;
 use crate::app::{LumaViewApp, format_file_size, format_video_clock};
 use crate::components::button::{icon_button, svg_icon};
 use crate::icons;
+use crate::motion::MotionToken;
 use crate::theme::{ThemePalette, with_alpha};
 
 impl LumaViewApp {
@@ -21,7 +22,7 @@ impl LumaViewApp {
     ) -> impl IntoElement {
         let p = self.inspector_presence.progress();
         let outer_w = 326.0 * p;
-        let slide_x = (1.0 - p) * 28.0;
+        let slide_x = (1.0 - p) * MotionToken::Drawer.max_offset_px();
 
         let viewing_left = self
             .state
@@ -74,8 +75,7 @@ impl LumaViewApp {
                         this.set_hover_tooltip(*hovered, "关闭信息卡", Some("I"), cx);
                     }))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.inspector_presence.close();
-                        cx.notify();
+                        this.close_inspector_drawer(cx);
                     })),
             );
 
@@ -139,10 +139,16 @@ impl LumaViewApp {
                     .gap(px(3.0))
                     .child(
                         action_tile("insp-act-rename", icons::ICON_PENCIL, "重命名", false)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                this.set_hover_tooltip(*hovered, "重命名当前文件", Some("F2"), cx);
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
                     )
                     .child(
                         action_tile("insp-act-copypath", icons::ICON_LINK_PATH, "复制路径", false)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                this.set_hover_tooltip(*hovered, "复制文件完整路径到剪贴板", None, cx);
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(e) = this.active_entry() {
                                     let p = e
@@ -158,6 +164,9 @@ impl LumaViewApp {
                     )
                     .child(
                         action_tile("insp-act-reveal", icons::ICON_FOLDER, "打开位置", false)
+                            .on_hover(cx.listener(|this, hovered, _, cx| {
+                                this.set_hover_tooltip(*hovered, "在 Windows 资源管理器中定位此文件", None, cx);
+                            }))
                             .on_click(cx.listener(|this, _, _, _cx| {
                                 if let Some(e) = this.active_entry() {
                                     let _ = reveal_in_explorer(
@@ -168,6 +177,18 @@ impl LumaViewApp {
                     )
                     .child(
                         action_tile("insp-act-save", icons::ICON_SAVE, "另存为", is_video)
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                this.set_hover_tooltip(
+                                    *hovered,
+                                    if is_video {
+                                        "视频暂不支持另存为图片"
+                                    } else {
+                                        "无损导出全分辨率副本"
+                                    },
+                                    (!is_video).then_some("Ctrl+S"),
+                                    cx,
+                                );
+                            }))
                             .when(!is_video, |el| {
                                 el.on_click(cx.listener(|this, _, _, cx| {
                                     this.save_visible_dialog(cx);
@@ -517,7 +538,10 @@ impl LumaViewApp {
                     .child(
                         div()
                             .id("insp-folder-link")
+                            .w_full()
                             .min_w_0()
+                            .overflow_hidden()
+                            .truncate()
                             .text_size(px(11.5))
                             .text_color(palette.accent)
                             .cursor_pointer()

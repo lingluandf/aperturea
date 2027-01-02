@@ -12,6 +12,10 @@ use lumaview_platform_win::drag::cleanup_stale_drag_exports;
 use lumaview_platform_win::single_instance::{
     SingleInstanceServer, try_forward_to_running_instance,
 };
+use lumaview_platform_win::window_icon::{
+    APP_USER_MODEL_ID, apply_embedded_window_icons_for_current_thread,
+    set_process_app_user_model_id,
+};
 use lumaview_ui::app::{LaunchOptions, LumaViewApp};
 use lumaview_ui::update_center;
 
@@ -50,6 +54,7 @@ fn parse_cli() -> LaunchOptions {
 }
 
 fn main() {
+    set_process_app_user_model_id(APP_USER_MODEL_ID);
     lumaview_ui::logging::init_logging(logs_dir());
     let launch = parse_cli();
     let cfg = load_config();
@@ -122,7 +127,8 @@ fn main() {
         let launch_clone = launch.clone();
         // GPUI 0.3: open_window returns a Task<Result<WindowHandle<V>>>; dropping it cancels window creation!
         let open_task = cx.open_window(options, move |window, cx| {
-            log::info!("Opening LumaView GPUI window...");
+            log::info!("Opening Aperturea GPUI window...");
+            apply_embedded_window_icons_for_current_thread(window.scale_factor());
             let app =
                 cx.new(|cx| LumaViewApp::new(launch_clone.clone(), cfg, ipc_server, window, cx));
             if update_center::should_check_on_start(launch_clone.smoke_exit_ms) {
@@ -140,7 +146,10 @@ fn main() {
                                 cx,
                             );
                         });
-                        cx.update(|cx| update_center::open_update_dialog(release_for_dialog, cx));
+                        let update_theme = app_for_update.read_with(cx, |app, _| app.config.theme);
+                        cx.update(|cx| {
+                            update_center::open_update_dialog(release_for_dialog, update_theme, cx)
+                        });
                     }
                 })
                 .detach();

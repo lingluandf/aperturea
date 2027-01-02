@@ -304,6 +304,61 @@ pub fn resolve_rename_targets(
     Ok(pairs)
 }
 
+/// Controls boundary behavior when navigating past the first or last entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrapMode {
+    /// Loops from the last entry back to 0 and from 0 back to `total - 1`.
+    Wrap,
+    /// Clamps cleanly at `0` and `total - 1` without wrapping.
+    Clamp,
+}
+
+/// Pure boundary resolver for single-image and gallery index navigation.
+/// UI callers emit user intent (`direction`) and never duplicate index boundary math.
+pub fn resolve_navigation(
+    current: usize,
+    total: usize,
+    direction: isize,
+    wrap_mode: WrapMode,
+) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    let clamped_cur = current.min(total - 1) as isize;
+    let len = total as isize;
+    let next = match wrap_mode {
+        WrapMode::Wrap => (clamped_cur + direction).rem_euclid(len) as usize,
+        WrapMode::Clamp => (clamped_cur + direction).clamp(0, len - 1) as usize,
+    };
+    Some(next)
+}
+
+/// Pure index reconciler after removing `removed_index` from a list, yielding `new_total` items.
+pub fn resolve_index_after_removal(
+    current: usize,
+    removed_index: usize,
+    new_total: usize,
+) -> Option<usize> {
+    if new_total == 0 {
+        return None;
+    }
+    let next = if removed_index < current {
+        current.saturating_sub(1)
+    } else {
+        current
+    };
+    Some(next.min(new_total - 1))
+}
+
+/// Pure initial layer selection rule when focusing an entry (honoring sticky True-RAW mode).
+pub fn resolve_entry_layer(entry: &PhotoEntry, sticky_true_raw: bool) -> ActiveLayer {
+    if sticky_true_raw && entry.has_raw() {
+        ActiveLayer::RawTrueSensor
+    } else {
+        entry.default_layer()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ViewerState {
     pub entries: Vec<PhotoEntry>,
@@ -354,11 +409,7 @@ impl ViewerState {
         self.last_direction = if clamped >= self.current_index { 1 } else { -1 };
         self.current_index = clamped;
         let entry = &self.entries[clamped];
-        self.active_layer = if sticky_true_raw && entry.has_raw() {
-            ActiveLayer::RawTrueSensor
-        } else {
-            entry.default_layer()
-        };
+        self.active_layer = resolve_entry_layer(entry, sticky_true_raw);
         self.generation += 1;
         self.generation
     }
@@ -371,12 +422,64 @@ impl ViewerState {
             cmp.advance_right(delta, self.entries.len());
             cmp.right_index
         } else {
-            let len = self.entries.len() as isize;
-            ((self.current_index as isize + delta).rem_euclid(len)) as usize
+            resolve_navigation(self.current_index, self.entries.len(), delta, WrapMode::Wrap)?
         };
         let generation = self.navigate_to(next, sticky_true_raw);
         // Preserve the user's direction across wraparound for animation and prefetch.
         self.last_direction = if delta >= 0 { 1 } else { -1 };
         Some(generation)
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use crate::scanner::{SortKey, SortOrder, scan_directory};
+
+    #[test]
+    fn resolve_navigation_handles_wrap_clamp_empty_and_single_item() {
+        assert_eq!(resolve_navigation(0, 0, 1, WrapMode::Wrap), None);
+        assert_eq!(resolve_navigation(0, 0, -1, WrapMode::Clamp), None);
+
+        // Single photo stays at 0 in both modes
+        assert_eq!(resolve_navigation(0, 1, 1, WrapMode::Wrap), Some(0));
+        assert_eq!(resolve_navigation(0, 1, -1, WrapMode::Wrap), Some(0));
+        assert_eq!(resolve_navigation(0, 1, 1, WrapMode::Clamp), Some(0));
+
+        // Wrap mode loops cleanly at start & end
+        assert_eq!(resolve_navigation(0, 5, -1, WrapMode::Wrap), Some(4));
+        assert_eq!(resolve_navigation(4, 5, 1, WrapMode::Wrap), Some(0));
+        assert_eq!(resolve_navigation(2, 5, -3, WrapMode::Wrap), Some(4));
+
+        // Clamp mode stops cleanly at boundaries
+        assert_eq!(resolve_navigation(0, 5, -1, WrapMode::Clamp), Some(0));
+        assert_eq!(resolve_navigation(4, 5, 1, WrapMode::Clamp), Some(4));
+        assert_eq!(resolve_navigation(2, 5, 10, WrapMode::Clamp), Some(4));
+
+        // Out-of-bounds stale current index recovers gracefully after filtering
+        assert_eq!(resolve_navigation(99, 3, 0, WrapMode::Clamp), Some(2));
+    }
+
+    #[test]
+    fn resolve_index_after_removal_and_layer_rules_are_deterministic() {
+        assert_eq!(resolve_index_after_removal(0, 0, 0), None);
+        assert_eq!(resolve_index_after_removal(2, 2, 2), Some(1));
+        assert_eq!(resolve_index_after_removal(1, 1, 3), Some(1));
+        assert_eq!(resolve_index_after_removal(3, 1, 4), Some(2));
+
+        let unique = std::env::temp_dir().join(format!(
+            "lumaview_nav_layer_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique);
+        std::fs::create_dir_all(&unique).unwrap();
+        std::fs::write(unique.join("DSC_0001.NEF"), b"raw").unwrap();
+        std::fs::write(unique.join("DSC_0001.JPG"), b"jpg").unwrap();
+        let entries = scan_directory(&unique, true, (SortKey::Name, SortOrder::Asc)).unwrap();
+        let _ = std::fs::remove_dir_all(&unique);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(resolve_entry_layer(&entries[0], false), ActiveLayer::CompanionJpg);
+        assert_eq!(resolve_entry_layer(&entries[0], true), ActiveLayer::RawTrueSensor);
     }
 }

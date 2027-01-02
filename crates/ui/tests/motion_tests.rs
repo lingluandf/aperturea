@@ -647,3 +647,132 @@ fn test_button_zoom_out_magnetically_snaps_back_to_fit() {
     assert!((z_below - fit / 1.25).abs() < 0.001);
 }
 
+#[test]
+fn test_settings_tab_slide_transition_forward_reverse_interrupt_and_reduced_motion() {
+    use lumaview_ui::motion::{MotionToken, PresenceAnim, TabSlideTransition};
+
+    // 1. Forward transition (0 -> 3): incoming slides from +dx to 0, outgoing slides 0 -> -dx
+    let mut anim = TabSlideTransition::new(0);
+    assert!(!anim.is_animating());
+    anim.select(3, false);
+    assert!(anim.is_animating());
+    assert_eq!(anim.active(), 3);
+    assert_eq!(anim.previous(), Some(0));
+    assert!(anim.incoming_offset_px() > 0.0);
+
+    let mut prev_prog = 0.0f32;
+    let mut steps = 0usize;
+    while anim.tick(1.0 / 120.0, false) {
+        let p = anim.progress();
+        assert!(p >= prev_prog - 0.0001 && p <= 1.005, "non-monotonic progress: {p}");
+        prev_prog = p;
+        steps += 1;
+        assert!(steps < 200, "tab slide failed to settle");
+    }
+    assert!(!anim.is_animating());
+    assert!((anim.indicator_pos() - 3.0).abs() < 0.01);
+
+    // 2. Mid-flight reversal (3 -> 1, then interrupt halfway back to 4): indicator never jumps
+    anim.select(1, false);
+    for _ in 0..8 {
+        anim.tick(1.0 / 120.0, false);
+    }
+    let ind_mid = anim.indicator_pos();
+    assert!(ind_mid < 3.0 && ind_mid > 1.0);
+    anim.select(4, false);
+    assert!(
+        (anim.indicator_pos() - ind_mid).abs() < 1e-4,
+        "mid-flight tab switch must preserve indicator position without snapping"
+    );
+
+    // Indicator rect interpolation smoothly tracks measured tab rects
+    let rects = [
+        (100.0, 90.0),
+        (194.0, 80.0),
+        (278.0, 100.0),
+        (382.0, 90.0),
+        (476.0, 110.0),
+    ];
+    let (left, width) = anim.interpolate_indicator_rect(&rects, 100.0).unwrap();
+    assert!(left > 0.0 && (80.0..=110.0).contains(&width));
+
+    // 3. Reduced motion settles in a single instant step with zero offset
+    anim.select(0, true);
+    assert!(!anim.is_animating());
+    assert_eq!(anim.active(), 0);
+    assert_eq!(anim.incoming_offset_px(), 0.0);
+    assert_eq!(anim.indicator_pos(), 0.0);
+
+    // 4. Interruptible Menu presence preserves momentum when re-opened mid-exit (no snap reset!)
+    let mut menu = PresenceAnim::opened().with_config(MotionToken::Menu.spring_config());
+    menu.close();
+    for _ in 0..6 {
+        menu.tick(1.0 / 120.0);
+    }
+    let mid_close = menu.progress();
+    assert!(mid_close > 0.1 && mid_close < 0.95);
+    menu.open();
+    assert!(
+        (menu.progress() - mid_close).abs() < 1e-4,
+        "re-opening menu mid-exit must not snap back to 0.0"
+    );
+}
+
+#[test]
+fn test_motion_tokens_and_tab_slide_stability_across_60hz_120hz_and_frame_drops() {
+    use lumaview_ui::motion::{MotionToken, PresenceAnim, TabSlideTransition};
+
+    // Rapid bounce spam across all 5 tabs under mixed 60Hz, 120Hz, and heavy frame-drop dt (50ms)
+    let mut tab = TabSlideTransition::new(0);
+    let sequence = [4usize, 1, 3, 0, 2, 4, 2];
+    let dts = [1.0 / 120.0, 1.0 / 60.0, 0.05];
+    for (step_idx, &target) in sequence.iter().enumerate() {
+        tab.select(target, false);
+        for tick_i in 0..4 {
+            let dt = dts[(step_idx + tick_i) % dts.len()];
+            tab.tick(dt, false);
+            let pos = tab.indicator_pos();
+            assert!(pos.is_finite() && (-0.25..=4.25).contains(&pos), "out-of-bounds indicator: {pos}");
+            let op_in = tab.incoming_opacity();
+            let op_out = tab.outgoing_opacity();
+            assert!((0.0..=1.0).contains(&op_in));
+            assert!((0.0..=1.0).contains(&op_out));
+        }
+    }
+    let mut settle_steps = 0;
+    while tab.tick(1.0 / 60.0, false) {
+        settle_steps += 1;
+        assert!(settle_steps < 200, "tab bounce failed to settle");
+    }
+    assert!((tab.indicator_pos() - 2.0).abs() < 0.02);
+
+    // Every MotionToken converges smoothly without NaN or runaway overshoot under 60Hz, 120Hz, and drops
+    for token in [
+        MotionToken::Micro,
+        MotionToken::Menu,
+        MotionToken::Drawer,
+        MotionToken::Modal,
+        MotionToken::SharedElement,
+        MotionToken::Page,
+    ] {
+        for &dt in &[1.0 / 120.0f32, 1.0 / 60.0, 0.045] {
+            let mut anim = PresenceAnim::closed().with_config(token.spring_config());
+            anim.open();
+            let mut steps = 0usize;
+            while anim.tick(dt) {
+                let p = anim.progress();
+                assert!(p.is_finite() && (0.0..=1.05).contains(&p));
+                steps += 1;
+                assert!(steps < 300, "{token:?} failed to converge at dt={dt}");
+            }
+            assert!((anim.progress() - 1.0).abs() < 0.01);
+
+            // Reduced motion completes in a single instant step
+            let mut rm = PresenceAnim::closed().with_config(token.spring_config());
+            rm.open();
+            assert!(!rm.tick_with_reduced_motion(dt, true));
+            assert_eq!(rm.progress(), 1.0);
+        }
+    }
+}
+

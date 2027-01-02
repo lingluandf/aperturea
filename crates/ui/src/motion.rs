@@ -62,6 +62,189 @@ impl SpringConfig {
     pub const fn transform() -> Self {
         Self::new(360.0, 30.0, 1.0)
     }
+
+    /// Smooth directional page/tab cross-slide (~200ms, critically damped, zero overshoot).
+    pub const fn page() -> Self {
+        Self::new(360.0, 37.95, 1.0).with_epsilon(0.001)
+    }
+}
+
+/// Unified design-system Motion Tokens governing spring physics and spatial travel across
+/// menus, drawers, modals, shared-element transitions, and settings tab pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionToken {
+    Micro,
+    Menu,
+    Drawer,
+    Modal,
+    SharedElement,
+    Page,
+}
+
+impl MotionToken {
+    pub const fn spring_config(self) -> SpringConfig {
+        match self {
+            Self::Micro => SpringConfig::transform(),
+            Self::Menu => SpringConfig::snappy(),
+            Self::Drawer => SpringConfig::gentle(),
+            Self::Modal => SpringConfig::gentle(),
+            Self::SharedElement => SpringConfig::view_transition(),
+            Self::Page => SpringConfig::page(),
+        }
+    }
+
+    pub const fn max_offset_px(self) -> f32 {
+        match self {
+            Self::Micro => 4.0,
+            Self::Menu => 6.0,
+            Self::Drawer => 18.0,
+            Self::Modal => 14.0,
+            Self::SharedElement => 0.0,
+            Self::Page => 16.0,
+        }
+    }
+
+    pub const fn fade_floor(self) -> f32 {
+        match self {
+            Self::Micro => 0.7,
+            Self::Menu | Self::Drawer | Self::Modal | Self::Page => 0.0,
+            Self::SharedElement => 1.0,
+        }
+    }
+}
+
+/// Interruptible directional tab transition + spring-gliding indicator controller.
+/// Drives both the continuous active-underline indicator and the outgoing/incoming cross-slide
+/// content layers for Settings tabs (mouse click and keyboard Left/Right share one pipeline).
+#[derive(Clone, Copy, Debug)]
+pub struct TabSlideTransition {
+    active: usize,
+    previous: Option<usize>,
+    direction: f32,
+    progress: SpringState,
+    indicator: SpringState,
+}
+
+impl TabSlideTransition {
+    pub const fn new(initial: usize) -> Self {
+        Self {
+            active: initial,
+            previous: None,
+            direction: 1.0,
+            progress: SpringState::new(1.0),
+            indicator: SpringState::new(initial as f32),
+        }
+    }
+
+    pub const fn active(&self) -> usize {
+        self.active
+    }
+
+    pub const fn previous(&self) -> Option<usize> {
+        self.previous
+    }
+
+    pub fn indicator_pos(&self) -> f32 {
+        self.indicator.value()
+    }
+
+    pub fn progress(&self) -> f32 {
+        self.progress.value().clamp(0.0, 1.0)
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.previous.is_some() && self.progress.value() < 0.995
+    }
+
+    /// Selects a new tab index. Preserves indicator velocity across rapid multi-clicks
+    /// and mid-flight reversals; snaps immediately when `reduced_motion` is enabled.
+    pub fn select(&mut self, next: usize, reduced_motion: bool) {
+        if next == self.active {
+            return;
+        }
+        let dir = if next > self.active { 1.0 } else { -1.0 };
+        self.direction = dir;
+        if reduced_motion {
+            self.active = next;
+            self.previous = None;
+            self.progress.snap_to(1.0);
+            self.indicator.snap_to(next as f32);
+        } else {
+            self.previous = Some(self.active);
+            self.active = next;
+            self.progress.snap_to(0.0);
+            self.progress.set_target(1.0);
+            self.indicator.set_target(next as f32);
+        }
+    }
+
+    pub fn snap_to(&mut self, tab: usize) {
+        self.active = tab;
+        self.previous = None;
+        self.progress.snap_to(1.0);
+        self.indicator.snap_to(tab as f32);
+    }
+
+    pub fn tick(&mut self, dt: f32, reduced_motion: bool) -> bool {
+        if reduced_motion {
+            self.previous = None;
+            self.progress.snap_to(1.0);
+            self.indicator.snap_to(self.active as f32);
+            return false;
+        }
+        let prog_moving = self.progress.step(dt, MotionToken::Page.spring_config());
+        let ind_moving = self
+            .indicator
+            .step(dt, MotionToken::Menu.spring_config().with_epsilon(0.002));
+        if !prog_moving {
+            self.previous = None;
+        }
+        prog_moving || ind_moving
+    }
+
+    pub fn incoming_opacity(&self) -> f32 {
+        self.progress.value().clamp(0.0, 1.0)
+    }
+
+    pub fn outgoing_opacity(&self) -> f32 {
+        let rem = 1.0 - self.progress.value().clamp(0.0, 1.0);
+        rem * rem
+    }
+
+    pub fn incoming_offset_px(&self) -> f32 {
+        (1.0 - self.progress.value().clamp(0.0, 1.0))
+            * MotionToken::Page.max_offset_px()
+            * self.direction
+    }
+
+    pub fn outgoing_offset_px(&self) -> f32 {
+        -self.progress.value().clamp(0.0, 1.0) * MotionToken::Page.max_offset_px() * self.direction
+    }
+
+    /// Interpolates `(relative_left, width)` for the gliding underline indicator from measured
+    /// per-tab `(window_left, width)` bounds relative to `bar_origin_x`.
+    pub fn interpolate_indicator_rect(
+        &self,
+        rects: &[(f32, f32)],
+        bar_origin_x: f32,
+    ) -> Option<(f32, f32)> {
+        if rects.is_empty() {
+            return None;
+        }
+        let max_idx = (rects.len() - 1) as f32;
+        let pos = self.indicator.value().clamp(0.0, max_idx);
+        let lo = (pos.floor() as usize).min(rects.len() - 1);
+        let hi = (lo + 1).min(rects.len() - 1);
+        let frac = (pos - lo as f32).clamp(0.0, 1.0);
+        let (l0, w0) = rects[lo];
+        let (l1, w1) = rects[hi];
+        if w0 <= 1.0 || w1 <= 1.0 {
+            return None;
+        }
+        let left = lerp(l0, l1, frac) - bar_origin_x;
+        let width = lerp(w0, w1, frac);
+        Some((left.max(0.0), width.max(12.0)))
+    }
 }
 
 /// Responsive log-zoom exponential ease-out rate (`lambda = 13.5 s^-1`, half-life ~51ms,

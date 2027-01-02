@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 
 use crate::app::{ActiveMenu, LumaViewApp, format_short_duration, frame_to_render_image};
 use crate::components::button::{danger_button, pill_button, primary_button, svg_icon};
+use crate::components::status::{empty_state_card, loading_state_card};
 use crate::icons;
 use crate::interaction::{TieredThumbAtlas, exceeds_drag_threshold};
 use crate::motion::{PresenceAnim, SpringConfig, SpringState, lerp};
@@ -1042,10 +1043,16 @@ impl LumaViewApp {
                 .gallery
                 .view_transition
                 .step(dt, SpringConfig::view_transition());
-            if vt_moving {
+            let near_settled = (self.gallery.view_transition.value() - target_p).abs() < 0.015;
+            if vt_moving && !near_settled {
                 animating = true;
-            } else if let Some(done) = self.gallery.transition.take() {
-                self.retired_images.retire(done.image);
+            } else {
+                if near_settled {
+                    self.gallery.view_transition.snap_to(target_p);
+                }
+                if let Some(done) = self.gallery.transition.take() {
+                    self.retired_images.retire(done.image);
+                }
             }
         }
 
@@ -1067,6 +1074,7 @@ impl LumaViewApp {
         self.active_tooltip = None;
         self.gallery.return_highlight = None;
         self.gallery.pressed_entry = None;
+        self.gallery.hovered_filtered_idx = None;
 
         // Remember user's Gallery sidebar state and collapse sidebar cleanly in Viewer
         self.gallery.sidebar_open_in_gallery = self.gallery.sidebar_presence.is_open();
@@ -1225,6 +1233,7 @@ impl LumaViewApp {
         self.slideshow_running = false;
         self.close_menus(cx);
         self.active_tooltip = None;
+        self.gallery.hovered_filtered_idx = None;
         self.canvas_dragging = false;
         self.drag_origin = None;
         if self.state.compare.is_some() {
@@ -1398,25 +1407,7 @@ impl LumaViewApp {
 
         match key {
             "escape" => {
-                if self.settings_presence.is_open() {
-                    self.active_text_input = crate::app::ActiveTextInput::None;
-                    self.settings_presence.close();
-                } else if self.first_run_presence.is_open() {
-                    self.config.first_run_prompt_completed = true;
-                    self.persist_config();
-                    self.first_run_presence.close();
-                } else if self.menu_presence.is_open() {
-                    self.close_menus(cx);
-                } else if !self.gallery.selected_entries.is_empty() {
-                    self.gallery.clear_selection();
-                } else if !self.gallery.type_ahead.is_empty() {
-                    self.gallery.type_ahead.clear();
-                    self.gallery.type_ahead_at = None;
-                } else if self.is_fullscreen {
-                    window.toggle_fullscreen();
-                    self.is_fullscreen = false;
-                }
-                cx.notify();
+                self.handle_escape(window, cx);
             }
             "a" if ctrl => {
                 self.gallery.selected_entries =
@@ -1500,7 +1491,14 @@ impl LumaViewApp {
             "enter" | "space" => {
                 self.open_focused_gallery_item(cx);
             }
-            "g" if !ctrl && !shift && !alt => {
+            "g" if !ctrl
+                && !shift
+                && !alt
+                && self
+                    .gallery
+                    .type_ahead_at
+                    .is_none_or(|t| t.elapsed() > Duration::from_millis(900)) =>
+            {
                 self.open_focused_gallery_item(cx);
             }
             "delete" => self.request_delete_gallery_selection(cx),
@@ -1515,11 +1513,13 @@ impl LumaViewApp {
                 }
             }
             "f1" | "?" => {
+                self.active_tooltip = None;
                 self.close_menus(cx);
                 self.shortcuts_presence.open();
                 cx.notify();
             }
             "/" if shift => {
+                self.active_tooltip = None;
                 self.close_menus(cx);
                 self.shortcuts_presence.open();
                 cx.notify();
@@ -1663,7 +1663,9 @@ impl LumaViewApp {
                     } else {
                         palette.text_secondary
                     })
-                    .hover(move |s| s.bg(hover_bg).text_color(palette.text_primary))
+                    .when(!is_cur, |el| {
+                        el.hover(move |s| s.bg(hover_bg).text_color(palette.text_primary))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.current_dir.as_deref() == Some(target.as_path()) {
                             this.return_to_gallery(cx);
@@ -1691,9 +1693,10 @@ impl LumaViewApp {
             .overflow_hidden()
             .child(
                 div()
+                    .id("gal-sidebar-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
@@ -1898,64 +1901,38 @@ impl LumaViewApp {
                     .absolute()
                     .inset_0(),
                 )
-                .child(
-                    div()
-                        .max_w(px(420.0))
-                        .p(px(28.0))
-                        .rounded(px(16.0))
-                        .bg(with_alpha(palette.surface, 0.72))
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .size(px(48.0))
-                                .rounded(px(12.0))
-                                .bg(palette.accent_soft)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(svg_icon(
-                                    if is_filtered_empty {
-                                        icons::ICON_GRID
-                                    } else {
-                                        icons::ICON_FOLDER_OPEN
-                                    },
-                                    24.0,
-                                    palette.accent,
-                                )),
+                .child({
+                    let title = if is_scanning {
+                        "正在扫描文件夹..."
+                    } else if is_filtered_empty {
+                        "当前筛选条件下没有匹配文件"
+                    } else if self.current_dir.is_some() {
+                        "此文件夹中没有支持的图片或视频"
+                    } else {
+                        "欢迎使用 Aperturea 图库"
+                    };
+                    let subtitle = if is_scanning {
+                        "即将铺出缩略图网格，无需等待全部解码完成"
+                    } else if is_filtered_empty {
+                        "切换回「全部」即可查看文件夹中的其他媒体文件"
+                    } else {
+                        "选择文件夹或直接将文件夹 / 照片拖入窗口即可瞬间浏览"
+                    };
+                    let card = if is_scanning {
+                        loading_state_card(title, subtitle, palette)
+                    } else {
+                        empty_state_card(
+                            if is_filtered_empty {
+                                icons::ICON_GRID
+                            } else {
+                                icons::ICON_FOLDER_OPEN
+                            },
+                            title,
+                            subtitle,
+                            palette,
                         )
-                        .child(
-                            div()
-                                .text_size(px(16.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(if is_scanning {
-                                    "正在扫描文件夹..."
-                                } else if is_filtered_empty {
-                                    "当前筛选条件下没有匹配文件"
-                                } else if self.current_dir.is_some() {
-                                    "此文件夹中没有支持的图片或视频"
-                                } else {
-                                    "欢迎使用 Aperturea 图库"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(palette.text_secondary)
-                                .child(if is_scanning {
-                                    "即将铺出缩略图网格，无需等待全部解码完成"
-                                } else if is_filtered_empty {
-                                    "切换回「全部」即可查看文件夹中的其他媒体文件"
-                                } else {
-                                    "选择文件夹或直接将文件夹 / 照片拖入窗口即可瞬间浏览"
-                                }),
-                        )
-                        .when(!is_scanning, |box_el| {
+                    };
+                    card.when(!is_scanning, |box_el| {
                             box_el.child(
                                 div()
                                     .mt(px(6.0))
@@ -2003,8 +1980,8 @@ impl LumaViewApp {
                                         )
                                     }),
                             )
-                        }),
-                );
+                        })
+                });
         }
 
         let vp_h = self.gallery_viewport_height();
@@ -2267,7 +2244,8 @@ impl LumaViewApp {
                 None
             };
             let show_check = is_hovered || is_selected || any_selected;
-            let show_name_scrim = (is_hovered || thumb_img.is_none()) && rect.w >= 84.0;
+            let show_name_scrim =
+                (is_hovered || return_pulse > 0.08 || thumb_img.is_none()) && rect.w >= 84.0;
             let file_name = entry.display_name().to_owned();
             let ext_upper = entry.primary_ext_label.clone();
 
@@ -2350,6 +2328,9 @@ impl LumaViewApp {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        if this.has_blocking_overlay() {
+                            return;
+                        }
                         cx.stop_propagation();
                         this.active_tooltip = None;
                         this.gallery.focus_filtered_idx = f_idx;
@@ -2462,6 +2443,9 @@ impl LumaViewApp {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
+                        .when(!is_selected, |el| {
+                            el.hover(move |s| s.border_color(card_accent).bg(rgba(0x0B0E14DD)))
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _ev: &MouseDownEvent, _window, cx| {
@@ -2504,7 +2488,7 @@ impl LumaViewApp {
                 );
             }
 
-            // Bottom filename scrim (on hover or while placeholder is loading)
+            // Bottom filename scrim (on hover, return highlight, or while placeholder is loading)
             if show_name_scrim {
                 card = card.child(
                     div()
@@ -2522,6 +2506,18 @@ impl LumaViewApp {
                                 .text_color(rgb(0xF1F5F9))
                                 .child(file_name),
                         ),
+                );
+            }
+
+            // Crisp top-layer violet highlight ring so edge-to-edge photos never obscure selection/return focus
+            if is_selected || return_pulse > 0.05 {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(radius))
+                        .border(px(2.5))
+                        .border_color(border_color),
                 );
             }
 
@@ -2582,6 +2578,7 @@ impl LumaViewApp {
         if sel_count > 0 {
             let bar = div()
                 .id("gal-selection-bar")
+                .max_w(px((self.viewport_size.0 - 48.0).max(260.0)))
                 .px(px(14.0))
                 .py(px(7.0))
                 .rounded(px(12.0))
@@ -2590,7 +2587,9 @@ impl LumaViewApp {
                 .border_color(palette.border)
                 .shadow_lg()
                 .flex()
+                .flex_wrap()
                 .items_center()
+                .justify_center()
                 .gap(px(8.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(

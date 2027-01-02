@@ -15,7 +15,7 @@ use lumaview_core::scanner::SortOrder;
 use crate::app::{ActiveMenu, LumaViewApp};
 use crate::components::button::{
     danger_icon_button, icon_button, icon_button_disabled, pill_button, pill_button_disabled,
-    svg_icon, toolbar_divider,
+    svg_icon, svg_icon_group_hover, toolbar_divider,
 };
 use crate::icons;
 use crate::theme::{ThemePalette, with_alpha};
@@ -25,6 +25,7 @@ impl LumaViewApp {
     pub(crate) fn render_titlebar(
         &self,
         palette: &ThemePalette,
+        is_maximized: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let in_gallery = self.is_gallery_mode();
@@ -243,6 +244,9 @@ impl LumaViewApp {
                                 .px(px(5.0))
                                 .py(px(2.0))
                                 .rounded(px(5.0))
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    this.set_hover_tooltip(*hovered, "返回上级目录", None, cx);
+                                }))
                                 .cursor_pointer()
                                 .text_size(px(12.0))
                                 .text_color(palette.text_muted)
@@ -301,6 +305,8 @@ impl LumaViewApp {
                 );
             }
 
+            // Keep WindowControlArea::Drag strictly on the empty trailing spacer so OS WM_NCHITTEST
+            // never swallows clicks on Back/Forward/Breadcrumb buttons or triggers unintended maximize!
             div()
                 .flex_1()
                 .min_w(px(60.0))
@@ -310,7 +316,6 @@ impl LumaViewApp {
                 .items_center()
                 .gap(px(4.0))
                 .overflow_hidden()
-                .window_control_area(WindowControlArea::Drag)
                 .child(
                     icon_button_disabled("tb-gal-back", icons::ICON_ARROW_LEFT, false, !can_back, palette)
                         .w(px(26.0))
@@ -334,6 +339,13 @@ impl LumaViewApp {
                         }),
                 )
                 .child(bc)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(24.0))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag),
+                )
         } else {
             let entry = self.active_entry().cloned();
             let title_text = self
@@ -485,6 +497,10 @@ impl LumaViewApp {
                         } else {
                             rgba(0x00000000).into()
                         })
+                        .when(cur_layout != GalleryLayoutMode::Masonry, |el| {
+                            let h = palette.pill_hover;
+                            el.hover(move |s| s.bg(h))
+                        })
                         .on_hover(cx.listener(|this, hovered, _, cx| {
                             this.set_hover_tooltip(*hovered, "原画幅瀑布流错峰排列（推荐）", None, cx);
                         }))
@@ -516,6 +532,10 @@ impl LumaViewApp {
                         } else {
                             rgba(0x00000000).into()
                         })
+                        .when(cur_layout != GalleryLayoutMode::Justified, |el| {
+                            let h = palette.pill_hover;
+                            el.hover(move |s| s.bg(h))
+                        })
                         .on_hover(cx.listener(|this, hovered, _, cx| {
                             this.set_hover_tooltip(*hovered, "原画幅等高满行排列", None, cx);
                         }))
@@ -546,6 +566,10 @@ impl LumaViewApp {
                             with_alpha(palette.accent, 0.28)
                         } else {
                             rgba(0x00000000).into()
+                        })
+                        .when(cur_layout != GalleryLayoutMode::SquareGrid, |el| {
+                            let h = palette.pill_hover;
+                            el.hover(move |s| s.bg(h))
                         })
                         .on_hover(cx.listener(|this, hovered, _, cx| {
                             this.set_hover_tooltip(*hovered, "1:1 正方形网格", None, cx);
@@ -692,12 +716,14 @@ impl LumaViewApp {
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
                         this.set_hover_tooltip(
                             *hovered,
-                            if this.export_limiter.is_busy() {
+                            if is_video {
+                                "视频暂不支持另存为图片"
+                            } else if this.export_limiter.is_busy() {
                                 "正在导出全分辨率副本…"
                             } else {
-                                "另存当前视图（每秒限流 2 次防连点卡顿）"
+                                "另存当前视图为全分辨率副本"
                             },
-                            Some("Ctrl+S"),
+                            (!is_video).then_some("Ctrl+S"),
                             cx,
                         );
                     }))
@@ -757,13 +783,13 @@ impl LumaViewApp {
                     palette,
                 )
                 .on_hover(cx.listener(|this, hovered, _, cx| {
-                    this.set_hover_tooltip(*hovered, "更多操作、变换与偏好设置", Some("Ctrl+,"), cx);
+                    this.set_hover_tooltip(*hovered, "更多操作、变换与偏好设置", None, cx);
                 }))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.open_menu(ActiveMenu::MoreMenu, cx);
                 })),
             )
-            // Identical Windows caption buttons across BOTH modes
+            // Identical Windows caption buttons across BOTH modes (with Restore icon when maximized + white X on red hover!)
             .child(
                 div()
                     .flex()
@@ -780,6 +806,7 @@ impl LumaViewApp {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
+                            .text_color(palette.text_primary)
                             .hover({
                                 let h = palette.pill_hover;
                                 move |s| s.bg(h)
@@ -797,16 +824,26 @@ impl LumaViewApp {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
+                            .text_color(palette.text_primary)
                             .hover({
                                 let h = palette.pill_hover;
                                 move |s| s.bg(h)
                             })
                             .on_click(|_, window, _| window.zoom_window())
-                            .child(svg_icon(icons::ICON_WIN_MAX, 12.0, palette.text_primary)),
+                            .child(svg_icon(
+                                if is_maximized {
+                                    icons::ICON_WIN_RESTORE
+                                } else {
+                                    icons::ICON_WIN_MAX
+                                },
+                                13.0,
+                                palette.text_primary,
+                            )),
                     )
                     .child(
                         div()
                             .id("win-close")
+                            .group("win-close-btn")
                             .window_control_area(WindowControlArea::Close)
                             .w(px(46.0))
                             .h_full()
@@ -814,12 +851,19 @@ impl LumaViewApp {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
+                            .text_color(palette.text_primary)
                             .hover({
                                 let danger = palette.danger_hover;
-                                move |s| s.bg(danger)
+                                move |s| s.bg(danger).text_color(gpui::rgb(0xFFFFFF))
                             })
                             .on_click(|_, window, _| window.remove_window())
-                            .child(svg_icon(icons::ICON_WIN_CLOSE, 13.0, palette.text_primary)),
+                            .child(svg_icon_group_hover(
+                                icons::ICON_WIN_CLOSE,
+                                13.0,
+                                palette.text_primary,
+                                "win-close-btn",
+                                gpui::rgb(0xFFFFFF),
+                            )),
                     ),
             );
 

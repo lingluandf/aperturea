@@ -443,6 +443,7 @@ impl LumaViewApp {
             names.join("  +  ")
         };
 
+        self.active_tooltip = None;
         self.close_menus(cx);
         self.pending_delete_confirm = Some(PendingDeleteConfirm {
             primary_paths,
@@ -498,6 +499,7 @@ impl LumaViewApp {
             format!("{}将此文件移入回收站？", pane_prefix.unwrap_or(""))
         };
         let detail = file_names.join("  +  ");
+        self.active_tooltip = None;
         self.close_menus(cx);
         self.pending_delete_confirm = Some(PendingDeleteConfirm {
             primary_paths: plan.primary_paths,
@@ -735,15 +737,28 @@ impl LumaViewApp {
     }
 
     pub fn save_visible_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.current_video_path().is_some() {
+        let viewing_left = self
+            .state
+            .compare
+            .is_some_and(|c| c.focused == ComparePane::Left);
+        if !viewing_left && self.current_video_path().is_some() {
             return;
         }
-        let Some(photo) = &self.current_photo else {
+        let photo = if viewing_left {
+            self.compare_left_photo.as_ref().or(self.current_photo.as_ref())
+        } else {
+            self.current_photo.as_ref()
+        };
+        let Some(photo) = photo else {
             return;
         };
         let source_path = photo.path.clone();
         let transform = photo.transform;
-        let params = self.adjustment.params().clamped();
+        let params = if viewing_left {
+            lumaview_adjust::AdjustmentParams::default()
+        } else {
+            self.adjustment.params().clamped()
+        };
         let params_fp = params.fingerprint();
         let fallback_display = Arc::clone(&photo.display_frame);
         let viewer_gen = self.state.generation;
@@ -1019,6 +1034,7 @@ impl LumaViewApp {
         let Some(stem) = self.active_entry().map(|e| e.stem.clone()) else {
             return;
         };
+        self.active_tooltip = None;
         self.close_menus(cx);
         self.rename_buffer.set_text_selected_all(stem);
         self.rename_error = None;

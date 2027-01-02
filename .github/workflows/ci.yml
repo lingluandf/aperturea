@@ -26,6 +26,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install FFmpeg for video tests
+        shell: powershell
+        run: choco install ffmpeg -y --no-progress
+
       - name: Check crate layer boundaries
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-layers.ps1

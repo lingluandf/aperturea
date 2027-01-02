@@ -30,6 +30,7 @@ use crate::adjustment::{
 use crate::app::{ActiveTextInput, LumaViewApp};
 use crate::components::button::{icon_button, icon_button_disabled, pill_button_disabled, svg_icon};
 use crate::icons;
+use crate::motion::MotionToken;
 use crate::theme::{ThemePalette, with_alpha};
 
 fn film_short_title(stock_id: &str, fallback: &str) -> String {
@@ -73,7 +74,7 @@ impl LumaViewApp {
         let can_undo = self.adjustment.can_undo();
         let can_redo = self.adjustment.can_redo();
         let active_accent_text = if palette.is_dark {
-            rgb(0x8AB8FF)
+            rgb(0xC4B5FD)
         } else {
             palette.accent
         };
@@ -210,13 +211,13 @@ impl LumaViewApp {
     ) -> impl IntoElement {
         let p = self.adjust_presence.progress();
         let outer_w = 336.0 * p;
-        let slide_x = (1.0 - p) * 28.0;
+        let slide_x = (1.0 - p) * MotionToken::Drawer.max_offset_px();
 
         let params = self.adjustment.params().clone();
         let is_identity = params.is_identity();
         let active_tab = self.adjustment.active_tab;
         let active_accent_text = if palette.is_dark {
-            rgb(0x8AB8FF)
+            rgb(0xC4B5FD)
         } else {
             palette.accent
         };
@@ -225,6 +226,7 @@ impl LumaViewApp {
         let has_custom_film = !params.film_id.is_empty() && !has_master_active;
         let has_pro_edits = self.adjustment.section_has_edits(AdjustmentSection::Light)
             || self.adjustment.section_has_edits(AdjustmentSection::Color)
+            || self.adjustment.section_has_edits(AdjustmentSection::AiSpatial)
             || self.adjustment.section_has_edits(AdjustmentSection::Detail)
             || self.adjustment.section_has_edits(AdjustmentSection::Curve)
             || self.adjustment.section_has_edits(AdjustmentSection::HslSplit);
@@ -333,7 +335,10 @@ impl LumaViewApp {
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.adjustment.export_popover_open = false;
-                                this.open_settings_modal_tab(4, cx);
+                                this.open_settings_modal_tab(
+                                    crate::ui_state::SettingsTab::SmartColor,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
@@ -591,7 +596,11 @@ impl LumaViewApp {
                     })
                     .child(format!("{mode_short} · {fmt_short}"))
                     .child(svg_icon(
-                        icons::ICON_CHEVRON_DOWN,
+                        if popover_open {
+                            icons::ICON_CHEVRON_DOWN
+                        } else {
+                            icons::ICON_CHEVRON_UP
+                        },
                         11.0,
                         if popover_open {
                             active_accent_text
@@ -631,7 +640,7 @@ impl LumaViewApp {
                         Some(icons::ICON_SAVE),
                         None,
                         !is_identity || exporting_n > 0,
-                        false,
+                        exporting_n > 0,
                         palette,
                     )
                     .w_full()
@@ -640,15 +649,17 @@ impl LumaViewApp {
                     .on_hover(cx.listener(|this, hovered, _, cx| {
                         this.set_hover_tooltip(
                             *hovered,
-                            "无损导出全分辨率副本（永不覆盖原图，每秒限流 2 次防连点卡顿）",
+                            "无损导出全分辨率副本（永不覆盖原图）",
                             Some("Ctrl+S"),
                             cx,
                         );
                     }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.adjustment.export_popover_open = false;
-                        this.save_visible_dialog(cx);
-                    })),
+                    .when(exporting_n == 0, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| {
+                            this.adjustment.export_popover_open = false;
+                            this.save_visible_dialog(cx);
+                        }))
+                    }),
                 )
             });
 
@@ -695,7 +706,7 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let active_accent_text = if palette.is_dark {
-            rgb(0x8AB8FF)
+            rgb(0xC4B5FD)
         } else {
             palette.accent
         };
@@ -810,7 +821,7 @@ impl LumaViewApp {
                                     } else {
                                         gpui::Hsla::from(palette.pill_bg)
                                     })
-                                    .hover(move |s| s.bg(hover_bg))
+                                    .when(!optics_open, |el| el.hover(move |s| s.bg(hover_bg)))
                                     .text_size(px(10.0))
                                     .text_color(if optics_open {
                                         active_accent_text
@@ -834,6 +845,18 @@ impl LumaViewApp {
                                     .items_center()
                                     .justify_center()
                                     .hover(move |s| s.bg(hover_bg))
+                                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                        this.set_hover_tooltip(
+                                            *hovered,
+                                            if film_enabled {
+                                                "暂时隐藏胶片滤镜效果"
+                                            } else {
+                                                "恢复显示胶片滤镜效果"
+                                            },
+                                            None,
+                                            cx,
+                                        );
+                                    }))
                                     .child(svg_icon(
                                         if film_enabled {
                                             icons::ICON_EYE
@@ -882,7 +905,7 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_accent_text = if palette.is_dark {
-            rgb(0x8AB8FF)
+            rgb(0xC4B5FD)
         } else {
             palette.accent
         };
@@ -1295,11 +1318,11 @@ impl LumaViewApp {
                             .h(px(28.0))
                             .px(px(6.0))
                             .rounded(px(6.0))
-                            .cursor_pointer()
                             .bg(palette.pill_bg)
                             .border_1()
                             .border_color(palette.border_subtle)
-                            .hover(move |s| s.bg(hover_bg))
+                            .when(ai_busy, |el| el.opacity(0.55).cursor_default())
+                            .when(!ai_busy, |el| el.cursor_pointer().hover(move |s| s.bg(hover_bg)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1322,11 +1345,14 @@ impl LumaViewApp {
                                     cx,
                                 );
                             }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_natural_ai_retouch(cx);
-                            })),
+                            .when(!ai_busy, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.run_natural_ai_retouch(cx);
+                                }))
+                            }),
                     )
                     .when(has_active_filter, |el| {
+                        let accent_hover = with_alpha(palette.accent, if palette.is_dark { 0.34 } else { 0.22 });
                         el.child(
                             div()
                                 .id("btn-film-plus-natural-retouch")
@@ -1334,11 +1360,13 @@ impl LumaViewApp {
                                 .h(px(28.0))
                                 .px(px(6.0))
                                 .rounded(px(6.0))
-                                .cursor_pointer()
                                 .bg(palette.accent_soft)
                                 .border_1()
                                 .border_color(with_alpha(palette.accent, 0.50))
-                                .hover(move |s| s.bg(hover_bg))
+                                .when(ai_busy, |el| el.opacity(0.55).cursor_default())
+                                .when(!ai_busy, |el| {
+                                    el.cursor_pointer().hover(move |s| s.bg(accent_hover))
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1355,9 +1383,11 @@ impl LumaViewApp {
                                         cx,
                                     );
                                 }))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.run_film_plus_natural_retouch(cx);
-                                })),
+                                .when(!ai_busy, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_film_plus_natural_retouch(cx);
+                                    }))
+                                }),
                         )
                     })
                     .child(
@@ -1580,7 +1610,7 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_accent_text = if palette.is_dark {
-            rgb(0x8AB8FF)
+            rgb(0xC4B5FD)
         } else {
             palette.accent
         };
@@ -1873,7 +1903,7 @@ impl LumaViewApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active_accent_text = if palette.is_dark {
-            rgb(0x8AB8FF)
+            rgb(0xC4B5FD)
         } else {
             palette.accent
         };
@@ -2055,11 +2085,15 @@ impl LumaViewApp {
                                 .px(px(7.0))
                                 .py(px(2.5))
                                 .rounded(px(5.0))
-                                .cursor_pointer()
                                 .bg(palette.accent_soft)
                                 .border_1()
                                 .border_color(with_alpha(palette.accent, 0.45))
-                                .hover(move |s| s.bg(hover_bg))
+                                .when(self.pro_model_download_in_flight, |el| {
+                                    el.opacity(0.55).cursor_default()
+                                })
+                                .when(!self.pro_model_download_in_flight, |el| {
+                                    el.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                                })
                                 .text_size(px(10.0))
                                 .text_color(active_accent_text)
                                 .child(if self.pro_model_download_in_flight {
@@ -2067,9 +2101,11 @@ impl LumaViewApp {
                                 } else {
                                     "一键下载"
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.download_pro_ai_models(cx);
-                                })),
+                                .when(!self.pro_model_download_in_flight, |el| {
+                                    el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.download_pro_ai_models(cx);
+                                    }))
+                                }),
                         ),
                 );
             }
@@ -2136,6 +2172,60 @@ impl LumaViewApp {
                     })),
             );
 
+            // Edge safety mode toggle: Natural Edge (default) vs Strong Bokeh (both preserve halo exclusion)
+            let natural_edge = params.depth_natural_edge;
+            spatial_sec = spatial_sec.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .pb(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(palette.text_muted)
+                            .child("边缘"),
+                    )
+                    .children([("自然边缘", true), ("强虚化", false)].into_iter().enumerate().map(
+                        |(i, (lbl, mode_natural))| {
+                            let sel = natural_edge == mode_natural;
+                            div()
+                                .id(("btn-depth-edge-mode", i))
+                                .flex_1()
+                                .h(px(21.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(if sel {
+                                    gpui::Hsla::from(palette.accent_soft)
+                                } else {
+                                    gpui::Hsla::from(palette.pill_bg)
+                                })
+                                .border_1()
+                                .border_color(if sel {
+                                    with_alpha(palette.accent, 0.55)
+                                } else {
+                                    gpui::Hsla::from(palette.border_subtle)
+                                })
+                                .hover(move |s| s.bg(hover_bg))
+                                .text_size(px(10.0))
+                                .text_color(if sel {
+                                    active_accent_text
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .child(lbl)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.adjustment.set_depth_natural_edge(mode_natural);
+                                    this.schedule_live_adjustment_preview(false, cx);
+                                    this.schedule_debounced_full_res();
+                                }))
+                        },
+                    )),
+            );
+
             // 3. AI 暗光重构 + 4. NPU AI 降噪 (both smooth 120fps drag, load cleanly on release!)
             spatial_sec = spatial_sec
                 .child(self.render_adjust_slider_row(AI_SPATIAL_SLIDERS[2], params, palette, cx));
@@ -2154,6 +2244,15 @@ impl LumaViewApp {
             }
             spatial_sec = spatial_sec
                 .child(self.render_adjust_slider_row(AI_SPATIAL_SLIDERS[3], params, palette, cx));
+
+            if params.ai_denoise >= 70.0 {
+                spatial_sec = spatial_sec.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(palette.text_muted)
+                        .child("高强度降噪可能柔化微纹理，可按 \\ 随时对比原图"),
+                );
+            }
 
             // Compact live DRUNet NPU progress / quick-run status bar
             let denoise_busy = self.denoise_in_flight.is_some();
@@ -2193,6 +2292,7 @@ impl LumaViewApp {
                                     .bg(palette.pill_bg)
                                     .border_1()
                                     .border_color(palette.border_subtle)
+                                    .hover(move |s| s.bg(hover_bg))
                                     .text_size(px(9.5))
                                     .text_color(palette.text_secondary)
                                     .child("取消")
@@ -2542,7 +2642,7 @@ impl LumaViewApp {
             CurveChannel::Blue => rgb(0x3B82F6),
         };
         let active_accent_text = if palette.is_dark {
-            rgb(0x8AB8FF)
+            rgb(0xC4B5FD)
         } else {
             palette.accent
         };
@@ -2577,6 +2677,7 @@ impl LumaViewApp {
 
         let ch_pill = |id: &'static str, label: &'static str, target: CurveChannel, dot: gpui::Rgba| {
             let sel = ch == target;
+            let hover_bg = palette.pill_hover;
             div()
                 .id(id)
                 .flex_1()
@@ -2598,6 +2699,7 @@ impl LumaViewApp {
                 } else {
                     palette.border_subtle
                 })
+                .when(!sel, |el| el.hover(move |s| s.bg(hover_bg)))
                 .text_size(px(10.5))
                 .text_color(if sel {
                     active_accent_text
@@ -2835,7 +2937,15 @@ impl LumaViewApp {
         let ratio = spec.value_to_ratio(value);
         let value_text = spec.format_value(value);
 
-        let track_w = 282.0f32;
+        // Use measured actual painted track width (falls back cleanly to 274px) so sliders
+        // fit BOTH Pro tab (294px) and AI Master cards (276px) with zero border overflow!
+        let track_w = self
+            .adjust_slider_bounds
+            .lock()
+            .get(&spec.action)
+            .map(|&(_, w)| w)
+            .filter(|&w| w > 40.0)
+            .unwrap_or(274.0f32);
         let thumb_d = 12.0f32;
         let thumb_x = (ratio * (track_w - thumb_d)).clamp(0.0, track_w - thumb_d);
 
@@ -2857,7 +2967,7 @@ impl LumaViewApp {
         let hover_bg = palette.pill_hover;
         let reset_val = action.default_reset_value();
         let active_accent_text = if palette.is_dark {
-            rgb(0x8AB8FF)
+            rgb(0xC4B5FD)
         } else {
             palette.accent
         };
@@ -3015,6 +3125,7 @@ impl LumaViewApp {
                                                 );
                                             }))
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.active_tooltip = None;
                                                 this.adjustment.dispatch(action, reset_val);
                                                 this.after_adjust_slider_committed(action, cx);
                                             }))
@@ -3028,7 +3139,7 @@ impl LumaViewApp {
             .child(
                 div()
                     .id((spec.id, 4usize))
-                    .w(px(track_w))
+                    .w_full()
                     .h(px(17.0))
                     .relative()
                     .flex()
@@ -3069,8 +3180,8 @@ impl LumaViewApp {
                         el.child(
                             div()
                                 .absolute()
-                                .left(px(track_w * 0.5 - 0.5))
-                                .top(px(5.0))
+                                .left(px(track_w * 0.5 - 0.75))
+                                .top(px(3.5))
                                 .w(px(1.5))
                                 .h(px(10.0))
                                 .rounded_full()

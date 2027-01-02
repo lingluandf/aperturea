@@ -153,9 +153,17 @@ impl LumaViewApp {
                 .child(
                     div()
                         .id("sb-gal-size-dec")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
-                        .opacity(0.8)
-                        .hover(|s| s.opacity(1.0))
+                        .hover({
+                            let h = palette.pill_hover;
+                            move |s| s.bg(h)
+                        })
                         .on_hover(cx.listener(|this, hovered, _, cx| {
                             this.set_hover_tooltip(*hovered, "缩小缩略图", Some("Ctrl+-"), cx);
                         }))
@@ -234,9 +242,17 @@ impl LumaViewApp {
                 .child(
                     div()
                         .id("sb-gal-size-inc")
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
-                        .opacity(0.8)
-                        .hover(|s| s.opacity(1.0))
+                        .hover({
+                            let h = palette.pill_hover;
+                            move |s| s.bg(h)
+                        })
                         .on_hover(cx.listener(|this, hovered, _, cx| {
                             this.set_hover_tooltip(*hovered, "放大缩略图", Some("Ctrl++"), cx);
                         }))
@@ -259,6 +275,13 @@ impl LumaViewApp {
                         .on_click(cx.listener(|this, _, window, cx| {
                             window.toggle_fullscreen();
                             this.is_fullscreen = !this.is_fullscreen;
+                            this.set_hover_tooltip_id(
+                                "btn-fullscreen",
+                                true,
+                                if this.is_fullscreen { "退出全屏" } else { "全屏显示" },
+                                Some("F11"),
+                                cx,
+                            );
                             cx.notify();
                         })),
                 );
@@ -343,13 +366,36 @@ impl LumaViewApp {
                         !has_multi,
                         palette,
                     )
-                    .on_hover(cx.listener(|this, hovered, _, cx| {
-                        this.set_hover_tooltip(*hovered, "自动幻灯片播放", Some("F5"), cx);
+                    .on_hover(cx.listener(move |this, hovered, _, cx| {
+                        this.set_hover_tooltip_id(
+                            "btn-toggle-slideshow",
+                            *hovered,
+                            if !has_multi {
+                                "需要 2 张以上媒体才能播放幻灯片"
+                            } else if this.slideshow_running {
+                                "暂停幻灯片播放"
+                            } else {
+                                "自动幻灯片播放"
+                            },
+                            has_multi.then_some("F5"),
+                            cx,
+                        );
                     }))
                     .when(has_multi, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
                             this.slideshow_running = !this.slideshow_running;
                             this.last_slideshow_tick = std::time::Instant::now();
+                            this.set_hover_tooltip_id(
+                                "btn-toggle-slideshow",
+                                true,
+                                if this.slideshow_running {
+                                    "暂停幻灯片播放"
+                                } else {
+                                    "自动幻灯片播放"
+                                },
+                                Some("F5"),
+                                cx,
+                            );
                             this.show_toast(
                                 if this.slideshow_running {
                                     "幻灯片播放：已开始"
@@ -365,8 +411,16 @@ impl LumaViewApp {
                 .when(has_photo, |el| {
                     el.child(
                         div()
+                            .w(px(1.0))
+                            .h(px(16.0))
+                            .mx(px(2.0))
+                            .bg(palette.border_subtle)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
                             .flex_shrink_0()
-                            .ml(px(4.0))
+                            .ml(px(2.0))
                             .text_size(px(12.0))
                             .text_color(palette.text_secondary)
                             .child(format_label),
@@ -427,11 +481,7 @@ impl LumaViewApp {
                     }))
                     .when(has_photo, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
-                            if !this.inspector_presence.is_open() {
-                                this.close_adjust_drawer(cx);
-                            }
-                            this.inspector_presence.toggle();
-                            cx.notify();
+                            this.toggle_inspector_drawer(cx);
                         }))
                     }),
                 )
@@ -543,7 +593,7 @@ impl LumaViewApp {
                             !has_photo,
                             palette,
                         )
-                        .w(px(72.0))
+                        .w(px(80.0))
                         .h(px(26.0))
                         .justify_between()
                         .on_hover(cx.listener(|this, hovered, _, cx| {
@@ -580,10 +630,21 @@ impl LumaViewApp {
                             .relative()
                             .flex()
                             .items_center()
+                            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                                if has_photo {
+                                    this.set_hover_tooltip(
+                                        *hovered,
+                                        "拖动调节缩放比例（5%–1600%）",
+                                        None,
+                                        cx,
+                                    );
+                                }
+                            }))
                             .when(has_photo, |s| {
                                 s.cursor_pointer().on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                        cx.stop_propagation();
                                         let click_x = f32::from(ev.position.x);
                                         this.slider_dragging = true;
                                         this.slider_drag_origin_x = click_x;
@@ -672,6 +733,17 @@ impl LumaViewApp {
                         .on_click(cx.listener(|this, _, window, cx| {
                             window.toggle_fullscreen();
                             this.is_fullscreen = !this.is_fullscreen;
+                            this.set_hover_tooltip_id(
+                                "btn-fullscreen",
+                                true,
+                                if this.is_fullscreen {
+                                    "退出全屏"
+                                } else {
+                                    "沉浸全屏查看"
+                                },
+                                Some("F11"),
+                                cx,
+                            );
                             cx.notify();
                         })),
                 );

@@ -352,6 +352,23 @@ impl AppConfig {
     pub fn sanitized_adjustment_subfolder(&self) -> String {
         sanitize_subfolder_name(&self.adjustment_subfolder)
     }
+
+    /// Normalizes out-of-range, corrupt, or legacy configuration fields on startup so
+    /// every UI control, cache budget, and background task starts from a valid invariant.
+    pub fn validate_and_normalize(&mut self) {
+        let (w, h) = self.clamped_window_size();
+        self.window_width = w;
+        self.window_height = h;
+        self.gallery_thumb_size = self.clamped_gallery_thumb_size();
+        self.slideshow_interval_secs = self.slideshow_interval_secs.clamp(1, 60);
+        self.adjustment_jpeg_quality = self.adjustment_jpeg_quality.clamp(50, 100);
+        self.adjustment_subfolder = sanitize_subfolder_name(&self.adjustment_subfolder);
+        self.cloud_vision.timeout_secs = self.cloud_vision.timeout_secs.clamp(10, 120);
+        self.cache.ram_budget_mb = self.cache.ram_budget_mb.clamp(512, 16_384);
+        if self.recent_folders.len() > 8 {
+            self.recent_folders.truncate(8);
+        }
+    }
 }
 
 /// Ensures a user-configured export subfolder name is a single safe directory name
@@ -424,9 +441,13 @@ pub fn npu_cache_dir() -> PathBuf {
 pub fn load_config() -> AppConfig {
     let path = config_file_path();
     let Ok(content) = fs::read_to_string(&path) else {
-        return AppConfig::default();
+        let mut cfg = AppConfig::default();
+        cfg.validate_and_normalize();
+        return cfg;
     };
-    toml::from_str(&content).unwrap_or_default()
+    let mut cfg: AppConfig = toml::from_str(&content).unwrap_or_default();
+    cfg.validate_and_normalize();
+    cfg
 }
 
 pub fn save_config(cfg: &AppConfig) -> io::Result<()> {
@@ -470,5 +491,32 @@ mod tests {
         assert_eq!(safe_ram_budget_cap_mb_for_total(65536), 12288);
         // 8 GB laptop -> 1638 MiB
         assert_eq!(safe_ram_budget_cap_mb_for_total(8192), 1638);
+    }
+
+    #[test]
+    fn validate_and_normalize_clamps_corrupt_and_out_of_range_values() {
+        let mut cfg = AppConfig {
+            window_width: 10,
+            window_height: 99_999,
+            gallery_thumb_size: 9999,
+            slideshow_interval_secs: 0,
+            adjustment_jpeg_quality: 5,
+            adjustment_subfolder: "../bad:name/..".to_string(),
+            recent_folders: (0..12).map(|i| PathBuf::from(format!("C:/dir_{i}"))).collect(),
+            ..AppConfig::default()
+        };
+        cfg.cache.ram_budget_mb = 0;
+        cfg.cloud_vision.timeout_secs = 999;
+
+        cfg.validate_and_normalize();
+
+        assert_eq!((cfg.window_width, cfg.window_height), (680, 4320));
+        assert_eq!(cfg.gallery_thumb_size, crate::gallery_layout::GALLERY_MAX_SIZE);
+        assert_eq!(cfg.slideshow_interval_secs, 1);
+        assert_eq!(cfg.adjustment_jpeg_quality, 50);
+        assert_eq!(cfg.adjustment_subfolder, "badname");
+        assert_eq!(cfg.cache.ram_budget_mb, 512);
+        assert_eq!(cfg.cloud_vision.timeout_secs, 120);
+        assert_eq!(cfg.recent_folders.len(), 8);
     }
 }

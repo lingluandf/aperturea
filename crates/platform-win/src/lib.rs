@@ -14,6 +14,7 @@ pub mod http;
 pub mod update;
 pub mod npu_ort;
 pub mod single_instance;
+pub mod window_icon;
 
 use thiserror::Error;
 

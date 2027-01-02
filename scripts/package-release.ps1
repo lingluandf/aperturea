@@ -1,5 +1,6 @@
 param(
-    [switch]$SkipVerify
+    [switch]$SkipVerify,
+    [switch]$AllowMissingInstaller
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,6 +23,12 @@ if (-not $SkipVerify) {
 $exePath = Join-Path $root 'target\release\lumaview.exe'
 if (-not (Test-Path $exePath)) {
     throw "Release binary not found: $exePath"
+}
+
+# Verify embedded PE ProductVersion matches Cargo.toml so -SkipVerify never packages a stale binary!
+$exeVer = (Get-Item -Path $exePath).VersionInfo.ProductVersion
+if (-not [string]::IsNullOrWhiteSpace($exeVer) -and -not $exeVer.StartsWith($version)) {
+    throw "Release binary ProductVersion ($exeVer) does not match Cargo.toml version ($version). Rebuild release first."
 }
 
 $distDir = Join-Path $root 'target\release-dist'
@@ -82,7 +89,11 @@ if ($iscc) {
     Copy-Item -Path $setupExe -Destination $distDir
     Write-Host "Created installer: $(Join-Path $distDir (Split-Path -Leaf $setupExe))" -ForegroundColor Green
 } else {
-    Write-Warning "Inno Setup 6 (ISCC.exe) not found; skipped installer .exe build."
+    if ($AllowMissingInstaller) {
+        Write-Warning "Inno Setup 6 (ISCC.exe) not found; skipped installer .exe build (-AllowMissingInstaller)."
+    } else {
+        throw "Inno Setup 6 (ISCC.exe) not found. Install Inno Setup 6 or pass -AllowMissingInstaller to build Portable ZIP only."
+    }
 }
 
 # 3. SHA256 checksums

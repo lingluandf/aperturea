@@ -2,11 +2,19 @@
 //! Matting (`MODNet FP16` + Depth Hybrid Fusion), Perceptual 3D Depth Relighting, and Layered
 //! Optical Circle-of-Confusion Lens Blur (with foreground occlusion guard & specular bokeh bloom).
 
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
+
 use lumaview_codec::DecodedFrame;
+use parking_lot::Mutex;
 use rayon::prelude::*;
 
 use crate::color::{linear_srgb_to_oklab, luma_rec709, oklab_to_linear_srgb};
+use crate::guided::fast_guided_filter;
 use crate::{AdjustError, CancelToken, RenderQuality};
+
+/// Version tag embedded in bokeh mask cache keys so algorithm upgrades never reuse stale masks.
+pub const BOKEH_MASK_VERSION: u32 = 2;
 
 /// Normalized 3D relative inverse depth map (`0.0` = far background, `1.0` = nearest foreground),
 /// typically `518×518` from `Depth Anything V2 Small FP16` on Intel AI Boost NPU / DirectML GPU.
@@ -452,58 +460,78 @@ pub fn apply_depth_relight_linear(
     Ok(())
 }
 
-/// Fast separable box blur (2 passes = smooth quadratic-disk approximation) with highlight-weighted
-/// specular bokeh energy so out-of-focus lights bloom into authentic optical discs.
-fn build_bokeh_blur_level(
+/// Fast 2-pass separable **normalized premultiplied bokeh convolution** (`blur(color * w) / blur(w)`):
+/// Foreground subject pixels receive `bg_w ≈ 0.0`, so sharp white clothes or dark hair NEVER bleed
+/// bright/dark halos outward into blurred background bokeh! Specular highlight bloom is gated to
+/// authentic background pixels (`bg_w > 0.35`) so foreground highlights never halo into the background.
+fn build_normalized_bokeh_level(
     src_bgra: &[u8],
+    bg_weights: &[f32],
     w: usize,
     h: usize,
     radius: usize,
 ) -> Vec<[f32; 3]> {
     let n = w * h;
-    // Convert to highlight-weighted working RGB (gentle specular boost > 0.78 for creamy bokeh!)
-    let mut cur = vec![[0.0f32; 3]; n];
+    // Pack `[R * bloom * w, G * bloom * w, B * bloom * w, w]`
+    let mut cur = vec![[0.0f32; 4]; n];
     cur.par_chunks_mut(w)
         .zip(src_bgra.par_chunks(w * 4))
-        .for_each(|(row_out, row_in)| {
-            for (dst, px) in row_out.iter_mut().zip(row_in.as_chunks::<4>().0.iter()) {
+        .zip(bg_weights.par_chunks(w))
+        .for_each(|((row_out, row_in), row_w)| {
+            for ((dst, px), &bw) in row_out
+                .iter_mut()
+                .zip(row_in.as_chunks::<4>().0.iter())
+                .zip(row_w.iter())
+            {
                 let r = px[2] as f32 / 255.0;
                 let g = px[1] as f32 / 255.0;
                 let b = px[0] as f32 / 255.0;
                 let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                let bloom = if lum > 0.76 {
-                    // Keep specular energy visible without washing out planar
-                    // highlights or producing rectangular halo edges.
-                    1.0 + ((lum - 0.76) / 0.24).powi(2) * 0.22
+                let bloom = if lum > 0.78 && bw > 0.35 {
+                    let bg_gate = smoothstep(0.35, 0.75, bw);
+                    1.0 + ((lum - 0.78) / 0.22).powi(2) * 0.22 * bg_gate
                 } else {
                     1.0
                 };
-                *dst = [r * bloom, g * bloom, b * bloom];
+                let w_eff = bw.clamp(0.0, 1.0);
+                *dst = [r * bloom * w_eff, g * bloom * w_eff, b * bloom * w_eff, w_eff];
             }
         });
 
     if radius == 0 {
-        return cur;
+        return cur
+            .into_par_iter()
+            .zip(src_bgra.par_chunks(4))
+            .map(|(c, px)| {
+                if c[3] > 1e-4 {
+                    let inv = 1.0 / c[3];
+                    [c[0] * inv, c[1] * inv, c[2] * inv]
+                } else {
+                    [px[2] as f32 / 255.0, px[1] as f32 / 255.0, px[0] as f32 / 255.0]
+                }
+            })
+            .collect();
     }
 
-    let mut tmp = vec![[0.0f32; 3]; n];
+    let mut tmp = vec![[0.0f32; 4]; n];
     for _pass in 0..2 {
-        // Horizontal sliding-window O(1)/pixel pass (parallel per row)
+        // Horizontal sliding-window O(1)/pixel pass across all 4 premultiplied channels
         tmp.par_chunks_mut(w)
             .zip(cur.par_chunks(w))
             .for_each(|(out_row, in_row)| {
                 let win = (2 * radius + 1) as f32;
                 let inv = 1.0 / win;
-                let mut acc = [0.0f32; 3];
+                let mut acc = [0.0f32; 4];
                 for dx in -(radius as isize)..=(radius as isize) {
                     let sx = dx.clamp(0, (w - 1) as isize) as usize;
                     let p = in_row[sx];
                     acc[0] += p[0];
                     acc[1] += p[1];
                     acc[2] += p[2];
+                    acc[3] += p[3];
                 }
                 for (x, out_slot) in out_row.iter_mut().enumerate().take(w) {
-                    *out_slot = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+                    *out_slot = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
                     let add_x = (x + radius + 1).min(w - 1);
                     let sub_x = x.saturating_sub(radius);
                     let pa = in_row[add_x];
@@ -511,6 +539,7 @@ fn build_bokeh_blur_level(
                     acc[0] += pa[0] - ps[0];
                     acc[1] += pa[1] - ps[1];
                     acc[2] += pa[2] - ps[2];
+                    acc[3] += pa[3] - ps[3];
                 }
             });
 
@@ -518,16 +547,16 @@ fn build_bokeh_blur_level(
         let strip = 64usize;
         let num_strips = w.div_ceil(strip);
         let tmp_ref = &tmp;
-        let mut vert_cols: Vec<Vec<[f32; 3]>> = (0..num_strips)
+        let mut vert_cols: Vec<Vec<[f32; 4]>> = (0..num_strips)
             .into_par_iter()
             .map(|si| {
                 let x0 = si * strip;
                 let x1 = (x0 + strip).min(w);
                 let cw = x1 - x0;
-                let mut block = vec![[0.0f32; 3]; h * cw];
+                let mut block = vec![[0.0f32; 4]; h * cw];
                 let win = (2 * radius + 1) as f32;
                 let inv = 1.0 / win;
-                let mut acc = vec![[0.0f32; 3]; cw];
+                let mut acc = vec![[0.0f32; 4]; cw];
                 for dy in -(radius as isize)..=(radius as isize) {
                     let sy = dy.clamp(0, (h - 1) as isize) as usize;
                     let row = &tmp_ref[sy * w + x0..sy * w + x1];
@@ -535,12 +564,13 @@ fn build_bokeh_blur_level(
                         a[0] += p[0];
                         a[1] += p[1];
                         a[2] += p[2];
+                        a[3] += p[3];
                     }
                 }
                 for y in 0..h {
                     let out_row = &mut block[y * cw..(y + 1) * cw];
                     for (dst, a) in out_row.iter_mut().zip(acc.iter()) {
-                        *dst = [a[0] * inv, a[1] * inv, a[2] * inv];
+                        *dst = [a[0] * inv, a[1] * inv, a[2] * inv, a[3] * inv];
                     }
                     let add_y = (y + radius + 1).min(h - 1);
                     let sub_y = y.saturating_sub(radius);
@@ -550,13 +580,13 @@ fn build_bokeh_blur_level(
                         a[0] += pa[0] - ps[0];
                         a[1] += pa[1] - ps[1];
                         a[2] += pa[2] - ps[2];
+                        a[3] += pa[3] - ps[3];
                     }
                 }
                 block
             })
             .collect();
 
-        // Scatter strips back to `cur`
         cur.par_chunks_mut(w).enumerate().for_each(|(y, out_row)| {
             for (si, block) in vert_cols.iter().enumerate() {
                 let x0 = si * strip;
@@ -567,37 +597,366 @@ fn build_bokeh_blur_level(
         });
         vert_cols.clear();
     }
-    cur
+
+    // Normalize premultiplied bokeh back to RGB, safely falling back to source only where
+    // zero background weight exists inside deep interior of foreground.
+    let mut out = vec![[0.0f32; 3]; n];
+    out.par_chunks_mut(w)
+        .zip(cur.par_chunks(w))
+        .zip(src_bgra.par_chunks(w * 4))
+        .for_each(|((out_row, cur_row), src_row)| {
+            for ((dst, c), px) in out_row
+                .iter_mut()
+                .zip(cur_row.iter())
+                .zip(src_row.as_chunks::<4>().0.iter())
+            {
+                if c[3] > 1e-4 {
+                    let inv = 1.0 / c[3];
+                    *dst = [c[0] * inv, c[1] * inv, c[2] * inv];
+                } else {
+                    *dst = [
+                        px[2] as f32 / 255.0,
+                        px[1] as f32 / 255.0,
+                        px[0] as f32 / 255.0,
+                    ];
+                }
+            }
+        });
+    out
 }
 
-/// Fast 2× box downsample of a BGRA8 image for half-res deep bokeh pyramid levels (4× less RAM
-/// and ~3× faster bokeh compute with visually identical creamy out-of-focus discs!).
-fn downsample_bgra_half(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+/// Fast 2× box downsample of a BGRA8 image + background weight mask for half-res deep bokeh levels
+/// (4× less RAM & ~3.2× faster while strictly preserving premultiplied foreground exclusion!).
+fn downsample_bgra_and_weights_half(
+    src: &[u8],
+    bg_w: &[f32],
+    w: usize,
+    h: usize,
+) -> (Vec<u8>, Vec<f32>, usize, usize) {
     let hw = (w / 2).max(1);
     let hh = (h / 2).max(1);
     let mut dst = vec![0u8; hw * hh * 4];
+    let mut dst_w = vec![0.0f32; hw * hh];
     dst.par_chunks_mut(hw * 4)
+        .zip(dst_w.par_chunks_mut(hw))
         .enumerate()
-        .for_each(|(y, out_row)| {
+        .for_each(|(y, (out_row, out_w_row))| {
             let y0 = (y * 2).min(h - 1);
             let y1 = (y0 + 1).min(h - 1);
             let r0 = &src[y0 * w * 4..(y0 + 1) * w * 4];
             let r1 = &src[y1 * w * 4..(y1 + 1) * w * 4];
-            for (x, px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let w0 = &bg_w[y0 * w..(y0 + 1) * w];
+            let w1 = &bg_w[y1 * w..(y1 + 1) * w];
+            for (x, (px, w_slot)) in out_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(out_w_row.iter_mut())
+                .enumerate()
+            {
                 let x0 = (x * 2).min(w - 1);
                 let x1 = (x0 + 1).min(w - 1);
                 let o0 = x0 * 4;
                 let o1 = x1 * 4;
-                for c in 0..4 {
-                    let s = r0[o0 + c] as u16
-                        + r0[o1 + c] as u16
-                        + r1[o0 + c] as u16
-                        + r1[o1 + c] as u16;
-                    px[c] = ((s + 2) >> 2) as u8;
+                // Weight-aware color downsample so foreground edge pixels never contaminate half-res bg!
+                let ws = [w0[x0], w0[x1], w1[x0], w1[x1]];
+                let w_sum = ws[0] + ws[1] + ws[2] + ws[3];
+                *w_slot = w_sum * 0.25;
+                if w_sum > 1e-4 {
+                    let inv = 1.0 / w_sum;
+                    for c in 0..3 {
+                        let v = (r0[o0 + c] as f32 * ws[0]
+                            + r0[o1 + c] as f32 * ws[1]
+                            + r1[o0 + c] as f32 * ws[2]
+                            + r1[o1 + c] as f32 * ws[3])
+                            * inv;
+                        px[c] = (v + 0.5).clamp(0.0, 255.0) as u8;
+                    }
+                    px[3] = r0[o0 + 3];
+                } else {
+                    for c in 0..4 {
+                        let s = r0[o0 + c] as u16
+                            + r0[o1 + c] as u16
+                            + r1[o0 + c] as u16
+                            + r1[o1 + c] as u16;
+                        px[c] = ((s + 2) >> 2) as u8;
+                    }
                 }
             }
         });
-    (dst, hw, hh)
+    (dst, dst_w, hw, hh)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BokehMaskCacheKey {
+    mask_version: u32,
+    source_id: u64,
+    width: u32,
+    height: u32,
+    depth_sig: u64,
+    matte_sig: u64,
+    focus_q: i16,
+    blur_q: u16,
+    natural_edge: bool,
+    quality: RenderQuality,
+}
+
+struct CachedBokehMaps {
+    fg_alpha: Vec<f32>,
+    coc_map: Vec<f32>,
+    bg_weights: Vec<f32>,
+}
+
+type BokehCacheMap = Mutex<VecDeque<(BokehMaskCacheKey, Arc<CachedBokehMaps>)>>;
+
+fn bokeh_mask_cache() -> &'static BokehCacheMap {
+    static CACHE: OnceLock<BokehCacheMap> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(4)))
+}
+
+fn fast_f32_slice_sig(slice: &[f32], extra: u64) -> u64 {
+    let mut h = extra ^ ((slice.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let step = (slice.len() / 64).max(1);
+    let mut i = 0;
+    while i < slice.len() {
+        h = h.rotate_left(13).wrapping_add(slice[i].to_bits() as u64);
+        i += step;
+    }
+    h
+}
+
+/// Detects foreground/background depth inversion by comparing average depth inside confident
+/// foreground matte (`a > 0.72`) vs confident background (`a < 0.12`).
+fn detect_depth_inversion(depth: &DepthField, matte: &SubjectMatte) -> bool {
+    let mw = matte.width as usize;
+    let mh = matte.height as usize;
+    if mw < 4 || mh < 4 {
+        return false;
+    }
+    let step_x = (mw / 48).max(1);
+    let step_y = (mh / 48).max(1);
+    let inv_w = 1.0 / (mw - 1) as f32;
+    let inv_h = 1.0 / (mh - 1) as f32;
+    let mut fg_sum = 0.0f32;
+    let mut fg_cnt = 0.0f32;
+    let mut bg_sum = 0.0f32;
+    let mut bg_cnt = 0.0f32;
+    for y in (0..mh).step_by(step_y) {
+        let v = y as f32 * inv_h;
+        for x in (0..mw).step_by(step_x) {
+            let a = matte.alpha[y * mw + x];
+            let d = depth.sample(x as f32 * inv_w, v);
+            if a > 0.72 {
+                fg_sum += d;
+                fg_cnt += 1.0;
+            } else if a < 0.12 {
+                bg_sum += d;
+                bg_cnt += 1.0;
+            }
+        }
+    }
+    fg_cnt >= 16.0 && bg_cnt >= 16.0 && (fg_sum / fg_cnt) + 0.08 < (bg_sum / bg_cnt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_or_get_bokeh_maps(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    blur_strength: f32,
+    focus_pos: f32,
+    natural_edge: bool,
+    source_id: u64,
+    depth: &DepthField,
+    matte: Option<&SubjectMatte>,
+    quality: RenderQuality,
+) -> Arc<CachedBokehMaps> {
+    let depth_sig = fast_f32_slice_sig(
+        &depth.depth,
+        (depth.auto_focus_depth.to_bits() as u64)
+            ^ ((depth.depth_contrast.to_bits() as u64) << 16),
+    );
+    let matte_sig = matte.map_or(0, |m| {
+        fast_f32_slice_sig(&m.alpha, u64::from(m.is_modnet_hair_grade))
+    });
+    let cache_key = BokehMaskCacheKey {
+        mask_version: BOKEH_MASK_VERSION,
+        source_id,
+        width,
+        height,
+        depth_sig,
+        matte_sig,
+        focus_q: (focus_pos * 1000.0).round() as i16,
+        blur_q: (blur_strength * 10.0).round() as u16,
+        natural_edge,
+        quality,
+    };
+
+    if source_id != 0
+        && let Some((_, cached)) = bokeh_mask_cache()
+            .lock()
+            .iter()
+            .find(|(k, _)| *k == cache_key)
+    {
+        return Arc::clone(cached);
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let n = w * h;
+    let inv_w = 1.0 / (w - 1) as f32;
+    let inv_h = 1.0 / (h - 1) as f32;
+    let strength = (blur_strength / 100.0).clamp(0.0, 1.0);
+    let auto_mode = focus_pos < 0.0;
+    let inverted = auto_mode && matte.is_some_and(|sm| detect_depth_inversion(depth, sm));
+    let raw_target_focus = if auto_mode {
+        depth.auto_focus_depth
+    } else {
+        focus_pos.clamp(0.0, 1.0)
+    };
+    let target_focus = if inverted {
+        1.0 - raw_target_focus
+    } else {
+        raw_target_focus
+    };
+
+    // 1. Full-resolution perceptual luma guide + upsampled depth map
+    let mut guide_luma = vec![0.0f32; n];
+    let mut depth_up = vec![0.0f32; n];
+    guide_luma
+        .par_chunks_mut(w)
+        .zip(depth_up.par_chunks_mut(w))
+        .zip(pixels.par_chunks(w * 4))
+        .enumerate()
+        .for_each(|(y, ((g_row, d_row), px_row))| {
+            let v = y as f32 * inv_h;
+            for (x, ((g_slot, d_slot), px)) in g_row
+                .iter_mut()
+                .zip(d_row.iter_mut())
+                .zip(px_row.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                *g_slot = (0.2126 * px[2] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[0] as f32)
+                    / 255.0;
+                let d = depth.sample(x as f32 * inv_w, v);
+                *d_slot = if inverted { 1.0 - d } else { d };
+            }
+        });
+
+    let long_edge = w.max(h) as f32;
+    let guide_r = (long_edge * 0.008).clamp(4.0, 18.0) as usize;
+    let subsample = if w.max(h) > 1600 { 2 } else { 1 };
+
+    // 2. Full-resolution edge-guided depth refinement (snaps 518px depth boundaries to real edges)
+    let depth_refined = fast_guided_filter(&guide_luma, &depth_up, w, h, guide_r, 0.006, subsample);
+
+    let dof_half = if natural_edge {
+        0.14 - strength * 0.03
+    } else {
+        0.10 - strength * 0.03
+    };
+    let coc_ramp = if natural_edge { 0.40 } else { 0.30 };
+    let global_conf = smoothstep(0.08, 0.28, depth.depth_contrast);
+
+    // 3. Fuse depth + subject matte into raw soft foreground opacity & per-pixel confidence
+    let mut fg_raw = vec![0.0f32; n];
+    let mut local_conf = vec![1.0f32; n];
+    fg_raw
+        .par_chunks_mut(w)
+        .zip(local_conf.par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(y, (fg_row, conf_row))| {
+            let v = y as f32 * inv_h;
+            let row_off = y * w;
+            for (x, (fg_slot, c_slot)) in fg_row.iter_mut().zip(conf_row.iter_mut()).enumerate() {
+                let d = depth_refined[row_off + x].clamp(0.0, 1.0);
+                let dist = (d - target_focus).abs();
+                if auto_mode
+                    && let Some(sm) = matte
+                {
+                    let u = x as f32 * inv_w;
+                    let a = sm.sample(u, v).clamp(0.0, 1.0);
+                    let near_focus = 1.0 - smoothstep(0.14, 0.38, dist);
+                    if sm.is_modnet_hair_grade {
+                        // Trust MODNet hair/clothing silhouette while gating far-background false hits
+                        let far_gate = smoothstep(target_focus - 0.50, target_focus - 0.16, d);
+                        *fg_slot = (a * (0.28 + 0.72 * far_gate)).clamp(0.0, 1.0);
+                        // Bright background objects or disagreement zones -> conservative local confidence
+                        let bg_disagree = a < 0.10 && d > target_focus + 0.20;
+                        let fg_disagree = a > 0.80 && d < target_focus - 0.38;
+                        if bg_disagree || fg_disagree {
+                            *c_slot = if natural_edge { 0.52 } else { 0.65 };
+                        }
+                    } else {
+                        *fg_slot = (a * 0.55 + near_focus * 0.45).clamp(0.0, 1.0);
+                    }
+                } else {
+                    // Manual focus plane (near/mid/far): keep in-focus slab protected while allowing
+                    // closer out-of-focus foreground objects to blur naturally over sharp backgrounds.
+                    *fg_slot = 1.0 - smoothstep(dof_half, dof_half + 0.16, dist);
+                }
+            }
+        });
+
+    // 4. Full-resolution guided refinement of foreground soft matte (eliminates jagged hair/sleeves!)
+    let matte_eps = if natural_edge { 0.0018 } else { 0.0028 };
+    let mut fg_alpha =
+        fast_guided_filter(&guide_luma, &fg_raw, w, h, guide_r, matte_eps, subsample);
+    for a in &mut fg_alpha {
+        *a = a.clamp(0.0, 1.0);
+    }
+
+    // 5. Continuous optical Circle-of-Confusion + premultiplied foreground exclusion weights
+    let mut coc_map = vec![0.0f32; n];
+    let mut bg_weights = vec![0.0f32; n];
+    let has_hair_matte = auto_mode && matte.is_some_and(|sm| sm.is_modnet_hair_grade);
+    let base_conf = if has_hair_matte {
+        0.55 + 0.45 * global_conf
+    } else if depth.depth_contrast < 0.08 {
+        // Low-contrast/ambiguous depth map conservative fallback
+        0.22
+    } else {
+        0.35 + 0.65 * global_conf
+    };
+
+    coc_map
+        .par_chunks_mut(w)
+        .zip(bg_weights.par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(y, (coc_row, bw_row))| {
+            let off = y * w;
+            for (x, (coc_slot, bw_slot)) in coc_row.iter_mut().zip(bw_row.iter_mut()).enumerate() {
+                let idx = off + x;
+                let d = depth_refined[idx].clamp(0.0, 1.0);
+                let fg = fg_alpha[idx];
+                let dist = (d - target_focus).abs();
+                let mut coc = smoothstep(dof_half, dof_half + coc_ramp, dist);
+                // Smoothly ensure hair-matte background behind subject still receives optical blur
+                // even when low-res depth slightly bleeds into the near silhouette.
+                if has_hair_matte && fg < 0.25 && coc < 0.28 {
+                    let bg_boost = (1.0 - fg / 0.25) * 0.28 * global_conf;
+                    coc = coc.max(bg_boost);
+                }
+                *coc_slot = (coc * base_conf * local_conf[idx]).clamp(0.0, 1.0);
+                // Strict foreground exclusion from background bokeh convolution (zero white/dark halo!)
+                *bw_slot = (1.0 - fg).clamp(0.0, 1.0).powf(1.6);
+            }
+        });
+
+    let maps = Arc::new(CachedBokehMaps {
+        fg_alpha,
+        coc_map,
+        bg_weights,
+    });
+
+    if source_id != 0 {
+        let mut cache = bokeh_mask_cache().lock();
+        if cache.len() >= 4 {
+            cache.pop_front();
+        }
+        cache.push_back((cache_key, Arc::clone(&maps)));
+    }
+    maps
 }
 
 #[inline]
@@ -621,11 +980,8 @@ fn sample_rgb_half_bilinear(buf: &[[f32; 3]], hw: usize, hh: usize, u: f32, v: f
     ]
 }
 
-/// Applies **Optical 3D Depth-of-Field Lens Blur (`光学虚化`, `0..100`)** onto BGRA8 pixels:
-/// - Computes smooth Circle-of-Confusion (CoC) from `DepthField` relative to `focus_pos`
-///   (`< 0.0` = automatic subject focal plane; `0.0..=1.0` = manual far-to-near focus plane).
-/// - Uses 4 resolution-proportional optical bokeh blur strata with specular highlight bloom and
-///   hair-level `SubjectMatte` occlusion protection so foreground edges stay razor sharp with zero halo!
+/// Applies **Optical 3D Depth-of-Field Lens Blur (`光学虚化`, `0..100`)** onto BGRA8 pixels
+/// using default Natural Edge mode (backward-compatible entrypoint).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_depth_lens_blur_bgra(
     pixels: &mut [u8],
@@ -633,6 +989,41 @@ pub fn apply_depth_lens_blur_bgra(
     height: u32,
     blur_strength: f32,
     focus_pos: f32,
+    depth: &DepthField,
+    matte: Option<&SubjectMatte>,
+    quality: RenderQuality,
+    cancel: Option<&CancelToken>,
+) -> Result<(), AdjustError> {
+    apply_depth_lens_blur_bgra_with_options(
+        pixels,
+        width,
+        height,
+        blur_strength,
+        focus_pos,
+        true,
+        0,
+        depth,
+        matte,
+        quality,
+        cancel,
+    )
+}
+
+/// Cinema-grade Optical 3D Depth-of-Field Lens Blur with:
+/// - Full-resolution guided-filter matte & depth edge refinement (hair/sleeve/finger fidelity)
+/// - Depth inversion guard & per-pixel confidence attenuation
+/// - Normalized premultiplied background-only bokeh convolution (eliminates white/dark halos)
+/// - Semi-transparent edge color decontamination & soft foreground-over-background compositing
+/// - Cached soft masks keyed by `(source_id, depth, matte, focus, natural_edge, quality)`
+#[allow(clippy::too_many_arguments)]
+pub fn apply_depth_lens_blur_bgra_with_options(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    blur_strength: f32,
+    focus_pos: f32,
+    natural_edge: bool,
+    source_id: u64,
     depth: &DepthField,
     matte: Option<&SubjectMatte>,
     quality: RenderQuality,
@@ -651,86 +1042,51 @@ pub fn apply_depth_lens_blur_bgra(
         return Err(AdjustError::Cancelled);
     }
 
-    let auto_mode = focus_pos < 0.0;
-    let target_focus = if auto_mode {
-        depth.auto_focus_depth
-    } else {
-        focus_pos.clamp(0.0, 1.0)
-    };
-
-    // Scale blur radius proportionally to image resolution so Preview & Full Export match 1:1!
-    let long_edge = w.max(h) as f32;
-    let base_max_r = (long_edge * 0.022 * strength).clamp(2.0, if quality == RenderQuality::Full { 96.0 } else { 42.0 });
-    let r1 = (base_max_r * 0.20).round().max(1.0) as usize;
-    let r2 = (base_max_r * 0.44).round().max(2.0) as usize;
-    let r3 = (base_max_r * 0.72).round().max(3.0) as usize;
-    let r4 = base_max_r.round().max(4.0) as usize;
-
-    // Build masked background copy so sharp foreground subject colors NEVER bleed into blurred bokeh!
-    let inv_w = 1.0 / (w - 1) as f32;
-    let inv_h = 1.0 / (h - 1) as f32;
-    let depth_inv_w = 1.0 / depth.width.saturating_sub(1).max(1) as f32;
-    let depth_inv_h = 1.0 / depth.height.saturating_sub(1).max(1) as f32;
-    let mut coc_map = vec![0.0f32; w * h];
-    let dof_half = 0.13 - strength * 0.04; // tighter shallow DoF at high aperture strength
-
-    coc_map
-        .par_chunks_mut(w)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let v = y as f32 * inv_h;
-            for (x, slot) in row.iter_mut().enumerate() {
-                let u = x as f32 * inv_w;
-                let d = depth.sample(u, v);
-                let dist = (d - target_focus).abs();
-                let mut coc = smoothstep(dof_half, dof_half + 0.36, dist);
-                // Protect silhouettes from cross-depth mixing. Depth discontinuities are
-                // treated as occlusion boundaries and kept substantially sharper.
-                let gx = (depth.sample((u + depth_inv_w).min(1.0), v)
-                    - depth.sample((u - depth_inv_w).max(0.0), v)).abs();
-                let gy = (depth.sample(u, (v + depth_inv_h).min(1.0))
-                    - depth.sample(u, (v - depth_inv_h).max(0.0))).abs();
-                let edge = (gx + gy).min(1.0);
-                let confidence = smoothstep(0.10, 0.30, depth.depth_contrast);
-                coc *= 1.0 - smoothstep(0.06, 0.24, edge) * (0.72 + 0.28 * confidence);
-                // Matte is only an occlusion hint. Require depth agreement so distant texture
-                // cannot become a false sharp foreground cutout.
-                if auto_mode
-                    && let Some(sm) = matte
-                {
-                    let a = sm.sample(u, v);
-                    let near_focus = 1.0 - smoothstep(0.16, 0.42, (d - target_focus).abs());
-                    let fg_lock = smoothstep(0.32, 0.74, a) * (0.35 + 0.65 * near_focus);
-                    coc *= 1.0 - fg_lock;
-                }
-                // Ambiguous low-contrast depth gets a conservative optical effect.
-                coc *= 0.35 + 0.65 * confidence;
-                *slot = coc;
-            }
-        });
+    let maps = build_or_get_bokeh_maps(
+        pixels,
+        width,
+        height,
+        blur_strength,
+        focus_pos,
+        natural_edge,
+        source_id,
+        depth,
+        matte,
+        quality,
+    );
 
     if cancel.is_some_and(CancelToken::is_cancelled) {
         return Err(AdjustError::Cancelled);
     }
 
-    // Build 4 progressive bokeh strata in parallel:
-    // - Level 1 (fine transition) runs at full resolution
-    // - Levels 2/3/4 (deep creamy blur) run at half resolution (~3.2× faster & 4× less RAM!)
+    // Scale blur radius proportionally to image resolution so Preview & Full Export match 1:1!
+    // "Strong Bokeh" increases blur aperture radius without loosening foreground halo exclusion.
+    let long_edge = w.max(h) as f32;
+    let mode_mul = if natural_edge { 1.0 } else { 1.26 };
+    let max_cap = if quality == RenderQuality::Full { 108.0 } else { 48.0 };
+    let base_max_r = (long_edge * 0.022 * strength * mode_mul).clamp(2.0, max_cap);
+    let r1 = (base_max_r * 0.20).round().max(1.0) as usize;
+    let r2 = (base_max_r * 0.44).round().max(2.0) as usize;
+    let r3 = (base_max_r * 0.72).round().max(3.0) as usize;
+    let r4 = base_max_r.round().max(4.0) as usize;
+
+    // Build 4 progressive normalized background-only bokeh strata in parallel
     let src_copy = pixels.to_vec();
-    let (half_bgra, hw, hh) = downsample_bgra_half(&src_copy, w, h);
+    let (half_bgra, half_bw, hw, hh) =
+        downsample_bgra_and_weights_half(&src_copy, &maps.bg_weights, w, h);
     let hr2 = (r2 / 2).max(1);
     let hr3 = (r3 / 2).max(2);
     let hr4 = (r4 / 2).max(2);
 
     let (lvl1, (lvl2, (lvl3, lvl4))) = rayon::join(
-        || build_bokeh_blur_level(&src_copy, w, h, r1),
+        || build_normalized_bokeh_level(&src_copy, &maps.bg_weights, w, h, r1),
         || {
             rayon::join(
-                || build_bokeh_blur_level(&half_bgra, hw, hh, hr2),
+                || build_normalized_bokeh_level(&half_bgra, &half_bw, hw, hh, hr2),
                 || {
                     rayon::join(
-                        || build_bokeh_blur_level(&half_bgra, hw, hh, hr3),
-                        || build_bokeh_blur_level(&half_bgra, hw, hh, hr4),
+                        || build_normalized_bokeh_level(&half_bgra, &half_bw, hw, hh, hr3),
+                        || build_normalized_bokeh_level(&half_bgra, &half_bw, hw, hh, hr4),
                     )
                 },
             )
@@ -741,7 +1097,10 @@ pub fn apply_depth_lens_blur_bgra(
         return Err(AdjustError::Cancelled);
     }
 
-    // Smoothly interpolate across the 5 sharpness strata (sharp + 4 bokeh levels)
+    let inv_w = 1.0 / (w - 1) as f32;
+    let inv_h = 1.0 / (h - 1) as f32;
+
+    // Soft foreground-over-background compositing with edge color decontamination & smooth CoC
     pixels
         .par_chunks_mut(w * 4)
         .enumerate()
@@ -750,22 +1109,24 @@ pub fn apply_depth_lens_blur_bgra(
             let v = y as f32 * inv_h;
             for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let idx = off + x;
-                let coc = coc_map[idx];
-                if coc < 0.015 {
+                let fg_a = maps.fg_alpha[idx];
+                if fg_a >= 0.995 {
                     continue;
                 }
-                let s = coc * 4.0;
+                let coc = maps.coc_map[idx];
+                if coc < 0.012 && fg_a >= 0.5 {
+                    continue;
+                }
+
+                let orig = [
+                    px[2] as f32 / 255.0,
+                    px[1] as f32 / 255.0,
+                    px[0] as f32 / 255.0,
+                ];
                 let u = x as f32 * inv_w;
-                let (a, b, t) = if s < 1.0 {
-                    (
-                        [
-                            px[2] as f32 / 255.0,
-                            px[1] as f32 / 255.0,
-                            px[0] as f32 / 255.0,
-                        ],
-                        lvl1[idx],
-                        s,
-                    )
+                let s = coc * 4.0;
+                let (c0, c1, t) = if s < 1.0 {
+                    (orig, lvl1[idx], s)
                 } else if s < 2.0 {
                     (
                         lvl1[idx],
@@ -785,19 +1146,44 @@ pub fn apply_depth_lens_blur_bgra(
                         (s - 3.0).clamp(0.0, 1.0),
                     )
                 };
-                // Soft tone-clamp specular bloom back into [0, 1] without harsh clipping
-                let mix = |c0: f32, c1: f32| {
-                    let v = c0 + (c1 - c0) * t;
-                    let mapped = if v > 0.92 {
-                        0.92 + 0.08 * ((v - 0.92) / (0.08 + (v - 0.92)))
+
+                let soft_clamp = |val: f32| {
+                    if val > 0.92 {
+                        0.92 + 0.08 * ((val - 0.92) / (0.08 + (val - 0.92)))
                     } else {
-                        v
-                    };
-                    (mapped.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                        val
+                    }
+                    .clamp(0.0, 1.0)
                 };
-                px[2] = mix(a[0], b[0]);
-                px[1] = mix(a[1], b[1]);
-                px[0] = mix(a[2], b[2]);
+                let bg = [
+                    soft_clamp(c0[0] + (c1[0] - c0[0]) * t),
+                    soft_clamp(c0[1] + (c1[1] - c0[1]) * t),
+                    soft_clamp(c0[2] + (c1[2] - c0[2]) * t),
+                ];
+
+                let out = if fg_a <= 0.005 {
+                    bg
+                } else {
+                    // Edge color decontamination on semi-transparent hair / clothing boundary pixels
+                    let b_est = sample_rgb_half_bilinear(&lvl2, hw, hh, u, v);
+                    let decontam_k = 0.42 * (1.0 - fg_a);
+                    let denom = (fg_a + (1.0 - fg_a) * (1.0 - decontam_k)).max(0.28);
+                    let fg_r =
+                        ((orig[0] - (1.0 - fg_a) * decontam_k * b_est[0]) / denom).clamp(0.0, 1.0);
+                    let fg_g =
+                        ((orig[1] - (1.0 - fg_a) * decontam_k * b_est[1]) / denom).clamp(0.0, 1.0);
+                    let fg_b =
+                        ((orig[2] - (1.0 - fg_a) * decontam_k * b_est[2]) / denom).clamp(0.0, 1.0);
+                    [
+                        fg_a * fg_r + (1.0 - fg_a) * bg[0],
+                        fg_a * fg_g + (1.0 - fg_a) * bg[1],
+                        fg_a * fg_b + (1.0 - fg_a) * bg[2],
+                    ]
+                };
+
+                px[2] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                px[1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                px[0] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             }
         });
 

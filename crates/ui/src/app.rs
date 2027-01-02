@@ -44,11 +44,11 @@ use lumaview_core::config::{
     npu_cache_dir, safe_ram_budget_cap_mb_for_total, save_config, total_system_ram_mb,
     user_luts_dir,
 };
-use lumaview_core::formats::{CameraBrandHint, FormatKind, all_supported_extensions, classify_path};
+use lumaview_core::formats::{CameraBrandHint, FormatKind, classify_path};
 use lumaview_core::scanner::{ActiveLayer, PhotoEntry};
 use lumaview_core::state::{ComparePane, TransformState, ViewerState, validate_windows_stem};
 use lumaview_media::{VideoPlayer, VideoPlayerEvent};
-use lumaview_platform_win::associations::{ExtensionAssocStatus, query_association_status};
+use lumaview_platform_win::associations::ExtensionAssocStatus;
 use lumaview_platform_win::cursor::{HandCursorMode, apply_hand_cursor_override};
 use lumaview_platform_win::display::read_primary_monitor_icc;
 use lumaview_platform_win::editors::{ExternalEditor, discover_installed_editors};
@@ -68,10 +68,19 @@ use crate::interaction::{
     should_block_canvas_shortcut_any, slider_x_to_zoom, video_track_x_to_timestamp_ms,
 };
 use crate::motion::{
-    PresenceAnim, SafeTriangle, SpringConfig, SpringState, ZOOM_EASE_RATE, ZOOM_EPSILON,
-    ZoomPanLink, compute_frame_dt,
+    MotionToken, PresenceAnim, SafeTriangle, SpringConfig, SpringState, TabSlideTransition,
+    ZOOM_EASE_RATE, ZOOM_EPSILON, ZoomPanLink, compute_frame_dt,
 };
+use crate::settings::ConfigPersistenceState;
+use crate::tasks::adjustment_tasks::{
+    AdjustmentTaskStamp, DenoiseCacheKey, PreviewScheduleStats,
+};
+use crate::tasks::video_tasks::{should_auto_hide_video_hud, should_keep_video_hud_open};
 use crate::theme::{ThemePalette, brand_accent, palette_for, with_alpha};
+use crate::ui_state::{
+    EscapeAction, OverlayTransitionCoordinator, SettingsTab, SettingsUndoAction, UiSnapshot,
+    resolve_escape_action,
+};
 
 fn compact_tool_list<T: AsRef<str>>(tools: &[T]) -> String {
     if tools.is_empty() {
@@ -173,9 +182,19 @@ pub struct LumaViewApp {
         Arc<parking_lot::Mutex<HashMap<crate::adjustment::AdjustmentAction, (f32, f32)>>>,
     pub curve_canvas_bounds: Arc<parking_lot::Mutex<(f32, f32, f32, f32)>>,
     pub curve_point_dragging: Option<usize>,
-    pub(crate) adjust_drag_proxy: Option<(u64, PathBuf, TransformState, Arc<DecodedFrame>)>,
+    pub(crate) adjust_drag_proxy: Option<(
+        u64,
+        PathBuf,
+        lumaview_core::scanner::FileVersion,
+        TransformState,
+        u8,
+        Arc<DecodedFrame>,
+    )>,
     pub(crate) adjust_preview_in_flight: bool,
+    pub(crate) adjust_preview_started_at: Option<Instant>,
     pub(crate) adjust_preview_dirty: Option<bool>,
+    pub(crate) last_drag_hist_at: Option<Instant>,
+    pub(crate) preview_perf_stats: PreviewScheduleStats,
     pub(crate) full_res_debounce_at: Option<Instant>,
     pub live_histogram: Option<Arc<HistogramData>>,
     pub(crate) live_hist_seq: u64,
@@ -199,8 +218,7 @@ pub struct LumaViewApp {
     pub model_download_in_flight: bool,
     pub pro_model_download_in_flight: bool,
     pub model_download_status: Option<String>,
-    pub(crate) denoised_preview_cache:
-        Option<(u64, PathBuf, TransformState, u8, Arc<DecodedFrame>)>,
+    pub(crate) denoised_preview_cache: Option<(DenoiseCacheKey, Arc<DecodedFrame>)>,
     pub(crate) denoise_in_flight: Option<(CancelToken, Arc<AtomicUsize>, usize)>,
     pub denoise_status: Option<String>,
     pub(crate) retinex_on_demand_in_flight: bool,
@@ -332,6 +350,7 @@ pub struct LumaViewApp {
     pub pending_delete_confirm: Option<file_ops::PendingDeleteConfirm>,
     pub skip_delete_confirm_session: bool,
     pub toast: ToastState,
+    pub pending_settings_undo: Option<SettingsUndoAction>,
 
     // First-run & settings data
     pub first_run_preset: AssocPreset,
@@ -339,7 +358,12 @@ pub struct LumaViewApp {
     pub assoc_statuses: Vec<ExtensionAssocStatus>,
     pub rename_buffer: RenameTextBuffer,
     pub rename_error: Option<String>,
-    pub settings_tab: usize,
+    pub settings_tab: SettingsTab,
+    pub settings_tab_anim: TabSlideTransition,
+    pub settings_tab_bounds: Arc<Mutex<[(f32, f32); 5]>>,
+    pub settings_tab_bar_left: Arc<Mutex<f32>>,
+    pub(crate) config_persistence: ConfigPersistenceState,
+    pub(crate) clear_cache_confirm_until: Option<Instant>,
 
     // Frame timing & startup telemetry
     pub last_frame_time: Instant,
@@ -369,6 +393,30 @@ impl LumaViewApp {
         }
     }
 
+    pub fn toggle_inspector_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.active_entry().is_none() {
+            return;
+        }
+        self.active_tooltip = None;
+        if self.inspector_presence.is_open() {
+            self.close_inspector_drawer(cx);
+        } else {
+            if self.adjust_presence.is_open() {
+                self.close_adjust_drawer(cx);
+            }
+            self.close_menus(cx);
+            self.inspector_presence.open();
+            cx.notify();
+        }
+    }
+
+    pub fn close_inspector_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.inspector_presence.is_open() {
+            self.inspector_presence.close();
+            cx.notify();
+        }
+    }
+
     pub fn toggle_adjust_drawer(&mut self, cx: &mut Context<Self>) {
         if self.current_video_path().is_some() {
             self.show_toast("视频暂不支持图片调色", None, cx);
@@ -377,6 +425,7 @@ impl LumaViewApp {
         if self.active_entry().is_none() {
             return;
         }
+        self.active_tooltip = None;
         if self.adjust_presence.is_open() {
             self.close_adjust_drawer(cx);
         } else {
@@ -395,6 +444,7 @@ impl LumaViewApp {
     }
 
     pub fn close_adjust_drawer(&mut self, cx: &mut Context<Self>) {
+        let was_comparing = self.adjustment.is_comparing_original();
         if self.adjust_presence.is_open() {
             self.adjust_presence.close();
         }
@@ -411,6 +461,11 @@ impl LumaViewApp {
                 self.filmstrip_presence.open();
                 self.center_filmstrip_on_active(false);
             }
+        }
+        // If user closed the drawer while holding Compare Original, immediately restore the graded frame
+        // so canvas and live histogram stay in sync with active edits.
+        if was_comparing && !self.adjustment.params().is_identity() {
+            self.schedule_live_adjustment_preview(false, cx);
         }
         cx.notify();
     }
@@ -446,6 +501,16 @@ impl LumaViewApp {
         next_frame: Arc<DecodedFrame>,
         cx: &mut Context<Self>,
     ) {
+        self.swap_current_display_frame_with_mode(path, next_frame, false, cx);
+    }
+
+    pub(crate) fn swap_current_display_frame_with_mode(
+        &mut self,
+        path: &std::path::Path,
+        next_frame: Arc<DecodedFrame>,
+        interactive_drag: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(photo) = self.current_photo.as_mut() else {
             return;
         };
@@ -456,8 +521,20 @@ impl LumaViewApp {
         let next_image = frame_to_render_image(&photo.display_frame);
         let old_image = std::mem::replace(&mut photo.render_image, next_image);
         self.retired_images.retire(old_image);
-        self.refresh_overlay(false, cx);
-        self.refresh_live_histogram(next_frame, cx);
+        if interactive_drag {
+            // Throttle live histogram during 120Hz slider scrubbing (~15Hz) so CPU stays dedicated to preview frames!
+            let allow_hist = self
+                .last_drag_hist_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(65));
+            if allow_hist {
+                self.last_drag_hist_at = Some(Instant::now());
+                self.refresh_live_histogram(next_frame, cx);
+            }
+        } else {
+            self.last_drag_hist_at = None;
+            self.refresh_overlay(false, cx);
+            self.refresh_live_histogram(next_frame, cx);
+        }
         cx.notify();
     }
 
@@ -503,6 +580,7 @@ impl LumaViewApp {
         if self.current_video_path().is_some() {
             return;
         }
+        self.preview_perf_stats.record_event();
         if self.adjust_preview_in_flight {
             // Coalesce rapid pointer moves: preserve non-drag crisp upgrade over drag proxy.
             let merged = match self.adjust_preview_dirty {
@@ -510,30 +588,68 @@ impl LumaViewApp {
                 _ => interactive_drag,
             };
             self.adjust_preview_dirty = Some(merged);
+            self.preview_perf_stats.record_coalesced();
+            // Preempt slow in-flight drag frames (>18ms) so heavy ops never stall rapid scrubbing!
+            if self
+                .adjust_preview_started_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(18))
+                && self.adjustment.cancel_preview_if_running()
+            {
+                self.preview_perf_stats.record_cancelled();
+            }
+            // ALWAYS repaint immediately so slider thumb & readout stay locked 1:1 to cursor!
+            cx.notify();
             return;
         }
 
         let viewer_generation = self.state.generation;
         let path = photo.path.clone();
+        let file_version = self
+            .active_entry()
+            .map(|e| e.version_for_layer(self.state.active_layer))
+            .unwrap_or(lumaview_core::scanner::FileVersion {
+                size_bytes: 0,
+                mtime_secs: 0,
+            });
         let transform = photo.transform;
         let request = self.adjustment.begin_preview();
         let adj_seq = request.generation;
+        let task_stamp = AdjustmentTaskStamp::new(
+            path.clone(),
+            file_version,
+            request.params().fingerprint(),
+            viewer_generation,
+            lumaview_adjust::RenderQuality::Preview,
+        );
 
         let display_source = self.effective_display_source(photo, request.params());
 
         if request.params().is_identity() {
             self.adjust_preview_in_flight = false;
+            self.adjust_preview_started_at = None;
             self.adjust_preview_dirty = None;
-            self.swap_current_display_frame(&path, display_source, cx);
+            self.swap_current_display_frame_with_mode(&path, display_source, interactive_drag, cx);
             return;
         }
 
-        let render_source = if interactive_drag && !request.params().has_ai_denoise() {
+        // Reuse cached <=1280px drag proxy EVEN when AI Denoise is active (keyed by denoise bucket + file version!)
+        let denoise_bucket = if request.params().has_ai_denoise() {
+            request.params().ai_denoise.round().clamp(0.0, 100.0) as u8
+        } else {
+            0
+        };
+        let render_source = if interactive_drag {
             let cached = self
                 .adjust_drag_proxy
                 .as_ref()
-                .filter(|(g, p, t, _)| *g == viewer_generation && p == &path && *t == transform)
-                .map(|(_, _, _, f)| Arc::clone(f));
+                .filter(|(g, p, v, t, db, _)| {
+                    *g == viewer_generation
+                        && p == &path
+                        && *v == file_version
+                        && *t == transform
+                        && *db == denoise_bucket
+                })
+                .map(|(_, _, _, _, _, f)| Arc::clone(f));
             if let Some(proxy) = cached {
                 proxy
             } else {
@@ -541,7 +657,9 @@ impl LumaViewApp {
                 self.adjust_drag_proxy = Some((
                     viewer_generation,
                     path.clone(),
+                    file_version,
                     transform,
+                    denoise_bucket,
                     Arc::clone(&proxy),
                 ));
                 proxy
@@ -551,23 +669,55 @@ impl LumaViewApp {
         };
 
         self.adjust_preview_in_flight = true;
+        self.adjust_preview_started_at = Some(Instant::now());
         self.adjust_preview_dirty = None;
+        cx.notify();
 
         let job = cx.background_spawn(async move {
+            let t0 = Instant::now();
             let preview = Arc::new(request.render(&render_source).ok()?);
-            Some((viewer_generation, adj_seq, path, preview))
+            let elapsed_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            Some((task_stamp, adj_seq, interactive_drag, elapsed_ms, preview))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |app, cx| {
                 app.adjust_preview_in_flight = false;
-                if let Some((viewer_gen, seq, path, preview)) = result
-                    && app.adjustment.accepts_preview(seq)
-                    && app.state.generation == viewer_gen
-                    && app.state.current_path() == Some(path.as_path())
-                    && !app.adjustment.is_comparing_original()
-                {
-                    app.swap_current_display_frame(&path, preview, cx);
+                app.adjust_preview_started_at = None;
+                if let Some((stamp, seq, was_drag, elapsed_ms, preview)) = result {
+                    let live_version = app
+                        .active_entry()
+                        .map(|e| e.version_for_layer(app.state.active_layer));
+                    let accepted = if was_drag {
+                        // During active scrubbing, accept latest preview seq as long as photo/version/gen match
+                        // so continuous 120Hz drags render every completed frame without freezing!
+                        app.adjustment.accepts_preview(seq)
+                            && stamp.matches_live_for_drag(
+                                app.state.current_path(),
+                                live_version,
+                                app.state.generation,
+                            )
+                    } else {
+                        // Settled / release frame requires exact fingerprint match!
+                        app.adjustment.accepts_preview(seq)
+                            && stamp.matches_live(
+                                app.state.current_path(),
+                                live_version,
+                                app.adjustment.params().fingerprint(),
+                                app.state.generation,
+                            )
+                    };
+                    if accepted && !app.adjustment.is_comparing_original() {
+                        app.preview_perf_stats.record_completed(elapsed_ms);
+                        app.swap_current_display_frame_with_mode(
+                            &stamp.path,
+                            preview,
+                            was_drag,
+                            cx,
+                        );
+                    } else {
+                        app.preview_perf_stats.record_dropped_stale();
+                    }
                 }
                 if let Some(next_drag) = app.adjust_preview_dirty.take() {
                     app.schedule_live_adjustment_preview(next_drag, cx);
@@ -622,7 +772,10 @@ impl LumaViewApp {
         self.full_res_debounce_at = None;
         let viewer_generation = self.state.generation;
         let path = photo.path.clone();
-        self.adjustment.set_comparing_original(false);
+        // Only exit Compare Original on explicit user Apply actions, NOT on background full-res debounce!
+        if show_toast {
+            self.adjustment.set_comparing_original(false);
+        }
         let request = self.adjustment.begin_full();
         let is_identity = request.params().is_identity();
 
@@ -1112,7 +1265,7 @@ impl LumaViewApp {
         );
         {
                 if !self.config.cloud_vision.is_ready() {
-                    self.open_settings_modal_tab(4, cx);
+                    self.open_settings_modal_tab(SettingsTab::SmartColor, cx);
                     self.show_toast(
                         "请先配置视觉大模型 API Key（或使用本地 NPU/GPU 大师滤镜）",
                         None,
@@ -1326,8 +1479,9 @@ impl LumaViewApp {
                     if app.state.generation == viewer_gen
                         && app.state.current_path() == Some(path_a.as_path())
                     {
+                        let params = app.adjustment.params();
                         let upgrade_preview = masks.stats.used_neural_models
-                            && app.adjustment.params().has_active_film_lut();
+                            && (params.has_active_film_lut() || params.has_ai_spatial_ops());
                         app.film_semantic_masks =
                             Some((viewer_gen, path_a.clone(), Arc::clone(&masks)));
                         app.adjustment.set_semantic_masks(Some(masks));
@@ -1335,6 +1489,7 @@ impl LumaViewApp {
                         app.master_film_thumbnails = Some((viewer_gen, path_a, master_thumbs));
                         if upgrade_preview {
                             app.schedule_live_adjustment_preview(false, cx);
+                            app.schedule_debounced_full_res();
                         }
                         cx.notify();
                     }
@@ -1678,6 +1833,36 @@ impl LumaViewApp {
         self.denoise_status = None;
     }
 
+    fn build_denoise_cache_key(
+        &self,
+        path: PathBuf,
+        transform: TransformState,
+        bucket: u8,
+    ) -> DenoiseCacheKey {
+        let file_version = self
+            .active_entry()
+            .map(|e| e.version_for_layer(self.state.active_layer))
+            .unwrap_or(lumaview_core::scanner::FileVersion {
+                size_bytes: 0,
+                mtime_secs: 0,
+            });
+        let device_pref_code = match self.ai_hw_pref() {
+            AiHardwarePreference::Auto => 0,
+            AiHardwarePreference::PreferNpu => 1,
+            AiHardwarePreference::PreferGpu => 2,
+            AiHardwarePreference::CpuOnly => 3,
+        };
+        DenoiseCacheKey {
+            generation: self.state.generation,
+            path,
+            file_version,
+            transform,
+            strength_bucket: bucket,
+            model_version: lumaview_adjust::DRUNET_MODEL_VERSION,
+            device_pref_code,
+        }
+    }
+
     pub(crate) fn effective_display_source(
         &self,
         photo: &RenderedPhoto,
@@ -1685,11 +1870,9 @@ impl LumaViewApp {
     ) -> Arc<DecodedFrame> {
         if params.has_ai_denoise() {
             let bucket = params.ai_denoise.round().clamp(0.0, 100.0) as u8;
-            if let Some((g, p, t, b, frame)) = self.denoised_preview_cache.as_ref()
-                && *g == self.state.generation
-                && p == &photo.path
-                && *t == photo.transform
-                && *b == bucket
+            let key = self.build_denoise_cache_key(photo.path.clone(), photo.transform, bucket);
+            if let Some((cached_key, frame)) = self.denoised_preview_cache.as_ref()
+                && cached_key == &key
             {
                 return Arc::clone(frame);
             }
@@ -1705,7 +1888,8 @@ impl LumaViewApp {
     }
 
     /// Triggers tiled `DRUNet Color` AI denoising on Intel AI Boost NPU 4000 / DirectML GPU for the
-    /// active photo preview with cooperative cancel & live tile progress; caches result by strength bucket!
+    /// active photo preview with cooperative cancel, fast <=1440px preview tiering (~2.5× faster!),
+    /// and model/device/version-isolated caching (full export always runs full resolution).
     pub fn trigger_preview_drunet_denoise(&mut self, cx: &mut Context<Self>) {
         let Some(photo) = self.current_photo.as_ref() else {
             return;
@@ -1727,13 +1911,12 @@ impl LumaViewApp {
         let path = photo.path.clone();
         let transform = photo.transform;
         let raw_frame = Arc::clone(&photo.raw_frame);
+        let cache_key = self.build_denoise_cache_key(path.clone(), transform, bucket);
 
         if self
             .denoised_preview_cache
             .as_ref()
-            .is_some_and(|(g, p, t, b, _)| {
-                *g == viewer_gen && p == &path && *t == transform && *b == bucket
-            })
+            .is_some_and(|(k, _)| k == &cache_key)
         {
             self.schedule_live_adjustment_preview(false, cx);
             self.schedule_debounced_full_res();
@@ -1752,13 +1935,21 @@ impl LumaViewApp {
         }
 
         self.cancel_preview_denoise();
-        let base_src = if transform.is_identity() {
+        let transformed = if transform.is_identity() {
             raw_frame
         } else {
             Arc::new(lumaview_codec::transform::apply_transform_bgra(
                 &raw_frame,
                 transform,
             ))
+        };
+        // Fast preview tiering: <=1440px matches 1:1 desktop viewport pixels while reducing
+        // 512x512 NPU tiles from 15-20 down to 6-9 (~2.5x lower interactive wait!). Full-res
+        // export & 1:1 zoom still run full native resolution.
+        let base_src = if transformed.width.max(transformed.height) > 1440 {
+            Arc::new(downsample_frame_for_drag(&transformed, 1440))
+        } else {
+            transformed
         };
         let total_tiles =
             lumaview_adjust::compute_drunet_tile_grid(base_src.width, base_src.height).len();
@@ -1831,8 +2022,7 @@ impl LumaViewApp {
                         } else {
                             "AI"
                         };
-                        app.denoised_preview_cache =
-                            Some((viewer_gen, path.clone(), transform, bucket, Arc::new(denoised)));
+                        app.denoised_preview_cache = Some((cache_key, Arc::new(denoised)));
                         app.denoise_status = Some(format!("{dev_short} 降噪完成 ({ms}ms)"));
                         app.schedule_live_adjustment_preview(false, cx);
                         app.schedule_debounced_full_res();
@@ -1844,7 +2034,8 @@ impl LumaViewApp {
                     }
                     Err(lumaview_adjust::AdjustError::Cancelled) => {}
                     Err(e) if is_current => {
-                        app.denoise_status = Some(format!("降噪失败：{e}"));
+                        // Preserve previous valid canvas frame on failure and keep normal tone sliders usable
+                        app.denoise_status = Some(format!("降噪失败（已保留上一有效画面）：{e}"));
                         app.show_toast(format!("AI 降噪失败：{e}"), None, cx);
                     }
                     _ => {}
@@ -1951,6 +2142,19 @@ impl LumaViewApp {
         action: crate::adjustment::AdjustmentAction,
         cx: &mut Context<Self>,
     ) {
+        if self.preview_perf_stats.events > 0 {
+            log::info!(
+                "[AdjustPerf] action={action:?} events={} coalesced={} cancelled={} completed={} dropped={} last={}ms avg={:.1}ms",
+                self.preview_perf_stats.events,
+                self.preview_perf_stats.coalesced,
+                self.preview_perf_stats.cancelled,
+                self.preview_perf_stats.completed,
+                self.preview_perf_stats.dropped_stale,
+                self.preview_perf_stats.last_render_ms,
+                self.preview_perf_stats.avg_render_ms(),
+            );
+            self.preview_perf_stats.reset_session();
+        }
         match action {
             crate::adjustment::AdjustmentAction::SetAiDenoise => {
                 self.trigger_preview_drunet_denoise(cx);
@@ -2273,6 +2477,7 @@ impl LumaViewApp {
         let editors = discover_installed_editors(config.custom_external_editor.as_deref());
         let (clipboard_tx, clipboard_rx) = mpsc::channel();
         let (drag_export_tx, drag_export_rx) = mpsc::channel();
+        let config_persistence = ConfigPersistenceState::new();
 
         let mut ai_url_buf = RenameTextBuffer::default();
         ai_url_buf.set_text(&config.cloud_vision.base_url);
@@ -2304,7 +2509,10 @@ impl LumaViewApp {
             curve_point_dragging: None,
             adjust_drag_proxy: None,
             adjust_preview_in_flight: false,
+            adjust_preview_started_at: None,
             adjust_preview_dirty: None,
+            last_drag_hist_at: None,
+            preview_perf_stats: PreviewScheduleStats::default(),
             full_res_debounce_at: None,
             live_histogram: None,
             live_hist_seq: 0,
@@ -2432,27 +2640,33 @@ impl LumaViewApp {
             fullscreen_chrome_presence: PresenceAnim::closed().with_config(SpringConfig::snappy()),
             fullscreen_chrome_hovered: false,
             active_menu: ActiveMenu::None,
-            menu_presence: PresenceAnim::closed(),
+            menu_presence: PresenceAnim::closed().with_config(MotionToken::Menu.spring_config()),
             active_submenu: ActiveSubmenu::None,
-            submenu_presence: PresenceAnim::closed(),
+            submenu_presence: PresenceAnim::closed().with_config(MotionToken::Menu.spring_config()),
             submenu_safe_triangle: None,
             context_menu_pos: (0.0, 0.0),
             filmstrip_presence,
-            inspector_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
-            settings_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
-            shortcuts_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
+            inspector_presence: PresenceAnim::closed().with_config(MotionToken::Drawer.spring_config()),
+            settings_presence: PresenceAnim::closed().with_config(MotionToken::Modal.spring_config()),
+            shortcuts_presence: PresenceAnim::closed().with_config(MotionToken::Modal.spring_config()),
             first_run_presence,
-            rename_presence: PresenceAnim::closed().with_config(SpringConfig::gentle()),
-            delete_confirm_presence: PresenceAnim::closed().with_config(SpringConfig::snappy()),
+            rename_presence: PresenceAnim::closed().with_config(MotionToken::Modal.spring_config()),
+            delete_confirm_presence: PresenceAnim::closed().with_config(MotionToken::Menu.spring_config()),
             pending_delete_confirm: None,
             skip_delete_confirm_session: false,
             toast: ToastState::default(),
+            pending_settings_undo: None,
             first_run_preset: AssocPreset::AllWithRaw,
             editors,
             assoc_statuses: Vec::new(),
             rename_buffer: RenameTextBuffer::default(),
             rename_error: None,
-            settings_tab: 0,
+            settings_tab: SettingsTab::DragAndPair,
+            settings_tab_anim: TabSlideTransition::new(SettingsTab::DragAndPair.index()),
+            settings_tab_bounds: Arc::new(Mutex::new([(0.0, 0.0); 5])),
+            settings_tab_bar_left: Arc::new(Mutex::new(0.0)),
+            config_persistence,
+            clear_cache_confirm_until: None,
             last_frame_time: Instant::now(),
             was_animating: false,
             started_at: launch.started_at,
@@ -2536,13 +2750,38 @@ impl LumaViewApp {
         Some((file_name, ext, size))
     }
 
+    pub fn ui_snapshot(&self) -> UiSnapshot {
+        UiSnapshot {
+            in_gallery: self.is_gallery_mode(),
+            editing_text: self.active_text_input != ActiveTextInput::None
+                && (self.settings_presence.is_open()
+                    || (self.active_text_input == ActiveTextInput::AdjustAiPrompt
+                        && self.adjust_presence.is_open())),
+            wb_eyedropper_active: self.adjustment.wb_eyedropper_active,
+            delete_confirm_open: self.delete_confirm_presence.is_open(),
+            rename_open: self.rename_presence.is_open(),
+            settings_open: self.settings_presence.is_open(),
+            shortcuts_open: self.shortcuts_presence.is_open(),
+            first_run_open: self.first_run_presence.is_open(),
+            submenu_open: self.submenu_presence.is_open(),
+            menu_open: self.menu_presence.is_open(),
+            menu_is_context: matches!(
+                self.active_menu,
+                ActiveMenu::ContextMenu | ActiveMenu::GalleryContextMenu
+            ),
+            export_popover_open: self.adjustment.export_popover_open,
+            adjust_drawer_open: self.adjust_presence.is_open(),
+            inspector_drawer_open: self.inspector_presence.is_open(),
+            compare_active: self.state.compare.is_some(),
+            gallery_has_selection: !self.gallery.selected_entries.is_empty(),
+            gallery_has_type_ahead: !self.gallery.type_ahead.is_empty(),
+            is_fullscreen: self.is_fullscreen,
+            can_return_to_gallery: self.current_dir.is_some() || !self.state.entries.is_empty(),
+        }
+    }
+
     pub fn has_blocking_overlay(&self) -> bool {
-        self.menu_presence.is_open()
-            || self.settings_presence.is_open()
-            || self.shortcuts_presence.is_open()
-            || self.first_run_presence.is_open()
-            || self.rename_presence.is_open()
-            || self.delete_confirm_presence.is_open()
+        OverlayTransitionCoordinator::is_blocking_input(&self.ui_snapshot())
     }
 
     pub fn set_hover_tooltip(
@@ -2600,13 +2839,82 @@ impl LumaViewApp {
     }
 
 
-    pub fn persist_config(&self) {
-        let _ = save_config(&self.config);
+    /// Marks configuration dirty for debounced background persistence (zero UI-thread disk IO,
+    /// with visible error Toast on failure and guaranteed sync flush on window close).
+    pub fn persist_config(&mut self) {
+        self.config_persistence.mark_dirty();
+    }
+
+    pub(crate) fn flush_config_async(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.config.clone();
+        let tx = self.config_persistence.sender();
+        cx.background_spawn(async move {
+            let res = save_config(&cfg).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        })
+        .detach();
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, accent: Option<gpui::Rgba>, cx: &mut Context<Self>) {
+        self.pending_settings_undo = None;
         self.toast.show(msg, Duration::from_millis(1900), accent);
         cx.notify();
+    }
+
+    pub fn show_undo_toast(
+        &mut self,
+        msg: impl Into<String>,
+        undo: SettingsUndoAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_settings_undo = Some(undo);
+        let accent = Some(self.palette().accent);
+        self.toast
+            .show_with_action(msg, "撤销", Duration::from_millis(4500), accent);
+        cx.notify();
+    }
+
+    fn render_toast_pill(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let action_btn = self
+            .toast
+            .action_label
+            .clone()
+            .filter(|_| self.pending_settings_undo.is_some())
+            .map(|label| {
+                let accent = palette.accent;
+                let hover_bg = palette.accent_soft;
+                let fg = if palette.is_dark {
+                    gpui::rgb(0xC4B5FD)
+                } else {
+                    palette.accent
+                };
+                div()
+                    .id("toast-undo-action")
+                    .occlude()
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .bg(with_alpha(accent, 0.16))
+                    .border_1()
+                    .border_color(with_alpha(accent, 0.45))
+                    .text_size(px(11.5))
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.apply_settings_undo(cx);
+                    }))
+                    .child(label)
+                    .into_any_element()
+            });
+        self.toast.render_with_action(palette, action_btn)
     }
 
     pub fn display_max_edge(&self) -> u32 {
@@ -2714,6 +3022,7 @@ impl LumaViewApp {
 
 
     pub fn open_menu(&mut self, menu: ActiveMenu, cx: &mut Context<Self>) {
+        self.active_tooltip = None;
         if self.active_menu == menu && self.menu_presence.is_open() {
             self.close_menus(cx);
             return;
@@ -2721,8 +3030,8 @@ impl LumaViewApp {
         self.toast.dismiss();
         self.active_menu = menu;
         self.active_submenu = ActiveSubmenu::None;
-        self.submenu_presence.snap(false);
-        self.menu_presence.snap(false);
+        self.submenu_presence.close();
+        // Keep current spring progress & velocity for interruptible mid-exit re-opening!
         self.menu_presence.open();
         self.left_arrow_hover.close();
         self.right_arrow_hover.close();
@@ -2743,7 +3052,7 @@ impl LumaViewApp {
             return;
         }
         self.active_submenu = sub;
-        self.submenu_presence.snap(false);
+        // Preserve live spring momentum when gliding across submenu triggers
         self.submenu_presence.open();
         let (px, py) = self.pointer_pos;
         let dx = if flip_left { -250.0 } else { 250.0 };
@@ -2777,19 +3086,67 @@ impl LumaViewApp {
         cx.notify();
     }
 
-    pub fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
-        self.open_settings_modal_tab(self.settings_tab, cx);
-    }
-
-    pub fn open_settings_modal_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
-        self.close_menus(cx);
-        self.toast.dismiss();
-        self.settings_tab = tab;
-        self.active_text_input = ActiveTextInput::None;
-        self.reload_ai_text_buffers_from_config();
-        self.assoc_statuses = query_association_status(all_supported_extensions());
-        self.settings_presence.open();
-        cx.notify();
+    /// Single authoritative Escape handler shared across both Gallery and Viewer modes.
+    pub fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match resolve_escape_action(&self.ui_snapshot()) {
+            EscapeAction::CancelDeleteConfirm => self.cancel_pending_delete(cx),
+            EscapeAction::CloseRename => {
+                self.rename_presence.close();
+                cx.notify();
+            }
+            EscapeAction::DismissTextInput => {
+                self.active_text_input = ActiveTextInput::None;
+                cx.notify();
+            }
+            EscapeAction::CancelWbEyedropper => {
+                self.adjustment.wb_eyedropper_active = false;
+                cx.notify();
+            }
+            EscapeAction::CloseSubmenu => {
+                self.submenu_presence.close();
+                self.submenu_safe_triangle = None;
+                cx.notify();
+            }
+            EscapeAction::CloseMenu => self.close_menus(cx),
+            EscapeAction::CloseSettings => self.close_settings_modal(cx),
+            EscapeAction::CloseShortcuts => {
+                self.shortcuts_presence.close();
+                cx.notify();
+            }
+            EscapeAction::CloseFirstRun => {
+                self.config.first_run_prompt_completed = true;
+                self.config.smart_color_engine_chosen = true;
+                self.persist_config();
+                self.first_run_presence.close();
+                cx.notify();
+            }
+            EscapeAction::CloseExportPopover => {
+                self.adjustment.export_popover_open = false;
+                cx.notify();
+            }
+            EscapeAction::CloseAdjustDrawer => self.close_adjust_drawer(cx),
+            EscapeAction::CloseInspector => {
+                self.inspector_presence.close();
+                cx.notify();
+            }
+            EscapeAction::ExitCompare => self.toggle_compare_2up(cx),
+            EscapeAction::ClearGallerySelection => {
+                self.gallery.clear_selection();
+                cx.notify();
+            }
+            EscapeAction::ClearGalleryTypeAhead => {
+                self.gallery.type_ahead.clear();
+                self.gallery.type_ahead_at = None;
+                cx.notify();
+            }
+            EscapeAction::ExitFullscreen => {
+                window.toggle_fullscreen();
+                self.is_fullscreen = false;
+                cx.notify();
+            }
+            EscapeAction::ReturnToGallery => self.return_to_gallery(cx),
+            EscapeAction::Noop => {}
+        }
     }
 
     pub(super) fn current_video_path(&self) -> Option<PathBuf> {
@@ -2865,6 +3222,8 @@ impl LumaViewApp {
                 }
                 VideoPlayerEvent::PlaybackEnded { path } => {
                     if active_video.as_deref() == Some(path.as_path()) {
+                        self.last_video_activity_at = Instant::now();
+                        self.video_hud_presence.open();
                         dirty = true;
                     }
                 }
@@ -2994,6 +3353,17 @@ impl LumaViewApp {
                 log::warn!("background embedded JPG export failed: {e}");
             }
         }
+        for err in self.config_persistence.drain_errors() {
+            log::error!("保存配置失败: {err}");
+            self.show_toast(format!("保存设置失败：{err}"), None, cx);
+            dirty = true;
+        }
+        if let Some(until) = self.clear_cache_confirm_until
+            && Instant::now() >= until
+        {
+            self.clear_cache_confirm_until = None;
+            dirty = true;
+        }
 
         dirty |= self.poll_video_playback(cx);
 
@@ -3002,6 +3372,10 @@ impl LumaViewApp {
         {
             self.window_bounds_dirty_since = None;
             self.persist_config();
+        }
+        if self.config_persistence.should_flush() {
+            self.config_persistence.take_dirty();
+            self.flush_config_async(cx);
         }
 
         // Once rapid arrow-key scrubbing settles for >= 120ms, launch the full +10/-3 HD
@@ -3064,6 +3438,7 @@ impl LumaViewApp {
         animating |= self.inspector_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.adjust_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.settings_presence.tick_with_reduced_motion(dt, rm);
+        animating |= self.settings_tab_anim.tick(dt, rm);
         animating |= self.shortcuts_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.first_run_presence.tick_with_reduced_motion(dt, rm);
         animating |= self.rename_presence.tick_with_reduced_motion(dt, rm);
@@ -3136,15 +3511,18 @@ impl LumaViewApp {
 
         // Auto-hide Video HUD after 2.5s of mouse stillness while actively playing
         if self.current_video_path().is_some() {
-            let should_auto_hide = self.video_player.is_playing()
-                && !self.video_hud_hovered
-                && !self.video_player.is_scrubbing()
-                && !self.has_blocking_overlay()
-                && self.last_video_activity_at.elapsed() >= Duration::from_millis(2500);
-            if should_auto_hide && self.video_hud_presence.is_open() {
+            let vstate = self.video_player.state();
+            let idle_ms = self.last_video_activity_at.elapsed().as_millis() as u64;
+            if should_auto_hide_video_hud(
+                vstate,
+                self.video_hud_hovered,
+                self.has_blocking_overlay(),
+                idle_ms,
+            ) && self.video_hud_presence.is_open()
+            {
                 self.video_hud_presence.close();
                 animating = true;
-            } else if !self.video_player.is_playing() && !self.video_hud_presence.is_open() {
+            } else if should_keep_video_hud_open(vstate) && !self.video_hud_presence.is_open() {
                 self.video_hud_presence.open();
                 animating = true;
             }
@@ -3244,7 +3622,7 @@ impl LumaViewApp {
                         self.confirm_rename(cx);
                     } else if self.active_text_input == ActiveTextInput::AdjustAiPrompt {
                         self.active_text_input = ActiveTextInput::None;
-                        self.run_smart_color_current(cx);
+                        self.run_cloud_ai_retouch(cx);
                     } else {
                         self.sync_active_text_input_to_config();
                         self.active_text_input = ActiveTextInput::None;
@@ -3361,6 +3739,26 @@ impl LumaViewApp {
             return;
         }
 
+        // Settings modal keyboard navigation (Left/Right or Up/Down smoothly glide across tabs; Esc closes)
+        if self.settings_presence.is_open() {
+            match key {
+                "escape" => {
+                    cx.stop_propagation();
+                    self.handle_escape(window, cx);
+                }
+                "left" | "up" if !ctrl && !shift && !ev.keystroke.modifiers.alt => {
+                    cx.stop_propagation();
+                    self.step_settings_tab(-1, cx);
+                }
+                "right" | "down" if !ctrl && !shift && !ev.keystroke.modifiers.alt => {
+                    cx.stop_propagation();
+                    self.step_settings_tab(1, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Prevent canvas shortcuts from leaking behind ANY open modal or popup menu!
         if should_block_canvas_shortcut_any(
             self.settings_presence.is_open(),
@@ -3392,33 +3790,7 @@ impl LumaViewApp {
                 self.navigate_to(self.state.entries.len() - 1, false, cx);
             }
             "escape" => {
-                if self.adjustment.wb_eyedropper_active {
-                    self.adjustment.wb_eyedropper_active = false;
-                } else if self.settings_presence.is_open() {
-                    self.active_text_input = ActiveTextInput::None;
-                    self.settings_presence.close();
-                } else if self.first_run_presence.is_open() {
-                    self.config.first_run_prompt_completed = true;
-                    self.persist_config();
-                    self.first_run_presence.close();
-                } else if self.menu_presence.is_open() {
-                    self.close_menus(cx);
-                } else if self.adjustment.export_popover_open {
-                    self.adjustment.export_popover_open = false;
-                } else if self.adjust_presence.is_open() {
-                    self.close_adjust_drawer(cx);
-                } else if self.inspector_presence.is_open() {
-                    self.inspector_presence.close();
-                } else if self.state.compare.is_some() {
-                    self.toggle_compare_2up(cx);
-                } else if self.is_fullscreen {
-                    window.toggle_fullscreen();
-                    self.is_fullscreen = false;
-                } else if self.current_dir.is_some() || !self.state.entries.is_empty() {
-                    self.return_to_gallery(cx);
-                    return;
-                }
-                cx.notify();
+                self.handle_escape(window, cx);
             }
             "z" if ctrl && !shift && has_photo && !is_video && self.adjust_presence.is_open() => {
                 self.undo_adjustment(cx);
@@ -3458,11 +3830,7 @@ impl LumaViewApp {
             "-" if has_photo && !is_video => self.step_zoom_button(false, cx),
             "space" | "t" if has_photo && !is_video => self.cycle_active_layer(cx),
             "i" if has_photo => {
-                if !self.inspector_presence.is_open() {
-                    self.close_adjust_drawer(cx);
-                }
-                self.inspector_presence.toggle();
-                cx.notify();
+                self.toggle_inspector_drawer(cx);
             }
             "a" if !ctrl && has_photo => {
                 self.toggle_adjust_drawer(cx);
@@ -3795,7 +4163,8 @@ impl Render for LumaViewApp {
                 0.0
             };
         let right_drawer_w = if !in_gallery {
-            (self.inspector_presence.progress() + self.adjust_presence.progress()) * 326.0
+            (self.inspector_presence.progress() * 326.0)
+                .max(self.adjust_presence.progress() * 336.0)
         } else {
             0.0
         };
@@ -3806,11 +4175,14 @@ impl Render for LumaViewApp {
         );
 
         let palette = self.palette();
-        let modal_overlay_visible = toast_should_render_above_modals(
-            self.settings_presence.should_render(),
-            self.shortcuts_presence.should_render(),
-            self.first_run_presence.should_render(),
-            self.rename_presence.should_render() || self.delete_confirm_presence.should_render(),
+        let modal_overlay_visible = OverlayTransitionCoordinator::toast_above_modals_including_exiting(
+            &self.ui_snapshot(),
+            toast_should_render_above_modals(
+                self.settings_presence.should_render(),
+                self.shortcuts_presence.should_render(),
+                self.first_run_presence.should_render(),
+                self.rename_presence.should_render() || self.delete_confirm_presence.should_render(),
+            ),
         );
         let video_controls_visible = self.current_video_path().is_some()
             && self.state.compare.is_none()
@@ -4204,7 +4576,9 @@ impl Render for LumaViewApp {
                 }
             }))
             // 1. Unified 48px Titlebar (pixel-locked across both Gallery & Viewer modes)
-            .when(show_chrome, |el| el.child(self.render_titlebar(&palette, cx)))
+            .when(show_chrome, |el| {
+                el.child(self.render_titlebar(&palette, window.is_maximized(), cx))
+            })
             // 2. Unified Workspace Row: shared animated Left Sidebar + unified rounded darkroom frame
             .child(
                 div()
@@ -4265,15 +4639,63 @@ impl Render for LumaViewApp {
                                                 .overflow_hidden()
                                                 .child(self.render_canvas(&palette, cx))
                                                 .when(
-                                                    self.inspector_presence.should_render(),
-                                                    |el| el.child(self.render_inspector(&palette, cx)),
-                                                )
-                                                .when(
-                                                    self.adjust_presence.should_render(),
+                                                    self.inspector_presence.should_render()
+                                                        || self.adjust_presence.should_render(),
                                                     |el| {
-                                                        el.child(
-                                                            self.render_adjust_drawer(&palette, cx),
-                                                        )
+                                                        let inspector_vis =
+                                                            self.inspector_presence.should_render();
+                                                        let adjust_vis =
+                                                            self.adjust_presence.should_render();
+                                                        let mut slot = div()
+                                                            .id("shared-right-drawer-slot")
+                                                            .w(px(right_drawer_w))
+                                                            .h_full()
+                                                            .flex_shrink_0()
+                                                            .relative()
+                                                            .overflow_hidden();
+                                                        if inspector_vis && adjust_vis {
+                                                            // Cross-swap inside one stable right slot (zero 662px double-squeeze!)
+                                                            let insp_layer = div()
+                                                                .absolute()
+                                                                .top_0()
+                                                                .bottom_0()
+                                                                .right_0()
+                                                                .child(
+                                                                    self.render_inspector(
+                                                                        &palette, cx,
+                                                                    ),
+                                                                );
+                                                            let adj_layer = div()
+                                                                .absolute()
+                                                                .top_0()
+                                                                .bottom_0()
+                                                                .right_0()
+                                                                .child(
+                                                                    self.render_adjust_drawer(
+                                                                        &palette, cx,
+                                                                    ),
+                                                                );
+                                                            if self.adjust_presence.is_open() {
+                                                                slot = slot
+                                                                    .child(insp_layer)
+                                                                    .child(adj_layer);
+                                                            } else {
+                                                                slot = slot
+                                                                    .child(adj_layer)
+                                                                    .child(insp_layer);
+                                                            }
+                                                        } else if inspector_vis {
+                                                            slot = slot.child(
+                                                                self.render_inspector(&palette, cx),
+                                                            );
+                                                        } else if adjust_vis {
+                                                            slot = slot.child(
+                                                                self.render_adjust_drawer(
+                                                                    &palette, cx,
+                                                                ),
+                                                            );
+                                                        }
+                                                        el.child(slot)
                                                     },
                                                 )
                                                 .when(adjust_pill_visible, |el| {
@@ -4339,13 +4761,13 @@ impl Render for LumaViewApp {
             //    excluding any open right drawer so it never overlaps the Save button!)
             .when_some(
                 (!modal_overlay_visible)
-                    .then(|| self.toast.render(&palette))
+                    .then(|| self.render_toast_pill(&palette, cx))
                     .flatten(),
                 |el, toast_pill| {
                     let right_drawer_w = if self.adjust_presence.should_render() {
                         336.0 * self.adjust_presence.progress()
                     } else if self.inspector_presence.should_render() {
-                        300.0 * self.inspector_presence.progress()
+                        326.0 * self.inspector_presence.progress()
                     } else {
                         0.0
                     };
@@ -4385,7 +4807,7 @@ impl Render for LumaViewApp {
             // 8. In-modal Toast feedback (renders ABOVE active modals)
             .when_some(
                 modal_overlay_visible
-                    .then(|| self.toast.render(&palette))
+                    .then(|| self.render_toast_pill(&palette, cx))
                     .flatten(),
                 |el, toast_pill| {
                     el.child(
@@ -4402,16 +4824,23 @@ impl Render for LumaViewApp {
             )
             // 9. Universal Hover Tooltip / Filmstrip Thumbnail Filename Preview Pill
             .when_some(floating_tip, |el, tip| {
+                let toast_active = !modal_overlay_visible && self.toast.presence.should_render();
                 let (label, shortcut, anchor_x, top_y) = match tip {
                     FloatingTip::Button { label, shortcut } => {
                         let (px_x, px_y) = self.pointer_pos;
-                        // Keep tooltips below cursor across both titlebar AND right-drawer top bar
-                        // so hovering "智能调色" never covers the drawer's "调色" title/status header!
-                        let ty = if px_y < 156.0 {
+                        // Keep tooltips below cursor across both titlebar AND right-drawer top bar,
+                        // and lift cleanly above an active bottom Toast so tooltip & toast NEVER overlap!
+                        let mut ty = if px_y < 156.0 {
                             (px_y + 24.0).min(vp_h - 36.0)
                         } else {
                             (px_y - 42.0).max(54.0)
                         };
+                        if toast_active {
+                            let toast_top = vp_h - bottom_toast_offset - 36.0;
+                            if ty + 32.0 > toast_top && ty < toast_top + 40.0 {
+                                ty = (toast_top - 40.0).max(54.0);
+                            }
+                        }
                         (label, shortcut, px_x, ty)
                     }
                     FloatingTip::FilmstripTile {
@@ -4477,9 +4906,9 @@ impl Render for LumaViewApp {
 impl Drop for LumaViewApp {
     fn drop(&mut self) {
         self.video_player.close();
-        if self.window_bounds_dirty_since.take().is_some() {
-            self.persist_config();
-        }
+        let bounds_dirty = self.window_bounds_dirty_since.take().is_some();
+        self.config_persistence
+            .flush_sync_if_dirty(&self.config, bounds_dirty);
     }
 }
 

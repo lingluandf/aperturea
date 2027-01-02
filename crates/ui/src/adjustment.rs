@@ -1171,6 +1171,14 @@ impl AdjustmentController {
         self.record_history(None);
     }
 
+    pub fn set_depth_natural_edge(&mut self, natural: bool) {
+        self.params.depth_natural_edge = natural;
+        self.params.enabled_ai_spatial = true;
+        self.params = self.params.clamped();
+        self.comparing_original = false;
+        self.record_history(None);
+    }
+
     pub fn toggle_section_enabled(&mut self, section: AdjustmentSection) {
         match section {
             AdjustmentSection::Light | AdjustmentSection::Color => {
@@ -1237,6 +1245,7 @@ impl AdjustmentController {
                 self.params.depth_relight = def.depth_relight;
                 self.params.depth_blur = def.depth_blur;
                 self.params.depth_focus = def.depth_focus;
+                self.params.depth_natural_edge = def.depth_natural_edge;
                 self.params.neural_relight = def.neural_relight;
                 self.params.ai_denoise = def.ai_denoise;
                 self.params.enabled_ai_spatial = true;
@@ -1413,6 +1422,16 @@ impl AdjustmentController {
             semantic_masks: self.semantic_masks.clone(),
             token,
         }
+    }
+
+    pub fn cancel_preview_if_running(&self) -> bool {
+        if let Some(token) = &self.preview_token
+            && !token.is_cancelled()
+        {
+            token.cancel();
+            return true;
+        }
+        false
     }
 
     pub fn cancel_full(&mut self) {

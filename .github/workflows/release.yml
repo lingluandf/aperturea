@@ -28,6 +28,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install FFmpeg for video tests
+        shell: powershell
+        run: choco install ffmpeg -y --no-progress
+
       - name: Verify and package release artifacts
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1
@@ -38,9 +42,31 @@ jobs:
           name: aperturea-windows-x64
           path: target/release-dist/*
 
+      - name: Prepare release notes body
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notesFile = "docs/release-notes-$tag.md"
+          $outFile = "target/release-dist/RELEASE_NOTES.md"
+          if (Test-Path $notesFile) {
+            Copy-Item -LiteralPath $notesFile -Destination $outFile -Force
+          } else {
+            Set-Content -LiteralPath $outFile -Value "# Aperturea $tag" -Encoding UTF8
+          }
+          if (Test-Path "target/release-dist/SHA256SUMS.txt") {
+            $sums = Get-Content -LiteralPath "target/release-dist/SHA256SUMS.txt" -Raw
+            Add-Content -LiteralPath $outFile -Value "`n### SHA256 Checksums`n`n``````text`n$($sums.Trim())`n``````" -Encoding UTF8
+          }
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: "Aperturea ${{ github.ref_name }}"
+          body_path: target/release-dist/RELEASE_NOTES.md
           generate_release_notes: true
-          files: target/release-dist/*
+          files: |
+            target/release-dist/*.exe
+            target/release-dist/*.zip
+            target/release-dist/SHA256SUMS.txt

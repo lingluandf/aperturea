@@ -1397,6 +1397,7 @@ pub fn build_ai_natural_retouch_preserving_film(
         film_bloom: cur.film_bloom,
         depth_blur: cur.depth_blur,
         depth_focus: cur.depth_focus,
+        depth_natural_edge: cur.depth_natural_edge,
         ai_denoise: cur.ai_denoise,
         enabled_ai_spatial: true,
         ..Default::default()

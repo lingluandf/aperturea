@@ -249,31 +249,33 @@ impl LumaViewApp {
                             })),
                     )
                     .child(menu_divider(palette))
-                    .child(
-                        menu_item_row("more-rename", "重命名文件", Some("F2"), false, false, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
-                                if *hovered {
-                                    this.maybe_close_submenu_on_non_sub_hover(cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
-                    )
-                    .child(
-                        menu_item_row("more-reveal", "在资源管理器中显示", None, false, false, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
-                                if *hovered {
-                                    this.maybe_close_submenu_on_non_sub_hover(cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(entry) = this.active_entry() {
-                                    let _ = reveal_in_explorer(
-                                        entry.path_for_layer(this.state.active_layer),
-                                    );
-                                }
-                                this.close_menus(cx);
-                            })),
-                    )
+                    .when(!self.is_gallery_mode() && self.active_entry().is_some(), |m| {
+                        m.child(
+                            menu_item_row("more-rename", "重命名文件", Some("F2"), false, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_rename_modal(cx))),
+                        )
+                        .child(
+                            menu_item_row("more-reveal", "在资源管理器中显示", None, false, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(entry) = this.active_entry() {
+                                        let _ = reveal_in_explorer(
+                                            entry.path_for_layer(this.state.active_layer),
+                                        );
+                                    }
+                                    this.close_menus(cx);
+                                })),
+                        )
+                    })
                     .child(
                         menu_item_row(
                             "more-theme",
@@ -309,6 +311,7 @@ impl LumaViewApp {
                                 }
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_tooltip = None;
                                 this.close_menus(cx);
                                 this.shortcuts_presence.open();
                                 cx.notify();
@@ -327,7 +330,7 @@ impl LumaViewApp {
             ActiveMenu::OpenWithMenu => {
                 for (i, ed) in self.editors.iter().cloned().enumerate() {
                     let label = if ed.is_pro_raw_editor
-                        && self.state.current_entry().is_some_and(|e| e.has_raw())
+                        && self.active_entry().is_some_and(|e| e.has_raw())
                     {
                         format!("{} (传 RAW)", ed.name)
                     } else {
@@ -421,14 +424,18 @@ impl LumaViewApp {
                                   label: &'static str,
                                   danger: bool| {
                     let fg = if danger {
-                        gpui::rgb(0xFF6B6B)
+                        if palette.is_dark {
+                            gpui::rgb(0xFF7B7B)
+                        } else {
+                            gpui::rgb(0xDC2626)
+                        }
                     } else {
                         palette.text_primary
                     };
-                    let hover_bg = if danger {
-                        palette.danger_hover
+                    let hover_bg: gpui::Hsla = if danger {
+                        with_alpha(palette.danger_hover, if palette.is_dark { 0.24 } else { 0.14 })
                     } else {
-                        palette.pill_hover
+                        palette.pill_hover.into()
                     };
                     div()
                         .id(id)
@@ -441,12 +448,12 @@ impl LumaViewApp {
                         .justify_center()
                         .gap(px(4.0))
                         .cursor_pointer()
+                        .text_color(fg)
                         .hover(move |s| s.bg(hover_bg))
                         .child(svg_icon(icon, 16.0, fg))
                         .child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(fg)
                                 .child(label),
                         )
                 };
@@ -594,43 +601,45 @@ impl LumaViewApp {
                                 this.open_submenu_directed(ActiveSubmenu::OpenWith, flip_left, cx);
                             })),
                     )
-                    .child(
-                        menu_item_row("ctx-copy-path", "复制为路径", None, false, false, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
-                                if *hovered {
-                                    this.maybe_close_submenu_on_non_sub_hover(cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(entry) = this.active_entry() {
-                                    let p = entry
-                                        .path_for_layer(this.state.active_layer)
-                                        .display()
-                                        .to_string();
-                                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                                        let _ = cb.set_text(p);
-                                        this.show_toast("已复制文件路径到剪贴板", None, cx);
+                    .when(!is_video, |m| {
+                        m.child(
+                            menu_item_row("ctx-copy-path", "复制为路径", None, false, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
                                     }
-                                }
-                                this.close_menus(cx);
-                            })),
-                    )
-                    .child(
-                        menu_item_row("ctx-reveal", "在资源管理器中显示", None, false, false, palette)
-                            .on_hover(cx.listener(|this, hovered, _, cx| {
-                                if *hovered {
-                                    this.maybe_close_submenu_on_non_sub_hover(cx);
-                                }
-                            }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(entry) = this.active_entry() {
-                                    let _ = reveal_in_explorer(
-                                        entry.path_for_layer(this.state.active_layer),
-                                    );
-                                }
-                                this.close_menus(cx);
-                            })),
-                    );
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(entry) = this.active_entry() {
+                                        let p = entry
+                                            .path_for_layer(this.state.active_layer)
+                                            .display()
+                                            .to_string();
+                                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                                            let _ = cb.set_text(p);
+                                            this.show_toast("已复制文件路径到剪贴板", None, cx);
+                                        }
+                                    }
+                                    this.close_menus(cx);
+                                })),
+                        )
+                        .child(
+                            menu_item_row("ctx-reveal", "在资源管理器中显示", None, false, false, palette)
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    if *hovered {
+                                        this.maybe_close_submenu_on_non_sub_hover(cx);
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(entry) = this.active_entry() {
+                                        let _ = reveal_in_explorer(
+                                            entry.path_for_layer(this.state.active_layer),
+                                        );
+                                    }
+                                    this.close_menus(cx);
+                                })),
+                        )
+                    });
 
                 // Group 2: Transform & 2-Up Compare (images only)
                 if !is_video {
@@ -694,7 +703,8 @@ impl LumaViewApp {
                             this.close_menus(cx);
                         })),
                     )
-                    .child(
+                    .child({
+                        let has_multi = self.state.entries.len() > 1;
                         menu_item_row(
                             "ctx-slideshow",
                             if self.slideshow_running {
@@ -702,18 +712,19 @@ impl LumaViewApp {
                             } else {
                                 "开始幻灯片放映"
                             },
-                            Some("F5"),
+                            has_multi.then_some("F5"),
                             self.slideshow_running,
                             false,
                             palette,
                         )
+                        .when(!has_multi, |el| el.opacity(0.42).cursor_default())
                         .on_hover(cx.listener(|this, hovered, _, cx| {
                             if *hovered {
                                 this.maybe_close_submenu_on_non_sub_hover(cx);
                             }
                         }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.state.entries.len() > 1 {
+                        .when(has_multi, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| {
                                 this.slideshow_running = !this.slideshow_running;
                                 this.last_slideshow_tick = std::time::Instant::now();
                                 this.show_toast(
@@ -725,10 +736,10 @@ impl LumaViewApp {
                                     None,
                                     cx,
                                 );
-                            }
-                            this.close_menus(cx);
-                        })),
-                    )
+                                this.close_menus(cx);
+                            }))
+                        })
+                    })
                     .child(
                         menu_item_row("ctx-info", "文件信息与直方图", Some("I"), self.inspector_presence.is_open(), false, palette)
                             .on_hover(cx.listener(|this, hovered, _, cx| {
@@ -737,10 +748,7 @@ impl LumaViewApp {
                                 }
                             }))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.inspector_presence.is_open() {
-                                    this.close_adjust_drawer(cx);
-                                }
-                                this.inspector_presence.toggle();
+                                this.toggle_inspector_drawer(cx);
                                 this.close_menus(cx);
                             })),
                     );
@@ -916,7 +924,6 @@ impl LumaViewApp {
                             menu_item_row("gal-ctx-openwith", "打开方式", None, false, true, palette)
                                 .on_hover(cx.listener(move |this, hovered, _, cx| {
                                     if *hovered {
-                                        this.state.current_index = target_idx;
                                         this.open_submenu_directed(
                                             ActiveSubmenu::OpenWith,
                                             flip_left,
@@ -925,7 +932,6 @@ impl LumaViewApp {
                                     }
                                 }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.current_index = target_idx;
                                     this.open_submenu_directed(
                                         ActiveSubmenu::OpenWith,
                                         flip_left,
@@ -988,9 +994,8 @@ impl LumaViewApp {
                         sub = sub.child(
                             menu_item_row(id, label, None, self.config.sort_key == key, false, palette)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.config.sort_key = key;
-                                    this.persist_config();
-                                    this.rescan_current_dir(cx);
+                                    let order = this.config.sort_order;
+                                    this.apply_sort_preserving_selection(key, order, cx);
                                     this.close_menus(cx);
                                 })),
                         );
@@ -1008,12 +1013,12 @@ impl LumaViewApp {
                             palette,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.config.sort_order = match this.config.sort_order {
+                            let key = this.config.sort_key;
+                            let next_order = match this.config.sort_order {
                                 SortOrder::Asc => SortOrder::Desc,
                                 SortOrder::Desc => SortOrder::Asc,
                             };
-                            this.persist_config();
-                            this.rescan_current_dir(cx);
+                            this.apply_sort_preserving_selection(key, next_order, cx);
                             this.close_menus(cx);
                         })),
                     );
@@ -1180,10 +1185,20 @@ impl LumaViewApp {
                         );
                 }
                 ActiveSubmenu::OpenWith => {
+                    let target_entry = if self.active_menu == ActiveMenu::GalleryContextMenu {
+                        self.gallery
+                            .context_target_entry
+                            .and_then(|i| self.state.entries.get(i))
+                            .or_else(|| self.active_entry())
+                    } else {
+                        self.active_entry()
+                    };
+                    let has_raw = target_entry.is_some_and(|e| e.has_raw());
+                    let gal_target_idx = (self.active_menu == ActiveMenu::GalleryContextMenu)
+                        .then_some(self.gallery.context_target_entry)
+                        .flatten();
                     for (i, ed) in self.editors.iter().cloned().enumerate() {
-                        let label = if ed.is_pro_raw_editor
-                            && self.state.current_entry().is_some_and(|e| e.has_raw())
-                        {
+                        let label = if ed.is_pro_raw_editor && has_raw {
                             format!("{} (传 RAW)", ed.name)
                         } else {
                             ed.name.clone()
@@ -1191,6 +1206,9 @@ impl LumaViewApp {
                         sub = sub.child(
                             menu_item_row(("ctx-ed", i), label, None, false, false, palette)
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(idx) = gal_target_idx {
+                                        this.state.current_index = idx;
+                                    }
                                     this.launch_external_editor(&ed, cx);
                                 })),
                         );
@@ -1201,7 +1219,12 @@ impl LumaViewApp {
                     sub = sub
                         .child(
                             menu_item_row("ctx-sys-open", "选择其他系统应用...", None, false, false, palette)
-                                .on_click(cx.listener(|this, _, _, cx| this.open_system_open_with(cx))),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(idx) = gal_target_idx {
+                                        this.state.current_index = idx;
+                                    }
+                                    this.open_system_open_with(cx);
+                                })),
                         )
                         .child(
                             menu_item_row("ctx-custom-ed", "添加自定义外部编辑器...", None, false, false, palette)
@@ -1226,9 +1249,24 @@ impl LumaViewApp {
             .id("menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close_menus(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_menus(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_menus(cx);
+                }),
             )
             .child(
                 div()

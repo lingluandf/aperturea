@@ -13,6 +13,24 @@ pub fn svg_icon(data: &'static [u8], size_px: f32, color: Rgba) -> impl IntoElem
         .flex_shrink_0()
 }
 
+/// Monochrome SVG icon with an explicit color and a group-hover color override.
+/// Note: GPUI `svg()` requires explicit `.text_color(...)` on the SVG element itself
+/// (omitting it leaves `style.text.color == None` and renders nothing).
+pub fn svg_icon_group_hover(
+    data: &'static [u8],
+    size_px: f32,
+    color: Rgba,
+    group_name: impl Into<SharedString>,
+    hover_color: Rgba,
+) -> impl IntoElement {
+    svg()
+        .data(data)
+        .size(px(size_px))
+        .text_color(color)
+        .group_hover(group_name, move |s| s.text_color(hover_color))
+        .flex_shrink_0()
+}
+
 pub fn icon_button(
     id: impl Into<ElementId>,
     icon: &'static [u8],
@@ -68,7 +86,7 @@ fn icon_button_state(
     let hover_bg = if danger {
         crate::theme::with_alpha(palette.danger_hover, 0.22)
     } else if active {
-        palette.accent_soft.into()
+        crate::theme::with_alpha(palette.accent, if palette.is_dark { 0.34 } else { 0.22 })
     } else {
         palette.pill_hover.into()
     };
@@ -77,8 +95,11 @@ fn icon_button_state(
     } else {
         gpui::rgb(0xDC2626)
     };
+    let el_id: ElementId = id.into();
+    let danger_group =
+        (danger && !disabled).then(|| SharedString::from(format!("danger-btn-{el_id:?}")));
     let mut btn = div()
-        .id(id.into())
+        .id(el_id)
         .w(px(32.0))
         .h(px(30.0))
         .rounded(px(6.0))
@@ -86,12 +107,17 @@ fn icon_button_state(
         .items_center()
         .justify_center()
         .bg(bg)
+        .text_color(fg)
         .border_1()
         .border_color(if active && !disabled {
             palette.accent
         } else {
             gpui::rgba(0x00000000)
         });
+
+    if let Some(ref grp) = danger_group {
+        btn = btn.group(grp.clone());
+    }
 
     if disabled {
         btn = btn.opacity(0.36).cursor_default();
@@ -105,7 +131,11 @@ fn icon_button_state(
             })
             .active(move |s| s.bg(active_bg).pt(px(1.0)));
     }
-    btn.child(svg_icon(icon, 15.5, fg))
+    if let Some(grp) = danger_group {
+        btn.child(svg_icon_group_hover(icon, 15.5, fg, grp, danger_fg))
+    } else {
+        btn.child(svg_icon(icon, 15.5, fg))
+    }
 }
 
 pub fn toolbar_divider(palette: &ThemePalette) -> AnyElement {
@@ -159,8 +189,19 @@ pub fn pill_button_disabled(
     } else {
         palette.text_primary
     };
-    let hover_bg = palette.pill_hover;
+    let hover_bg: gpui::Hsla = if active && !disabled {
+        crate::theme::with_alpha(palette.accent, if palette.is_dark { 0.34 } else { 0.22 })
+    } else {
+        palette.pill_hover.into()
+    };
     let active_bg = palette.pill_active;
+    let trailing_fg = if disabled {
+        palette.text_muted
+    } else if active {
+        fg
+    } else {
+        palette.text_secondary
+    };
 
     let mut el = div()
         .id(id.into())
@@ -197,7 +238,7 @@ pub fn pill_button_disabled(
             .child(label.into()),
     );
     if let Some(ic) = trailing_icon {
-        el = el.child(svg_icon(ic, 12.0, palette.text_secondary));
+        el = el.child(svg_icon(ic, 12.0, trailing_fg));
     }
     el
 }
@@ -271,7 +312,8 @@ pub fn primary_button(
     el
 }
 
-/// Sleek Fluent bottom-underline tab button for Settings navigation.
+/// Sleek Fluent tab trigger for Settings navigation (paired with the spring-gliding
+/// active underline indicator so switching tabs never hard-cuts borders).
 pub fn tab_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -279,27 +321,35 @@ pub fn tab_button(
     palette: &ThemePalette,
 ) -> Stateful<Div> {
     let fg = if active {
-        palette.accent
+        if palette.is_dark {
+            gpui::rgb(0xC4B5FD)
+        } else {
+            palette.accent
+        }
     } else {
         palette.text_secondary
     };
     let hover_fg = palette.text_primary;
+    let hover_bg = palette.pill_hover;
     div()
         .id(id.into())
-        .h(px(32.0))
+        .flex_shrink_0()
+        .h(px(34.0))
         .px(px(12.0))
+        .rounded_t(px(6.0))
         .flex()
         .items_center()
+        .whitespace_nowrap()
         .cursor_pointer()
-        .border_b_2()
-        .border_color(if active {
-            palette.accent
-        } else {
-            gpui::rgba(0x00000000)
-        })
         .text_size(px(13.0))
+        .font_weight(if active {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
         .text_color(fg)
-        .hover(move |s| s.text_color(hover_fg))
+        .hover(move |s| s.text_color(hover_fg).bg(hover_bg))
+        .active(|s| s.opacity(0.85))
         .child(label.into())
 }
 

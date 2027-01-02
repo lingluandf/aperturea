@@ -399,6 +399,7 @@ impl LumaViewApp {
                 })
                 .border(px(border_w))
                 .border_color(border_color)
+                .cursor_pointer()
                 .opacity(if is_active { 1.0 } else { 0.82 })
                 .hover({
                     let accent = palette.accent;
@@ -525,6 +526,9 @@ impl LumaViewApp {
                         move |s| s.bg(h)
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                        this.set_hover_tooltip(*hovered, "向左翻页查看缩略图", None, cx);
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.scroll_filmstrip_by(-(vp_w * 0.72), cx);
                     }))
@@ -553,6 +557,9 @@ impl LumaViewApp {
                         move |s| s.bg(h)
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                        this.set_hover_tooltip(*hovered, "向右翻页查看缩略图", None, cx);
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.scroll_filmstrip_by(vp_w * 0.72, cx);
                     }))
@@ -674,7 +681,7 @@ impl LumaViewApp {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.return_to_gallery(cx);
             }))
-            .child(svg_icon(icons::ICON_EXPAND_UP, 14.5, palette.accent))
+            .child(svg_icon(icons::ICON_GRID, 14.5, palette.accent))
             .child(
                 div()
                     .text_size(px(11.0))

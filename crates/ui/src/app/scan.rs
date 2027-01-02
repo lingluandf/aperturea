@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 
 use gpui::{AppContext, Context};
 use lumaview_codec::raster::probe_oriented_dimensions_batch;
-use lumaview_core::config::OpenFolderMode;
 use lumaview_core::gallery_layout::GalleryFilter;
 use lumaview_core::scanner::{
     ActiveLayer, PhotoEntry, list_subdirectories, scan_directory, single_photo_entry,
 };
 
 use super::LumaViewApp;
+use crate::ui_state::resolve_open_intent;
 use crate::views::gallery::ViewMode;
 
 #[derive(Default)]
@@ -83,7 +83,8 @@ impl LumaViewApp {
         self.persist_config();
 
         let opening_folder = target_file.is_none();
-        if opening_folder && self.config.open_folder_in == OpenFolderMode::Gallery {
+        let target_mode = resolve_open_intent(opening_folder, self.config.open_folder_in);
+        if target_mode == ViewMode::Gallery {
             self.gallery.set_view_mode_instant(ViewMode::Gallery);
             self.gallery.filter = GalleryFilter::All;
             self.gallery.clear_selection();
@@ -99,9 +100,14 @@ impl LumaViewApp {
             return;
         }
 
-        // Opening a specific single file always launches straight into Viewer mode
-        if !opening_folder {
-            self.gallery.set_view_mode_instant(ViewMode::Viewer);
+        // Entering Viewer mode (single file OR folder when `OpenFolderMode::Viewer` is chosen)
+        self.gallery.set_view_mode_instant(ViewMode::Viewer);
+        if opening_folder {
+            // Clear stale previous-folder photo/gallery immediately before scanning new dir
+            self.clear_thumb_atlas();
+            self.clear_gallery_thumbs();
+            self.clear_navigation();
+            self.rebuild_gallery_filtered_list();
         }
 
         // Speculatively seed the target photo with one stat() call so large directories
@@ -167,12 +173,14 @@ impl LumaViewApp {
         seeded: bool,
         cx: &mut Context<Self>,
     ) {
-        let same_dir = self.current_dir.as_deref() == Some(dir.as_path());
+        let prev_dir = self.current_dir.clone();
+        let same_dir = prev_dir.as_deref() == Some(dir.as_path());
         self.current_dir = Some(dir.clone());
         let request_id = self.scan.next_request();
         let pairing = self.config.pairing_enabled;
         let sort = (self.config.sort_key, self.config.sort_order);
 
+        let dir_for_rollback = dir.clone();
         let job = cx.background_spawn(async move {
             let subfolders = list_subdirectories(&dir);
             let scanned = scan_directory(&dir, pairing, sort);
@@ -292,6 +300,9 @@ impl LumaViewApp {
                         app.navigate_to(initial_index, false, cx);
                     }
                     Err(err) => {
+                        if app.current_dir.as_deref() == Some(dir_for_rollback.as_path()) {
+                            app.current_dir = prev_dir;
+                        }
                         app.show_toast(format!("扫描目录失败: {err}"), None, cx);
                         cx.notify();
                     }

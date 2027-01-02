@@ -40,11 +40,14 @@ pub use auto::{auto_adjust, estimate_auto_wb, estimate_haze_score};
 pub use color::{SplitToningParams, pick_white_balance_from_srgb, slider_to_approx_kelvin};
 pub use curve::{CurveChannel, CurvePoint, ToneCurveParams, sample_monotone_curve_lut};
 pub use denoise_fx::{
-    DRUNET_OVERLAP, DRUNET_STRIDE, DRUNET_TILE_SIZE, compute_drunet_tile_grid,
-    run_drunet_tiled_frame, strength_to_drunet_sigma,
+    DRUNET_MODEL_VERSION, DRUNET_OVERLAP, DRUNET_STRIDE, DRUNET_TILE_SIZE, DenoiseDiagnostics,
+    compute_drunet_tile_grid, diagnose_frame_noise, run_drunet_tiled_frame,
+    strength_to_drunet_sigma,
 };
 pub use depth_fx::{
-    DepthField, SubjectMatte, preprocess_depth_518_nchw, preprocess_modnet_512_nchw,
+    BOKEH_MASK_VERSION, DepthField, SubjectMatte, apply_depth_lens_blur_bgra,
+    apply_depth_lens_blur_bgra_with_options, apply_depth_relight_linear, preprocess_depth_518_nchw,
+    preprocess_modnet_512_nchw,
 };
 pub use film_ai::{
     FilmAdaptResult, FilmRecommendation, FiveKBasisLuts, MasterFilmPreset, MasterSceneTheme,
@@ -203,6 +206,10 @@ pub struct AdjustmentParams {
     /// Optical focus plane (`< 0.0` = auto subject focus, `0.0..=1.0` = far-to-near depth plane).
     #[serde(default = "default_neg_one")]
     pub depth_focus: f32,
+    /// Optical bokeh edge safety mode (`true` = Natural Edge [default], `false` = Strong Bokeh;
+    /// foreground halo exclusion stays active in both modes).
+    #[serde(default = "default_true")]
+    pub depth_natural_edge: bool,
     /// Pillar 2: `Retinexformer` guided neural dark-light / backlit illumination (`0.0..=100.0`).
     #[serde(default)]
     pub neural_relight: f32,
@@ -252,6 +259,7 @@ impl Default for AdjustmentParams {
             depth_relight: 0.0,
             depth_blur: 0.0,
             depth_focus: -1.0,
+            depth_natural_edge: true,
             neural_relight: 0.0,
             ai_denoise: 0.0,
         }
@@ -326,6 +334,7 @@ impl AdjustmentParams {
             } else {
                 self.depth_focus.clamp(0.0, 1.0)
             },
+            depth_natural_edge: self.depth_natural_edge,
             neural_relight: clean_clamp(self.neural_relight, 0.0, 100.0),
             ai_denoise: clean_clamp(self.ai_denoise, 0.0, 100.0),
         }
@@ -406,6 +415,7 @@ impl AdjustmentParams {
         ]);
         if p.has_ai_spatial_ops() || p.has_ai_denoise() {
             hasher.update(b"ai_spatial:");
+            hasher.update(&[u8::from(p.depth_natural_edge)]);
             for sv in [
                 p.depth_relight,
                 p.depth_blur,
@@ -992,18 +1002,20 @@ pub fn apply_adjustments_with_context(
         )?;
     }
 
-    // Stage 4.5: Optical 3D Depth-of-Field Lens Blur (layered bokeh + hair-level foreground lock)
+    // Stage 4.5: Optical 3D Depth-of-Field Lens Blur (full-res guided matte + normalized halo-free bokeh)
     if p.enabled_ai_spatial
         && p.depth_blur > EPS
         && let Some(masks) = semantic_masks
         && let Some(depth) = masks.depth_field.as_deref()
     {
-        depth_fx::apply_depth_lens_blur_bgra(
+        depth_fx::apply_depth_lens_blur_bgra_with_options(
             &mut pixels,
             frame.width,
             frame.height,
             p.depth_blur,
             p.depth_focus,
+            p.depth_natural_edge,
+            source_id,
             depth,
             masks.subject_matte.as_deref(),
             quality,

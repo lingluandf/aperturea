@@ -15,6 +15,9 @@ use crate::app::{ActiveMenu, LumaViewApp, RenderedPhoto, decode_source_badge, fo
 use crate::components::button::{
     icon_button, icon_button_disabled, pill_button, primary_button, svg_icon,
 };
+use crate::components::status::{
+    empty_state_card, error_state_card, loading_state_card, retry_button,
+};
 use crate::icons;
 use crate::interaction::{
     exceeds_drag_threshold, normalize_wheel_lines_to_notches, normalize_wheel_pixels_to_notches,
@@ -114,6 +117,9 @@ impl LumaViewApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    if this.has_blocking_overlay() {
+                        return;
+                    }
                     this.active_tooltip = None;
                     if this.menu_presence.is_open() {
                         this.close_menus(cx);
@@ -189,7 +195,10 @@ impl LumaViewApp {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
-                    if this.active_entry().is_none() || this.current_video_path().is_some() {
+                    if this.has_blocking_overlay()
+                        || this.active_entry().is_none()
+                        || this.current_video_path().is_some()
+                    {
                         return;
                     }
                     if this.zoom_fit_mode {
@@ -205,6 +214,9 @@ impl LumaViewApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                    if this.has_blocking_overlay() {
+                        return;
+                    }
                     this.double_click_tracker.reset();
                     // Never open a dead photo context menu on an empty welcome canvas.
                     if this.active_entry().is_none() {
@@ -280,38 +292,42 @@ impl LumaViewApp {
         } else if let Some((err, missing_hevc)) = &self.last_decode_error {
             let err_msg = err.clone();
             let hevc_flag = *missing_hevc;
+            let title = if self.current_video_path().is_some() {
+                "视频帧加载失败"
+            } else {
+                "图像解码失败"
+            };
             root = root.child(
-                div()
-                    .p(px(24.0))
-                    .rounded(px(12.0))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .text_color(palette.text_primary)
-                            .child(err_msg),
-                    )
-                    .when(hevc_flag, |el| {
-                        el.child(
-                            pill_button(
-                                "btn-install-hevc",
-                                "前往微软商店安装 HEVC 视频扩展",
-                                None,
-                                None,
-                                true,
-                                palette,
-                            )
-                            .on_click(|_, _, _| {
-                                let _ = open_ms_store_hevc_page();
-                            }),
+                error_state_card(title, err_msg, palette).child(
+                    div()
+                        .mt(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            retry_button("btn-retry-media", "重新加载", palette).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.retry_current_media(cx);
+                                }),
+                            ),
                         )
-                    }),
+                        .when(hevc_flag, |el| {
+                            el.child(
+                                pill_button(
+                                    "btn-install-hevc",
+                                    "前往微软商店安装 HEVC 视频扩展",
+                                    None,
+                                    None,
+                                    true,
+                                    palette,
+                                )
+                                .on_click(|_, _, _| {
+                                    let _ = open_ms_store_hevc_page();
+                                }),
+                            )
+                        }),
+                ),
             );
         } else if let Some(cmp) = self.state.compare {
             root = root.child(self.render_compare_2up(cmp.focused, palette, cx));
@@ -326,8 +342,8 @@ impl LumaViewApp {
             root = root.child(self.render_loading_preview(palette, cw, ch));
         }
 
-        // Floating edge Prev/Next animated pills
-        if !self.state.entries.is_empty() && self.left_arrow_hover.should_render() {
+        // Floating edge Prev/Next animated pills (only when multiple items exist)
+        if self.state.entries.len() > 1 && self.left_arrow_hover.should_render() {
             let p = self.left_arrow_hover.progress();
             root = root.child(
                 div()
@@ -339,9 +355,10 @@ impl LumaViewApp {
                     .w(px(40.0))
                     .h(px(48.0))
                     .rounded(px(10.0))
-                    .bg(with_alpha(palette.surface_elevated, 0.84 * p))
+                    .bg(with_alpha(palette.surface_elevated, 0.84))
                     .border_1()
-                    .border_color(with_alpha(palette.border, 0.8 * p))
+                    .border_color(with_alpha(palette.border, 0.8))
+                    .opacity(p)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -359,7 +376,7 @@ impl LumaViewApp {
             );
         }
 
-        if !self.state.entries.is_empty() && self.right_arrow_hover.should_render() {
+        if self.state.entries.len() > 1 && self.right_arrow_hover.should_render() {
             let p = self.right_arrow_hover.progress();
             root = root.child(
                 div()
@@ -371,9 +388,10 @@ impl LumaViewApp {
                     .w(px(40.0))
                     .h(px(48.0))
                     .rounded(px(10.0))
-                    .bg(with_alpha(palette.surface_elevated, 0.84 * p))
+                    .bg(with_alpha(palette.surface_elevated, 0.84))
                     .border_1()
-                    .border_color(with_alpha(palette.border, 0.8 * p))
+                    .border_color(with_alpha(palette.border, 0.8))
+                    .opacity(p)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -464,34 +482,16 @@ impl LumaViewApp {
                 )
             })
             .when(!has_preview, |el| {
-                el.child(
-                    div()
-                        .px(px(22.0))
-                        .py(px(16.0))
-                        .rounded(px(12.0))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(svg_icon(icons::ICON_IMAGE_DIM, 28.0, palette.accent))
-                        .when(!filename.is_empty(), |card| {
-                            card.child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(palette.text_primary)
-                                    .child(filename),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(palette.text_secondary)
-                                .child("正在快速加载当前照片缩略图…"),
-                        ),
-                )
+                let title = if filename.is_empty() {
+                    "正在加载媒体".to_string()
+                } else {
+                    filename
+                };
+                el.child(loading_state_card(
+                    title,
+                    "正在快速生成当前照片预览…",
+                    palette,
+                ))
             })
             .when(has_preview, |el| {
                 el.child(
@@ -603,6 +603,10 @@ impl LumaViewApp {
                         .text_size(px(11.5))
                         .text_color(palette.badge_text)
                         .cursor_pointer()
+                        .hover({
+                            let acc = palette.accent;
+                            move |s| s.border_color(acc)
+                        })
                         .on_hover(cx.listener(|this, hovered, _, cx| {
                             this.set_hover_tooltip(*hovered, "点击切换 JPG / RAW 预览层", Some("Space"), cx);
                         }))
@@ -626,9 +630,10 @@ impl LumaViewApp {
                             div()
                                 .size(px(64.0))
                                 .rounded_full()
-                                .bg(with_alpha(gpui::rgb(0x101318), 0.72 * alpha))
+                                .bg(with_alpha(gpui::rgb(0x101318), 0.72))
                                 .border_1()
-                                .border_color(with_alpha(gpui::rgb(0xFFFFFF), 0.25 * alpha))
+                                .border_color(with_alpha(gpui::rgb(0xFFFFFF), 0.25))
+                                .opacity(alpha)
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -648,6 +653,7 @@ impl LumaViewApp {
                 let thumb_x = (track_w - 14.0).max(0.0) * progress;
                 let bounds_sink = Arc::clone(&self.video_track_bounds);
                 let playing = self.video_player.is_playing();
+                let ended = self.video_player.is_ended();
                 let muted = self.video_player.is_muted();
                 let has_audio = self.video_player.has_audio();
                 let hover_ratio = self.video_hover_ratio;
@@ -701,7 +707,13 @@ impl LumaViewApp {
                                 this.set_hover_tooltip_id(
                                     "video-play-toggle",
                                     *hovered,
-                                    if playing { "暂停播放" } else { "开始播放" },
+                                    if playing {
+                                        "暂停播放"
+                                    } else if ended {
+                                        "重新播放"
+                                    } else {
+                                        "开始播放"
+                                    },
                                     Some("Space"),
                                     cx,
                                 );
@@ -710,6 +722,14 @@ impl LumaViewApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle_video_playback(cx);
+                                let now_playing = this.video_player.is_playing();
+                                this.set_hover_tooltip_id(
+                                    "video-play-toggle",
+                                    true,
+                                    if now_playing { "暂停播放" } else { "开始播放" },
+                                    Some("Space"),
+                                    cx,
+                                );
                             })),
                         )
                         .child(
@@ -884,6 +904,14 @@ impl LumaViewApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.toggle_video_mute(cx);
+                                        let now_muted = this.video_player.is_muted();
+                                        this.set_hover_tooltip_id(
+                                            "video-mute-toggle",
+                                            true,
+                                            if now_muted { "取消静音" } else { "静音" },
+                                            Some("M"),
+                                            cx,
+                                        );
                                     }))
                             }),
                         ),
@@ -1073,14 +1101,21 @@ impl LumaViewApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 pill_button("btn-2up-swap", "交换左右", None, None, false, palette)
+                                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                                        this.set_hover_tooltip(*hovered, "互换左右对比照片位置", None, cx);
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.swap_compare_panes(cx);
                                     })),
                             )
                             .child(
                                 pill_button("btn-2up-exit", "退出对比", None, None, false, palette)
+                                    .on_hover(cx.listener(|this, hovered, _, cx| {
+                                        this.set_hover_tooltip(*hovered, "退出双图对比模式", Some("C"), cx);
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_compare_2up(cx);
                                     })),
@@ -1094,68 +1129,54 @@ impl LumaViewApp {
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(14.0))
-            .p(px(36.0))
-            .rounded(px(14.0))
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .child(svg_icon(icons::ICON_IMAGE_DIM, 44.0, palette.accent))
-            .child(
-                div()
-                    .text_size(px(18.0))
-                    .text_color(palette.text_primary)
-                    .child("Aperturea 极速相机 RAW 与图库查看器"),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(palette.text_secondary)
-                    .child("直接拖拽图片、相机 RAW、视频或文件夹到此处即可查看"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .mt(px(6.0))
-                    .child(
-                        primary_button(
-                            "empty-open-folder",
-                            "打开文件夹 (图库)",
-                            Some(icons::ICON_FOLDER_OPEN),
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_folder_picker(cx))),
+        empty_state_card(
+            icons::ICON_IMAGE_DIM,
+            "Aperturea 极速相机 RAW 与图库查看器",
+            "直接拖拽图片、相机 RAW、视频或文件夹到此处即可查看",
+            palette,
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .justify_center()
+                .gap(px(10.0))
+                .mt(px(6.0))
+                .child(
+                    primary_button(
+                        "empty-open-folder",
+                        "打开文件夹 (图库)",
+                        Some(icons::ICON_FOLDER_OPEN),
+                        palette,
                     )
-                    .child(
-                        pill_button(
-                            "empty-open-file",
-                            "打开单张图片 (Ctrl+O)",
-                            Some(icons::ICON_IMAGE_DIM),
-                            None,
-                            false,
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_file_picker(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.open_folder_picker(cx))),
+                )
+                .child(
+                    pill_button(
+                        "empty-open-file",
+                        "打开单张图片 (Ctrl+O)",
+                        Some(icons::ICON_IMAGE_DIM),
+                        None,
+                        false,
+                        palette,
                     )
-                    .child(
-                        pill_button(
-                            "empty-settings",
-                            "偏好设置",
-                            Some(icons::ICON_SETTINGS),
-                            None,
-                            false,
-                            palette,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.open_settings_modal(cx))),
-                    ),
-            )
+                    .h(px(32.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_file_picker(cx))),
+                )
+                .child(
+                    pill_button(
+                        "empty-settings",
+                        "偏好设置",
+                        Some(icons::ICON_SETTINGS),
+                        None,
+                        false,
+                        palette,
+                    )
+                    .h(px(32.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings_modal(cx))),
+                ),
+        )
     }
 }
 

@@ -64,7 +64,7 @@ pub fn default_bindings() -> Vec<ShortcutBinding> {
         ShortcutBinding { action: Action::VideoMute, keys: "M (视频)", label: "视频静音 / 恢复音量" },
         ShortcutBinding { action: Action::ToggleInspector, keys: "I", label: "EXIF 与直方图抽屉" },
         ShortcutBinding { action: Action::ToggleAdjustments, keys: "A", label: "基础调色抽屉" },
-        ShortcutBinding { action: Action::ToggleFilmstrip, keys: "G", label: "展开/收起胶片条" },
+        ShortcutBinding { action: Action::ToggleFilmstrip, keys: "Shift+G", label: "展开/收起胶片条" },
         ShortcutBinding { action: Action::ToggleFocusPeaking, keys: "P", label: "焦点峰值热力图" },
         ShortcutBinding { action: Action::ToggleClippingWarning, keys: "E", label: "高光/暗部溢出警示" },
         ShortcutBinding { action: Action::ToggleCompare2Up, keys: "C", label: "2-Up 双图同步对比" },

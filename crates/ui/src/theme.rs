@@ -1,8 +1,27 @@
-//! Fluent Darkroom & Light color palettes faithfully matching the user's reference screenshot.
+//! Fluent Darkroom & Light color palettes and centralized design tokens.
 
 use gpui::{Hsla, Rgba, rgb, rgba};
 use lumaview_core::config::ThemeMode;
 use lumaview_core::formats::CameraBrandHint;
+
+/// Centralized geometry, typography, and spacing design tokens shared across all views.
+pub mod tokens {
+    pub const RADIUS_WINDOW: f32 = 12.0;
+    pub const RADIUS_MODAL: f32 = 14.0;
+    pub const RADIUS_CARD: f32 = 14.0;
+    pub const RADIUS_CONTROL: f32 = 8.0;
+    pub const RADIUS_PILL: f32 = 999.0;
+
+    pub const BUTTON_HEIGHT: f32 = 30.0;
+    pub const FONT_TITLE: f32 = 16.0;
+    pub const FONT_SECTION: f32 = 13.5;
+    pub const FONT_BODY: f32 = 12.5;
+    pub const FONT_CAPTION: f32 = 11.5;
+
+    pub const SPACE_SM: f32 = 8.0;
+    pub const SPACE_MD: f32 = 12.0;
+    pub const SPACE_CARD: f32 = 24.0;
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThemePalette {

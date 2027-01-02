@@ -6,6 +6,9 @@ use std::path::Path;
 use crate::PlatformError;
 
 pub const DEFAULT_APP_ID: &str = "LumaView";
+pub const APP_DISPLAY_NAME: &str = "Aperturea 图片查看器";
+pub const APP_SHORT_DISPLAY_NAME: &str = "Aperturea";
+pub const PROG_ID_DISPLAY_NAME: &str = "Aperturea 媒体文件";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssociationScope {
@@ -99,12 +102,28 @@ pub fn register_file_associations_with_app_id(
     };
 
     let exe_str = exe_path.to_string_lossy().to_string();
+    let exe_name = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("lumaview.exe");
     let prog_id = format!("{app_id}.Image");
     let icon_val = format!("{exe_str},0");
     let open_cmd = format!("\"{exe_str}\" \"%1\"");
+    let is_default_brand = app_id.eq_ignore_ascii_case(DEFAULT_APP_ID);
+    let display_name = if is_default_brand {
+        APP_DISPLAY_NAME
+    } else {
+        app_id
+    };
+    let prog_display = if is_default_brand {
+        PROG_ID_DISPLAY_NAME.to_string()
+    } else {
+        format!("{app_id} 媒体文件")
+    };
 
     // 1. Register shared ProgID under Software\Classes\<AppId>.Image
-    set_reg_sz(root, &format!(r"Software\Classes\{prog_id}"), "", &format!("{app_id} 图像"))?;
+    set_reg_sz(root, &format!(r"Software\Classes\{prog_id}"), "", &prog_display)?;
     set_reg_sz(
         root,
         &format!(r"Software\Classes\{prog_id}\DefaultIcon"),
@@ -115,7 +134,7 @@ pub fn register_file_associations_with_app_id(
         root,
         &format!(r"Software\Classes\{prog_id}\shell\open"),
         "FriendlyAppName",
-        app_id,
+        display_name,
     )?;
     set_reg_sz(
         root,
@@ -124,23 +143,39 @@ pub fn register_file_associations_with_app_id(
         &open_cmd,
     )?;
 
+    // 1b. Register Software\Classes\Applications\<exe> so Explorer's "Choose another app" shows Chinese Aperturea branding
+    let apps_key = format!(r"Software\Classes\Applications\{exe_name}");
+    set_reg_sz(root, &apps_key, "FriendlyAppName", display_name)?;
+    set_reg_sz(root, &format!(r"{apps_key}\DefaultIcon"), "", &icon_val)?;
+    set_reg_sz(
+        root,
+        &format!(r"{apps_key}\shell\open"),
+        "FriendlyAppName",
+        display_name,
+    )?;
+    set_reg_sz(
+        root,
+        &format!(r"{apps_key}\shell\open\command"),
+        "",
+        &open_cmd,
+    )?;
+
     // 2. Register Capabilities & RegisteredApplications
     let cap_key = format!(r"Software\{app_id}\Capabilities");
-    set_reg_sz(root, &cap_key, "ApplicationName", app_id)?;
+    set_reg_sz(root, &cap_key, "ApplicationName", display_name)?;
     set_reg_sz(
         root,
         &cap_key,
         "ApplicationDescription",
-        "极速纯原生相机 RAW 与专业图片查看器",
+        "极速纯原生相机 RAW、图片与流式视频查看器",
     )?;
     set_reg_sz(root, &cap_key, "ApplicationIcon", &icon_val)?;
     set_reg_sz(root, r"Software\RegisteredApplications", app_id, &cap_key)?;
 
-    // 3. Register each extension in Software\Classes\.ext (Default) + OpenWithProgids + Capabilities\FileAssociations
-    // Writing `(Default)` under HKCU\Software\Classes\.ext directly sets LumaView as the default handler
-    // for every format not locked by Windows UserChoice (such as camera RAW formats) while keeping
-    // Windows UserChoice security untouched.
+    // 3. Register each extension in OpenWithProgids + Capabilities\FileAssociations + Applications\SupportedTypes.
+    // Only claim `(Default)` under Software\Classes\.ext if absent or already ours (matching installer `createvalueifdoesntexist`).
     let assoc_key = format!(r"{cap_key}\FileAssociations");
+    let supported_types_key = format!(r"{apps_key}\SupportedTypes");
     let mut count = 0usize;
     for ext in exts {
         let clean = ext.trim_start_matches('.').to_ascii_lowercase();
@@ -148,13 +183,18 @@ pub fn register_file_associations_with_app_id(
             continue;
         }
         let dot_ext = format!(".{clean}");
-        set_reg_sz(root, &format!(r"Software\Classes\{dot_ext}"), "", &prog_id)?;
+        let ext_key = format!(r"Software\Classes\{dot_ext}");
+        let existing = read_reg_sz(root, &ext_key, "");
+        if existing.as_deref().is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case(&prog_id)) {
+            set_reg_sz(root, &ext_key, "", &prog_id)?;
+        }
         set_reg_none(
             root,
             &format!(r"Software\Classes\{dot_ext}\OpenWithProgids"),
             &prog_id,
         )?;
         set_reg_sz(root, &assoc_key, &dot_ext, &prog_id)?;
+        set_reg_none(root, &supported_types_key, &dot_ext)?;
         count += 1;
     }
 
@@ -198,6 +238,9 @@ pub fn unregister_file_associations_with_app_id(
     let _ = delete_reg_value(root, r"Software\RegisteredApplications", app_id);
     let _ = delete_reg_tree(root, &format!(r"Software\{app_id}"));
     let _ = delete_reg_tree(root, &format!(r"Software\Classes\{prog_id}"));
+    if app_id.eq_ignore_ascii_case(DEFAULT_APP_ID) {
+        let _ = delete_reg_tree(root, r"Software\Classes\Applications\lumaview.exe");
+    }
 
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
@@ -246,7 +289,11 @@ pub fn query_association_status_with_app_id(
 
         let is_default = current_prog.eq_ignore_ascii_case(&prog_id);
         let current_handler = if is_default {
-            app_id.to_owned()
+            if app_id.eq_ignore_ascii_case(DEFAULT_APP_ID) {
+                APP_SHORT_DISPLAY_NAME.to_owned()
+            } else {
+                app_id.to_owned()
+            }
         } else {
             current_prog
         };

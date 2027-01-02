@@ -28,6 +28,54 @@ const SCRUB_STRIP_MAX_FRAMES: usize = 48;
 const SCRUB_STRIP_MAX_EDGE: u32 = 480;
 const SCRUB_FALLBACK_MAX_EDGE: u32 = 720;
 
+/// Explicit video playback lifecycle state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoState {
+    Idle,
+    Loading,
+    Ready,
+    Playing,
+    Paused,
+    Seeking,
+    Ended,
+    Failed,
+}
+
+/// Pure state resolver from internal lifecycle flags so UI and tests share identical rules.
+pub fn resolve_video_state(
+    has_path: bool,
+    has_error: bool,
+    scrubbing: bool,
+    playing: bool,
+    ended: bool,
+    has_frame: bool,
+    has_played: bool,
+) -> VideoState {
+    if !has_path {
+        return VideoState::Idle;
+    }
+    if has_error {
+        return VideoState::Failed;
+    }
+    if scrubbing {
+        return VideoState::Seeking;
+    }
+    if playing {
+        return VideoState::Playing;
+    }
+    if ended {
+        return VideoState::Ended;
+    }
+    if !has_frame {
+        return VideoState::Loading;
+    }
+    if has_played {
+        VideoState::Paused
+    } else {
+        VideoState::Ready
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum VideoPlayerEvent {
     ProbeReady {
@@ -220,6 +268,9 @@ pub struct VideoPlayer {
     last_av_drift_ms: i64,
     playing: bool,
     ended: bool,
+    has_frame: bool,
+    has_played: bool,
+    last_error: Option<String>,
     scrubbing: bool,
     resume_after_scrub: bool,
     last_fallback_scrub_at: Option<Instant>,
@@ -300,6 +351,9 @@ impl VideoPlayer {
             last_av_drift_ms: 0,
             playing: false,
             ended: false,
+            has_frame: false,
+            has_played: false,
+            last_error: None,
             scrubbing: false,
             resume_after_scrub: false,
             last_fallback_scrub_at: None,
@@ -320,6 +374,27 @@ impl VideoPlayer {
 
     pub fn is_playing(&self) -> bool {
         self.playing
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Current explicit lifecycle state of the video player.
+    pub fn state(&self) -> VideoState {
+        resolve_video_state(
+            self.path.is_some(),
+            self.last_error.is_some(),
+            self.scrubbing,
+            self.playing,
+            self.ended,
+            self.has_frame,
+            self.has_played,
+        )
     }
 
     pub fn is_muted(&self) -> bool {
@@ -386,6 +461,9 @@ impl VideoPlayer {
         self.last_presented_seq = 0;
         self.playing = false;
         self.ended = false;
+        self.has_frame = false;
+        self.has_played = false;
+        self.last_error = None;
         self.scrubbing = false;
         self.resume_after_scrub = false;
         self.last_fallback_scrub_at = None;
@@ -416,6 +494,9 @@ impl VideoPlayer {
         self.last_av_drift_ms = 0;
         self.playing = false;
         self.ended = false;
+        self.has_frame = false;
+        self.has_played = false;
+        self.last_error = None;
         self.scrubbing = false;
         self.resume_after_scrub = false;
         self.last_fallback_scrub_at = None;
@@ -439,6 +520,8 @@ impl VideoPlayer {
             self.ended = false;
         }
         self.playing = true;
+        self.has_played = true;
+        self.last_error = None;
         self.scrub_dwell_refine = None;
         self.pending_instant_frame = None;
         self.start_stream_from(path, self.position_ms);
@@ -469,6 +552,7 @@ impl VideoPlayer {
         let clamped = self.clamp_seek_ms(target_ms);
         self.position_ms = clamped;
         self.ended = false;
+        self.last_error = None;
         self.request_seq = self.request_seq.wrapping_add(1);
         if self.playing && !self.scrubbing {
             self.start_stream_from(path, clamped);
@@ -515,6 +599,7 @@ impl VideoPlayer {
         let clamped = self.clamp_seek_ms(target_ms);
         self.position_ms = clamped;
         self.ended = false;
+        self.last_error = None;
         self.request_seq = self.request_seq.wrapping_add(1);
 
         let tol = self.scrub_strip_tolerance_ms();
@@ -730,6 +815,8 @@ impl VideoPlayer {
                         && req_seq >= self.last_presented_seq
                     {
                         self.last_presented_seq = req_seq;
+                        self.has_frame = true;
+                        self.last_error = None;
                         // NEVER snap slider position backwards while the user is actively dragging!
                         if !self.scrubbing {
                             self.position_ms = frame.timestamp_ms;
@@ -747,6 +834,7 @@ impl VideoPlayer {
                         && req_seq >= self.last_presented_seq
                         && self.path.as_deref() == Some(path.as_path())
                     {
+                        self.last_error = Some(message.clone());
                         events.push(VideoPlayerEvent::Error { path, message });
                     }
                 }
@@ -795,6 +883,8 @@ impl VideoPlayer {
                         }
                     }
                     if let Some(frame) = chosen {
+                        self.has_frame = true;
+                        self.last_error = None;
                         self.last_video_pts_ms = frame.timestamp_ms;
                         self.last_av_drift_ms = (frame.timestamp_ms as i64) - (now_ms as i64);
                         self.position_ms = match self.duration_ms {
@@ -818,6 +908,7 @@ impl VideoPlayer {
 
         if let Some((path, message)) = stream_err {
             self.playing = false;
+            self.last_error = Some(message.clone());
             self.stop_active_stream();
             events.push(VideoPlayerEvent::Error { path, message });
         } else if let Some(path) = finish_eof_path {
@@ -1115,4 +1206,90 @@ fn run_video_stream_worker(
 
     guard.kill_and_reap();
     *child_slot.lock() = None;
+}
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::*;
+
+    #[test]
+    fn video_state_machine_covers_full_lifecycle_and_error_recovery() {
+        assert_eq!(
+            resolve_video_state(false, false, false, false, false, false, false),
+            VideoState::Idle
+        );
+        assert_eq!(
+            resolve_video_state(true, false, false, false, false, false, false),
+            VideoState::Loading
+        );
+        assert_eq!(
+            resolve_video_state(true, false, false, false, false, true, false),
+            VideoState::Ready
+        );
+        assert_eq!(
+            resolve_video_state(true, false, false, true, false, true, true),
+            VideoState::Playing
+        );
+        assert_eq!(
+            resolve_video_state(true, false, false, false, false, true, true),
+            VideoState::Paused
+        );
+        assert_eq!(
+            resolve_video_state(true, false, true, false, false, true, true),
+            VideoState::Seeking
+        );
+        assert_eq!(
+            resolve_video_state(true, false, false, false, true, true, true),
+            VideoState::Ended
+        );
+        assert_eq!(
+            resolve_video_state(true, true, false, false, false, false, false),
+            VideoState::Failed
+        );
+    }
+
+    #[test]
+    fn video_player_seek_scrub_end_replay_and_close_transitions() {
+        let mut player = VideoPlayer::new(1280);
+        assert_eq!(player.state(), VideoState::Idle);
+
+        // Simulate opened video with known duration without spawning real ffmpeg playback
+        player.path = Some(PathBuf::from("clip.mp4"));
+        player.duration_ms = Some(10_000);
+        assert_eq!(player.state(), VideoState::Loading);
+
+        // First frame ready -> Ready
+        player.has_frame = true;
+        assert_eq!(player.state(), VideoState::Ready);
+
+        // Seek to 0 and to far right (clamped safely to dur - 40ms)
+        player.seek_to(0);
+        assert_eq!(player.position_ms(), 0);
+        player.seek_to(12_000);
+        assert_eq!(player.position_ms(), 9_960);
+
+        // Scrubbing while paused transitions to Seeking, end_scrub returns to Ready
+        player.begin_scrub(5_000);
+        assert_eq!(player.state(), VideoState::Seeking);
+        assert_eq!(player.position_ms(), 5_000);
+        player.scrub_to(0);
+        assert_eq!(player.position_ms(), 0);
+        player.end_scrub();
+        assert_eq!(player.state(), VideoState::Ready);
+
+        // Ended state -> seek_to(0) clears Ended cleanly
+        player.has_played = true;
+        player.ended = true;
+        player.position_ms = 10_000;
+        assert_eq!(player.state(), VideoState::Ended);
+        player.seek_to(0);
+        assert!(!player.is_ended());
+        assert_eq!(player.state(), VideoState::Paused);
+
+        // Close cancels session & returns cleanly to Idle
+        player.close();
+        assert_eq!(player.state(), VideoState::Idle);
+        assert_eq!(player.position_ms(), 0);
+        assert!(player.current_path().is_none());
+    }
 }

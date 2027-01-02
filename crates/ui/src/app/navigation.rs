@@ -82,13 +82,18 @@ impl LumaViewApp {
 
     fn begin_display_request(&mut self) {
         self.video_player.close();
+        self.video_hud_presence.snap(false);
+        self.video_hud_hovered = false;
         self.release_detail();
         self.pending_full_adjustment = None;
         self.adjust_slider_dragging = None;
         self.curve_point_dragging = None;
         self.adjust_drag_proxy = None;
         self.adjust_preview_in_flight = false;
+        self.adjust_preview_started_at = None;
         self.adjust_preview_dirty = None;
+        self.last_drag_hist_at = None;
+        self.preview_perf_stats.reset_session();
         self.full_res_debounce_at = None;
         self.live_histogram = None;
         self.film_semantic_masks = None;
@@ -141,6 +146,8 @@ impl LumaViewApp {
 
     pub(super) fn clear_navigation(&mut self) {
         self.video_player.close();
+        self.video_hud_presence.snap(false);
+        self.video_hud_hovered = false;
         self.clear_compare();
         let old = self.current_photo.take();
         self.retire_photo(old);
@@ -288,6 +295,36 @@ impl LumaViewApp {
         }
         self.center_filmstrip_on_active(false);
         self.show_toast("已交换左右对比照片", None, cx);
+    }
+
+    /// Retries decoding or reopening the currently active photo or video after a failure.
+    pub fn retry_current_media(&mut self, cx: &mut Context<Self>) {
+        if self.state.entries.is_empty() {
+            return;
+        }
+        let idx = self.state.current_index.min(self.state.entries.len() - 1);
+        self.last_decode_error = None;
+        self.state.generation += 1;
+        self.begin_display_request();
+        if let Some(path) = self.current_video_path() {
+            self.video_player.open(path);
+            self.last_video_activity_at = Instant::now();
+            self.video_hud_presence.open();
+        } else if let Some(entry) = self.state.entries.get(idx).cloned() {
+            let path = entry.path_for_layer(self.state.active_layer).to_path_buf();
+            let version = entry.version_for_layer(self.state.active_layer);
+            self.cache.request_layer(
+                idx,
+                self.state.generation,
+                path,
+                version.mtime_secs,
+                version.size_bytes,
+                self.display_max_edge(),
+                self.state.active_layer == ActiveLayer::RawTrueSensor,
+            );
+            self.sync_active_frame_or_preview(cx);
+        }
+        cx.notify();
     }
 
     fn current_display_ready(&self) -> bool {

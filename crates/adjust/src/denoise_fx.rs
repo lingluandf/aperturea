@@ -11,57 +11,131 @@
 use std::sync::Arc;
 
 use lumaview_codec::DecodedFrame;
+use rayon::prelude::*;
 
 use crate::{AdjustError, CancelToken};
 
 pub const DRUNET_TILE_SIZE: usize = 512;
 pub const DRUNET_OVERLAP: usize = 32;
 pub const DRUNET_STRIDE: usize = DRUNET_TILE_SIZE - 2 * DRUNET_OVERLAP; // 448
+/// Cache version tag for DRUNet + YCbCr texture-preserving fusion pipeline.
+pub const DRUNET_MODEL_VERSION: &str = "drunet_color_v2_ycbcr_texguard";
 
-/// Maps user slider `ai_denoise (0.0..=100.0)` onto `DRUNet` continuous noise level `sigma (0..48)`:
-/// - `0..40` gives gentle, texture-preserving RAW/ISO 800–3200 cleanup (`sigma 0..16`)
-/// - `40..100` ramps smoothly up to heavy ISO 25600+ night denoising (`sigma 16..48`)
-#[inline]
-pub fn strength_to_drunet_sigma(strength_0_100: f32) -> f32 {
-    let t = (strength_0_100 / 100.0).clamp(0.0, 1.0);
-    if t < 1e-4 {
-        return 0.0;
-    }
-    48.0 * t.powf(1.25)
+/// Multi-channel noise and texture diagnostics estimated from the source frame prior to denoising.
+#[derive(Clone, Copy, Debug)]
+pub struct DenoiseDiagnostics {
+    /// Robust trimmed luminance noise level in `[0.0, 1.0]`.
+    pub luma_noise: f32,
+    /// Robust trimmed chrominance noise (color blotch / high-ISO chroma noise) in `[0.0, 1.0]`.
+    pub chroma_noise: f32,
+    /// Fraction of pixels carrying meaningful structural texture / fine edges in `[0.0, 1.0]`.
+    pub texture_density: f32,
 }
 
-/// Estimates how much high-frequency noise is present in the source frame. The estimate is
-/// deliberately conservative and is used only to soften the model sigma on clean images. It
-/// never raises the requested strength above the user's slider value.
-fn source_noise_confidence(frame: &DecodedFrame) -> f32 {
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn rgb_to_ycbcr_bt709(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let cb = (b - y) * 0.5389;
+    let cr = (r - y) * 0.6350;
+    (y, cb, cr)
+}
+
+#[inline]
+fn ycbcr_to_rgb_bt709(y: f32, cb: f32, cr: f32) -> [f32; 3] {
+    let r = y + 1.5748 * cr;
+    let g = y - 0.1873 * cb - 0.4681 * cr;
+    let b = y + 1.8556 * cb;
+    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
+}
+
+/// Maps user slider `ai_denoise (0.0..=100.0)` onto `DRUNet` continuous noise level `sigma (0..44)`:
+/// - `0.0` returns strictly `0.0` (exact bit-for-bit identity).
+/// - `1..40` gives gentle, texture-preserving RAW/ISO 800–3200 cleanup (`sigma 0..14.5`).
+/// - `40..100` ramps smoothly up to heavy ISO 25600+ night denoising (`sigma 14.5..44`).
+#[inline]
+pub fn strength_to_drunet_sigma(strength_0_100: f32) -> f32 {
+    if !strength_0_100.is_finite() || strength_0_100 <= 1e-4 {
+        return 0.0;
+    }
+    let t = (strength_0_100 / 100.0).clamp(0.0, 1.0);
+    46.0 * t.powf(1.22)
+}
+
+/// Estimates luminance noise, chrominance noise, and structural texture density using a robust
+/// trimmed-median Laplacian estimator so sharp edges/foliage are NOT mistaken for noise.
+pub fn diagnose_frame_noise(frame: &DecodedFrame) -> DenoiseDiagnostics {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let src = frame.bgra_pixels.as_slice();
     if w < 8 || h < 8 || src.len() != w * h * 4 {
-        return 0.5;
+        return DenoiseDiagnostics {
+            luma_noise: 0.35,
+            chroma_noise: 0.35,
+            texture_density: 0.35,
+        };
     }
     let step_x = (w / 64).max(2);
     let step_y = (h / 64).max(2);
-    let mut sum = 0.0f32;
-    let mut count = 0usize;
-    let luma = |x: usize, y: usize| {
+    let mut luma_laps = Vec::with_capacity(4096);
+    let mut chroma_laps = Vec::with_capacity(4096);
+    let mut high_tex = 0usize;
+    let inv255 = 1.0 / 255.0;
+
+    let sample_ycc = |x: usize, y: usize| {
         let p = &src[(y * w + x) * 4..(y * w + x) * 4 + 4];
-        (0.2126 * p[2] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[0] as f32) / 255.0
+        rgb_to_ycbcr_bt709(
+            p[2] as f32 * inv255,
+            p[1] as f32 * inv255,
+            p[0] as f32 * inv255,
+        )
     };
+
     for y in (2..h - 2).step_by(step_y) {
         for x in (2..w - 2).step_by(step_x) {
-            let center = luma(x, y);
-            let cross = (luma(x - 1, y) + luma(x + 1, y) + luma(x, y - 1) + luma(x, y + 1)) * 0.25;
-            sum += (center - cross).abs();
-            count += 1;
+            let (yc, cbc, crc) = sample_ycc(x, y);
+            let (yl, cbl, crl) = sample_ycc(x - 1, y);
+            let (yr, cbr, crr) = sample_ycc(x + 1, y);
+            let (yu, cbu, cru) = sample_ycc(x, y - 1);
+            let (yd, cbd, crd) = sample_ycc(x, y + 1);
+            let lap_y = (yc - (yl + yr + yu + yd) * 0.25).abs();
+            let lap_cb = (cbc - (cbl + cbr + cbu + cbd) * 0.25).abs();
+            let lap_cr = (crc - (crl + crr + cru + crd) * 0.25).abs();
+            luma_laps.push(lap_y);
+            chroma_laps.push((lap_cb + lap_cr) * 0.5);
+            let grad = (yr - yl).abs() + (yd - yu).abs();
+            if grad > 0.08 {
+                high_tex += 1;
+            }
         }
     }
-    if count == 0 {
-        return 0.5;
+    if luma_laps.len() < 16 {
+        return DenoiseDiagnostics {
+            luma_noise: 0.35,
+            chroma_noise: 0.35,
+            texture_density: 0.35,
+        };
     }
-    // A clean photographic edge field is usually below ~0.015. Noise becomes obvious above
-    // ~0.07 after the robust spatial sampling used here.
-    ((sum / count as f32 - 0.012) / 0.058).clamp(0.0, 1.0)
+
+    // Trimmed 25th..65th percentile mean ignores sharp edges (top 35%) and clipped flat patches (bottom 25%)
+    luma_laps.sort_by(|a, b| a.total_cmp(b));
+    chroma_laps.sort_by(|a, b| a.total_cmp(b));
+    let lo = luma_laps.len() / 4;
+    let hi = ((luma_laps.len() * 65) / 100).max(lo + 1);
+    let cnt = (hi - lo) as f32;
+    let luma_med: f32 = luma_laps[lo..hi].iter().sum::<f32>() / cnt;
+    let chroma_med: f32 = chroma_laps[lo..hi].iter().sum::<f32>() / cnt;
+
+    DenoiseDiagnostics {
+        luma_noise: ((luma_med - 0.006) / 0.052).clamp(0.0, 1.0),
+        chroma_noise: ((chroma_med - 0.003) / 0.032).clamp(0.0, 1.0),
+        texture_density: (high_tex as f32 / luma_laps.len() as f32).clamp(0.0, 1.0),
+    }
 }
 
 /// Computes tile top-left coordinates `(x0, y0)` covering `(width, height)` cleanly with `448px`
@@ -152,7 +226,8 @@ where
     P: FnMut(usize, usize),
 {
     let sigma = strength_to_drunet_sigma(strength_0_100);
-    if sigma < 0.25 {
+    // Strict 0-strength identity: returns bit-exact source pixels without running any model.
+    if sigma <= 1e-4 {
         return Ok(frame.clone());
     }
     let w = frame.width as usize;
@@ -169,8 +244,9 @@ where
     let mut acc_w = vec![0.0f32; w * h];
 
     const PLANE: usize = DRUNET_TILE_SIZE * DRUNET_TILE_SIZE;
-    let noise_confidence = source_noise_confidence(frame);
-    let sigma_norm = (sigma / 255.0 * (0.65 + 0.35 * noise_confidence)).clamp(0.0, 0.35);
+    let diag = diagnose_frame_noise(frame);
+    let noise_conf = diag.luma_noise.max(diag.chroma_noise * 0.85);
+    let sigma_norm = (sigma / 255.0 * (0.68 + 0.32 * noise_conf)).clamp(0.0, 0.32);
     let mut tile_in = vec![0.0f32; 4 * PLANE];
     // Channel 3 is a constant noise-level plane (`sigma / 255.0`), initialized once for all tiles!
     tile_in[3 * PLANE..4 * PLANE].fill(sigma_norm);
@@ -221,9 +297,25 @@ where
             for (lx, &wx_v) in wx.iter().enumerate().take(valid_w) {
                 let weight = wy_v * wx_v;
                 let s_idx = src_off + lx;
-                let r = tile_out[s_idx].clamp(0.0, 1.0);
-                let g = tile_out[PLANE + s_idx].clamp(0.0, 1.0);
-                let b = tile_out[2 * PLANE + s_idx].clamp(0.0, 1.0);
+                let raw_r = tile_out[s_idx];
+                let raw_g = tile_out[PLANE + s_idx];
+                let raw_b = tile_out[2 * PLANE + s_idx];
+                let o = (row_off + lx) * 4;
+                let r = if raw_r.is_finite() {
+                    raw_r.clamp(0.0, 1.0)
+                } else {
+                    src[o + 2] as f32 * inv255
+                };
+                let g = if raw_g.is_finite() {
+                    raw_g.clamp(0.0, 1.0)
+                } else {
+                    src[o + 1] as f32 * inv255
+                };
+                let b = if raw_b.is_finite() {
+                    raw_b.clamp(0.0, 1.0)
+                } else {
+                    src[o] as f32 * inv255
+                };
                 let dst = &mut acc_rgb[row_off + lx];
                 dst[0] += r * weight;
                 dst[1] += g * weight;
@@ -235,16 +327,86 @@ where
         on_progress(tile_idx + 1, total);
     }
 
-    // Normalize weighted sum back into BGRA8 while preserving original alpha 100%.
+    // Normalize stitched DRUNet RGB and compute denoised luma plane for noise-free edge/texture detection
+    let mut den_rgb = vec![[0.0f32; 3]; w * h];
+    let mut den_luma = vec![0.0f32; w * h];
+    den_rgb
+        .par_iter_mut()
+        .zip(den_luma.par_iter_mut())
+        .zip(acc_rgb.par_iter().zip(acc_w.par_iter()))
+        .for_each(|((rgb_slot, y_slot), (acc, &wt))| {
+            let inv = 1.0 / wt.max(1e-6);
+            let r = (acc[0] * inv).clamp(0.0, 1.0);
+            let g = (acc[1] * inv).clamp(0.0, 1.0);
+            let b = (acc[2] * inv).clamp(0.0, 1.0);
+            *rgb_slot = [r, g, b];
+            *y_slot = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        });
+
+    // Texture- & edge-aware YCbCr fusion:
+    // - Chrominance (Cb/Cr) receives full cleanup to wipe color blotches with zero plastic effect.
+    // - Luminance (Y) cleans flat backgrounds deeply while preserving skin pores, hair strands,
+    //   fabric weave, and sharp edges proportionally to local structure on the denoised guide!
+    let strength_t = (strength_0_100 / 100.0).clamp(0.0, 1.0);
+    let chroma_w = (0.76 + 0.24 * strength_t).clamp(0.0, 1.0);
+    let flat_luma_w = (0.82 + 0.18 * strength_t).clamp(0.0, 1.0);
+    let max_tex_keep = (0.44 - 0.16 * strength_t).clamp(0.24, 0.44);
+
     let mut dst_bgra = vec![0u8; src.len()];
-    for i in 0..w * h {
-        let inv = 1.0 / acc_w[i].max(1e-6);
-        let o = i * 4;
-        dst_bgra[o] = (acc_rgb[i][2] * inv * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        dst_bgra[o + 1] = (acc_rgb[i][1] * inv * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        dst_bgra[o + 2] = (acc_rgb[i][0] * inv * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-        dst_bgra[o + 3] = src[o + 3];
-    }
+    dst_bgra
+        .par_chunks_mut(w * 4)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let ym1 = y.saturating_sub(1);
+            let yp1 = (y + 1).min(h - 1);
+            let row_off = y * w;
+            let src_row = &src[y * w * 4..(y + 1) * w * 4];
+            for (x, px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let idx = row_off + x;
+                let o = x * 4;
+                let sr = src_row[o + 2] as f32 * inv255;
+                let sg = src_row[o + 1] as f32 * inv255;
+                let sb = src_row[o] as f32 * inv255;
+                let dr = den_rgb[idx][0];
+                let dg = den_rgb[idx][1];
+                let db = den_rgb[idx][2];
+
+                let (sy, scb, scr) = rgb_to_ycbcr_bt709(sr, sg, sb);
+                let (dy, dcb, dcr) = rgb_to_ycbcr_bt709(dr, dg, db);
+
+                // Local 3×3 structural contrast on denoised luma distinguishes true edges/textures
+                // from flat noisy sky/shadows without being fooled by raw sensor noise!
+                let xm1 = x.saturating_sub(1);
+                let xp1 = (x + 1).min(w - 1);
+                let y_min = den_luma[ym1 * w + x]
+                    .min(den_luma[yp1 * w + x])
+                    .min(den_luma[row_off + xm1])
+                    .min(den_luma[row_off + xp1])
+                    .min(dy);
+                let y_max = den_luma[ym1 * w + x]
+                    .max(den_luma[yp1 * w + x])
+                    .max(den_luma[row_off + xm1])
+                    .max(den_luma[row_off + xp1])
+                    .max(dy);
+                let struct_contrast = (y_max - y_min).clamp(0.0, 1.0);
+                let tex_protect = smoothstep(0.024, 0.14, struct_contrast);
+                // Guard against bringing back large outlier noise spikes on textured areas
+                let delta_y = (sy - dy).abs();
+                let spike_guard = 1.0 - smoothstep(0.045, 0.16, delta_y);
+                let luma_w = (flat_luma_w * (1.0 - tex_protect * max_tex_keep * spike_guard))
+                    .clamp(0.35, 1.0);
+
+                let out_y = sy + (dy - sy) * luma_w;
+                let out_cb = scb + (dcb - scb) * chroma_w;
+                let out_cr = scr + (dcr - scr) * chroma_w;
+                let rgb = ycbcr_to_rgb_bt709(out_y, out_cb, out_cr);
+
+                px[0] = (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                px[1] = (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                px[2] = (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                px[3] = src_row[o + 3];
+            }
+        });
 
     Ok(DecodedFrame {
         width: frame.width,

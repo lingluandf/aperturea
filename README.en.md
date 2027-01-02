@@ -1,131 +1,180 @@
-# Aperturea English Documentation
+<div align="center">
 
-<p align="right"><a href="README.zh-CN.md">中文</a></p>
+<img src="assets/icons/aperturea.png" width="112" height="112" alt="Aperturea">
 
-<p align="center"><img src="assets/icons/aperturea.png" width="144" alt="Aperturea icon"></p>
-<p align="center"><strong>A native Windows viewer for real photo libraries, camera RAW, and video.</strong></p>
+# Aperturea
 
-<p align="center">
-  <a href="https://github.com/lingluandf/aperturea/releases"><img src="https://img.shields.io/github/v/release/lingluandf/aperturea?display_name=tag&sort=semver&style=flat-square" alt="Latest release"></a>
-  <a href="https://github.com/lingluandf/aperturea/actions"><img src="https://img.shields.io/github/actions/workflow/status/lingluandf/aperturea/ci.yml?branch=master&style=flat-square&label=CI" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/lingluandf/aperturea?style=flat-square" alt="MIT License"></a>
+**A native Windows photo gallery, camera RAW viewer, and color studio.**
+
+<sub>Built with Rust 2024, GPUI, and Direct3D 11 · Instant browsing · True-aspect gallery · Local NPU / GPU color grading</sub>
+
+<p>
+  <a href="https://github.com/lingluandf/aperturea/releases/latest"><img src="https://img.shields.io/github/v/release/lingluandf/aperturea?display_name=tag&sort=semver&style=flat-square&color=7C6AF6" alt="Latest release"></a>
+  <a href="https://github.com/lingluandf/aperturea/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lingluandf/aperturea/ci.yml?branch=master&style=flat-square&label=CI" alt="CI status"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" alt="Windows x64">
+  <img src="https://img.shields.io/badge/Rust-2024%20%2B%20GPUI-E67E22?style=flat-square" alt="Rust 2024 + GPUI">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/lingluandf/aperturea?style=flat-square&color=2EA043" alt="MIT License"></a>
 </p>
 
-![Aperturea real viewer screenshot](docs/media/aperturea-real-viewer.png)
+<p>
+  <a href="https://github.com/lingluandf/aperturea/releases/latest"><strong>Download v1.5.0</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#highlights">Highlights</a>
+  &nbsp;·&nbsp;
+  <a href="#download--install">Download</a>
+  &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
+  &nbsp;·&nbsp;
+  <a href="README.md">中文主页</a>
+</p>
 
-> The screenshot uses generated demo art created for this project. It contains no personal photos, private paths, or account data.
+</div>
 
-## What Aperturea is
+<br>
 
-Aperturea is a Rust 2024, GPUI, and Direct3D 11 Windows viewer for large photo libraries, camera RAW files, and common video containers. It is built around long browsing sessions rather than a single file preview. The first useful frame, thumbnail fallback, cache policy, professional inspection, color work, video controls, Windows integration, and update verification are separate but connected workflows.
+<p align="center">
+  <img src="docs/media/showcase-gallery.png" alt="Aperturea Unified Gallery in Masonry mode" width="100%">
+</p>
 
-`v1.0.0` is the first full public milestone. Internal crate names remain `lumaview` for compatibility with existing project dependencies, cache paths, and file-association contracts.
+<p align="center">
+  <sub>↑ True-aspect Masonry Gallery in Darkroom mode — browse photos, camera RAWs, and videos side by side</sub>
+</p>
+
+---
+
+## Why Aperturea?
+
+Sometimes you just want to **open a folder from a shoot and glide through your photos** — no catalog imports, no waiting for previews to transcode, and no half-second black flashes when flipping through 45MP RAW files.
+
+Aperturea brings a **true-aspect gallery, RAW inspector, 2-Up comparison view, film & AI color studio, and video player** into one fast, restrained native Windows app. Every adjustment renders non-destructively and exports atomically, leaving your originals strictly untouched.
+
+---
 
 ## Highlights
 
-### Large-library browsing
+### 1. True-Aspect Gallery · Darkroom & Light Themes
 
-- Prioritizes the active file and shows the current thumbnail while the full frame is still loading.
-- Never leaves the previous image on screen when navigation advances.
-- Learns the browsing direction and gives the forward side a larger prefetch window.
-- Keeps L1/L2/L3 cache growth bounded and evicts disk cache entries idle for more than one hour.
-- Invalidates stale requests by generation so slow readers and cold caches do not turn into black screens.
-- Uses a virtualized filmstrip with bounded thumbnail concurrency and natural ordering.
+Stop cropping vertical portraits and wide landscapes into rigid squares. Switch effortlessly between **Masonry**, **Justified**, and **Square Grid** layouts with a live card-size slider, instant type-ahead jump, and **drag-out copy straight to your desktop or editing apps**.
 
-![Fast browsing and thumbnail fallback](docs/media/aperturea-real-viewer.png)
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/showcase-gallery.png" alt="Darkroom Masonry Gallery" width="100%">
+      <br>
+      <sub><b>Darkroom · Masonry</b> — lets color and light take center stage</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/showcase-gallery-light.png" alt="Light Justified Gallery" width="100%">
+      <br>
+      <sub><b>Light Mode · Justified</b> — crisp daylight balance for Windows 11</sub>
+    </td>
+  </tr>
+</table>
 
-### RAW and professional inspection
+- **Fluid shell transitions**: Spring-animated transitions glide between gallery cards and the full-screen viewer (`Enter` / `G` / `Esc`), respecting Windows Reduced Motion preferences.
+- **Zero black-screen stalling**: Active-frame decoding priority, immediate thumbnail fallback, direction-aware prefetching, and bounded L1/L2/L3 caches keep even slow SD card readers responsive.
 
-- JPEG, PNG, WebP, TIFF, BMP, GIF, ICO, TGA, QOI, JXL, HEIC/HIF, and other supported image paths.
-- Nikon NEF/NRW, Sony ARW/SR2, Canon CR2/CR3, Fujifilm RAF, DNG, RW2, ORF, PEF, 3FR, IIQ, RWL, SRW, KDC, ERF, MRW, X3F, and other camera RAW paths.
-- RAW+JPG pairing with one logical filmstrip item and switchable JPG, embedded RAW preview, and true RAW layers.
-- EXIF, camera maker and model, lens, focal length, shutter, aperture, ISO, histogram, clipping warnings, focus peaking, color space, bit depth, and render state.
+---
 
-### Video playback
+### 2. Camera RAW Inspection · EXIF, Histogram & Sharpness
 
-- MP4, M4V, MOV, MKV, WebM, AVI, TS, MTS, M2TS, MPG, MPEG, VOB, 3GP, OGV, MXF, WMV, ASF, FLV, F4V, BRAW, and R3D container paths.
-- H.264, H.265/HEVC, AV1, and other common codec paths where the source parameters and local decoder support them.
-- Play, pause, resume, and seek to the end of the timeline without corrupting the viewer state.
-- Video decoding is separated from the still-image canvas so a video failure does not take down photo viewing.
+**RAW + JPG pairs** collapse cleanly into a single filmstrip frame—press `Space` to switch live between `JPG`, `RAW Preview`, and `True RAW`. Press `I` to reveal the Inspector with camera/lens EXIF, RGB histogram, and Laplacian sharpness score.
 
-### Color and AI tools
+<p align="center">
+  <img src="docs/media/showcase-viewer-inspector.png" alt="Single-Image Viewer with EXIF and RGB Histogram Inspector" width="100%">
+</p>
 
-![Aperturea color workflow](docs/media/aperturea-real-viewer.png)
+- **Broad format support**: JPG, PNG, WebP, TIFF, JXL, HEIC/HIF, plus 20+ camera RAW formats (Nikon NEF, Sony ARW, Canon CR2/CR3, Fujifilm RAF, Leica DNG/RWL, Hasselblad 3FR, and more).
+- **Focus & exposure aids**: Toggle **Focus Peaking (`P`)**, **Highlight/Shadow Clipping (`E`)**, and exact **100% physical pixel zoom (`1` / middle click)**.
+- **Built-in video playback**: Preview MP4, MOV, MKV, WebM, BRAW, and R3D clips inline without leaving your photo workflow.
 
-- Exposure, blacks, whites, contrast, shadows, highlights, clarity, texture, and dehaze.
-- White balance, temperature, tint, gray-point picker, curves, eight-channel HSL, split toning, grain, vignette, and color roll-off.
-- Adobe `.cube` and HaldCLUT LUT import, hot reload, and scene-aware recommendation.
-- AI spatial lighting, low-light reconstruction, optical depth blur, and NPU denoise paths.
-- Proxy previews keep sliders responsive while a background full-resolution render completes. Export uses atomic writes.
+---
 
-### Windows integration
+### 3. 2-Up Side-by-Side Comparison · Effortless Culling
 
-- File associations, Open With registration, and one-click registration for supported image, RAW, and video extensions.
-- Drag an image to the desktop or Explorer to copy it out, with copy feedback during the drag.
-- Recycle-bin deletion, conflict-aware batch rename, and external editor launching.
-- Single-instance activation forwards repeated opens to the existing window.
-- Chinese Inno Setup installer, portable package, and SHA256 checksum file.
+Comparing bursts for critical focus or framing? Press `C` to pin a reference frame on the left while stepping through candidates on the right with **synchronized pan & zoom** and live sharpness delta readout in the Inspector.
 
-### Verified update center
+<p align="center">
+  <img src="docs/media/showcase-compare.png" alt="2-Up Side-by-Side Photo Comparison" width="100%">
+</p>
 
-- Checks GitHub Releases without blocking the first image.
-- Shows a dedicated update window when a newer release is found.
-- Tries the official release asset first, then configured public proxy candidates.
-- Displays live progress and requires SHA256 verification before any install action.
-- Rejects and removes mismatched downloads.
-- Requires a second confirmation click before running an installer. Portable archives open their download directory.
-- Mainland-China downloads may be slower. The source and failure state remain visible, and unverified files are never silently executed.
+---
 
-## Architecture
+### 4. Film Emulation, Pro Grading & Local NPU / GPU AI Studio
 
-| Layer | Responsibility |
-| --- | --- |
-| `lumaview-core` | Scanning, natural sort, RAW+JPG pairing, navigation, configuration, and file policy |
-| `lumaview-codec` | Image, RAW, and video decoding, orientation, scaling, color, and analysis |
-| `lumaview-cache` | Thumbnails, display frames, disk cache, LRU, directional prefetch, and cache limits |
-| `lumaview-adjust` | Color adjustments, curves, HSL, LUTs, optical blur, denoise, and AI adjustments |
-| `lumaview-platform-win` | Registry, single instance, drag out, recycle bin, WinHTTP, and NPU/DirectML |
-| `lumaview-ui` | GPUI windows, canvas, filmstrip, video controls, menus, and task orchestration |
+Press `A` to open a responsive non-destructive darkroom right beside your photo—no heavy suite required.
 
-`scripts/check-layers.ps1` checks dependency direction. Heavy codecs, caches, and model tasks are not embedded directly in view code.
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/showcase-color-film.png" alt="Film Simulation Library and External LUT Import" width="100%">
+      <br>
+      <sub><b>Film Library</b> — 20 built-in classic film stocks + live .cube / HaldCLUT import</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/showcase-color-adjust.png" alt="Pro Color Grading Sliders and Live Histogram" width="100%">
+      <br>
+      <sub><b>Pro Grading</b> — tone, curves, 8-channel HSL, optical bokeh, and AI denoise</sub>
+    </td>
+  </tr>
+</table>
 
-## Download and installation
+- **~5ms real-time slider feedback**: Proxy preview pipeline keeps continuous exposure and tone drags fluid while full-resolution rendering completes cleanly in the background. Hold `\` anytime for instant before/after comparison.
+- **20 classic film stocks + external LUTs**: Kodak 2383 / Portra 400 / CineStill 800T, Fujifilm Classic Chrome / Classic Neg, Leica, Ricoh, monochrome stocks, plus `.cube` & HaldCLUT hot-reloading.
+- **Hardware-accelerated local AI**: Routes automatically across **Intel AI Boost NPU**, **DirectML GPU (NVIDIA / AMD / Intel)**, or CPU for **optical portrait depth bokeh** (Depth Anything V2 + MODNet halo-free edges), **DRUNet tiled seamless denoise**, **AI spatial relighting**, and optional OpenAI-compatible Vision LLM grading.
 
-Download Windows x64 artifacts from [GitHub Releases](https://github.com/lingluandf/aperturea/releases):
+---
 
-- `Aperturea-1.0.0-Setup-x64.exe` for installation and file associations.
-- `Aperturea-1.0.0-Portable-x64.zip` for an extracted portable build.
-- `SHA256SUMS.txt` to verify the files.
+### 5. Thoughtful Windows 11 Settings & System Integration
 
-The installer lets you choose the destination. Aperturea does not modify original photos. Export and adjustment replacement use atomic write paths.
+<p align="center">
+  <img src="docs/media/showcase-settings-light.png" alt="Aperturea 5-Tab Settings Studio in Light Mode" width="100%">
+</p>
 
-## Build from source
+- **Clean 5-category Settings Studio (`Ctrl+,`)**: Appearance, Drag & Pairing, Smart Color & AI, Cache Budgets, and System & Updates—changes apply live.
+- **Native Windows citizenship**: One-click Open With & non-intrusive file associations, single-instance activation, Recycle Bin deletion, conflict-safe batch rename, external editor handoff (Lightroom, Photoshop, Capture One), and a **SHA256-verified Update Center** with mirror fallback.
+
+---
+
+## Download & Install
+
+Grab the latest Windows x64 builds from [**GitHub Releases**](https://github.com/lingluandf/aperturea/releases/latest):
+
+| Package | Best For | Notes |
+| --- | --- | --- |
+| **`Aperturea-1.5.0-Setup-x64.exe`** | **Daily driver (Recommended)** | Inno Setup installer with per-user install option, Open With & file association setup, and clean uninstall |
+| **`Aperturea-1.5.0-Portable-x64.zip`** | **Portable / USB use** | Extract and run immediately with zero system footprint |
+| **`SHA256SUMS.txt`** | **Integrity verification** | SHA256 checksums for all release archives |
+
+---
+
+## Formats, Shortcuts & Build from Source
+
+<details>
+<summary><strong>Supported image, RAW, and video formats</strong></summary>
+
+- **Standard & Modern Images**: `JPG` `JPEG` `PNG` `WebP` `GIF` `BMP` `TIFF` `ICO` `QOI` `TGA` `JXL` `SVG` `HEIC` `HIF`
+- **Camera RAW**: `NEF` `NRW` `ARW` `SR2` `SRF` `CR3` `CR2` `CRW` `RAF` `DNG` `RAW` `RWL` `ORF` `ORI` `RW2` `PEF` `3FR` `FFF` `IIQ` `SRW` `KDC` `ERF` `MRW` `X3F`
+- **Video Containers**: `MP4` `M4V` `MOV` `QT` `MKV` `WebM` `AVI` `TS` `MTS` `M2TS` `MPG` `MPEG` `VOB` `3GP` `OGV` `MXF` `WMV` `ASF` `FLV` `BRAW` `R3D`
+
+</details>
+
+<details>
+<summary><strong>Architecture & building from source</strong></summary>
+
+Aperturea uses a strict 7-crate Rust workspace verified by `scripts/check-layers.ps1` (`lumaview-core`, `lumaview-codec`, `lumaview-media`, `lumaview-cache`, `lumaview-adjust`, `lumaview-platform-win`, `lumaview-ui`). Internal crate identifiers and `%APPDATA%\LumaView` stay unchanged for seamless upgrades from earlier builds.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-layers.ps1
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\verify-all.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-release.ps1
 ```
 
-## Known limitations
+</details>
 
-- Hardware video acceleration depends on Windows, GPU drivers, and source-file parameters.
-- Public mirrors are third-party services. Every downloaded asset is still checked against SHA256.
-- The update center currently provides verified download and confirmation. A fully independent replacement updater and rollback path remain intentionally conservative.
-- The virtualized folder gallery is evolving separately. The existing viewer and filmstrip stay stable while that work continues.
+---
 
-## More documentation
+## Links & License
 
-- [中文文档](README.zh-CN.md)
-- [Changelog](CHANGELOG.md)
-- [Gallery plan](docs/gallery-plan.md)
-- [Update center plan](docs/update-plan.md)
-- [Third-party LUT notes](THIRD_PARTY_LUTS.md)
-
-Every user-visible feature, behavior change, performance improvement, or fix increments the version and gets a GitHub Release. See [VERSIONING.md](VERSIONING.md).
-
-## License
-
-[MIT License](LICENSE)
+- [中文主页](README.md) · [Changelog](CHANGELOG.md) · [Third-Party LUT Notes](THIRD_PARTY_LUTS.md) · [Versioning Policy](VERSIONING.md)
+- All screenshots on this page use purpose-generated showcase photography and public demo paths—zero personal photos or private metadata are included.
+- Released under the [MIT License](LICENSE).

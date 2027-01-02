@@ -51,6 +51,15 @@ const GROUPS_LEFT: &[(&str, &[(&str, &str)])] = &[
 
 const GROUPS_RIGHT: &[(&str, &[(&str, &str)])] = &[
     (
+        "调色与 AI 修图",
+        &[
+            ("打开 / 关闭专业调色面板", "A"),
+            ("对比原图 / 恢复调色预览", "\\"),
+            ("撤销 / 重做调色步骤", "Ctrl+Z / Ctrl+Y"),
+            ("另存全分辨率调色副本", "Ctrl+S"),
+        ],
+    ),
+    (
         "视频播放",
         &[
             ("播放 / 暂停", "Space / 单击画面"),
@@ -67,10 +76,10 @@ const GROUPS_RIGHT: &[(&str, &[(&str, &str)])] = &[
             ("旋转 90°（顺 / 逆时针）", "R / Shift+R"),
             ("水平镜像 / 垂直翻转 / 重置", "H / V / Ctrl+0"),
             ("峰值对焦 / 过曝警示 / 信息栏", "P / E / I"),
-            ("打开文件 / 另存视图 / 复制图像", "Ctrl+O / Ctrl+S / Ctrl+C"),
+            ("打开文件 / 复制图像", "Ctrl+O / Ctrl+C"),
             ("重命名 / 移入回收站", "F2 / Del"),
             ("拖出复制文件到文件夹", "画布拖 / 缩略图上拖 / Alt+拖"),
-            ("深浅主题 / 偏好设置", "L / Ctrl+,"),
+            ("深浅主题（查看器）/ 偏好设置", "L / Ctrl+,"),
         ],
     ),
 ];
@@ -131,6 +140,7 @@ impl LumaViewApp {
             .id("shortcuts-modal-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(with_alpha(palette.backdrop, p))
             .flex()
             .items_center()
@@ -142,6 +152,8 @@ impl LumaViewApp {
                     cx.notify();
                 }),
             )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("shortcuts-modal-card")
@@ -191,6 +203,9 @@ impl LumaViewApp {
                                     false,
                                     palette,
                                 )
+                                .on_hover(cx.listener(|this, hovered, _, cx| {
+                                    this.set_hover_tooltip(*hovered, "关闭快捷键速查", Some("Esc"), cx);
+                                }))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.shortcuts_presence.close();
                                     cx.notify();
